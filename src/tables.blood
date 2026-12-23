@@ -1,0 +1,1110 @@
+namespace pdf_inspector
+
+// Core table types and shared helpers (port of tables/mod.rs).
+
+@derive(Copy, Eq, Show)
+pub enum TableKind {
+    Data,
+    Toc,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TableDetectionMode {
+    SmallFont,
+    BodyFont,
+}
+
+pub struct Table {
+    pub columns: Vec<f32>,
+    pub rows: Vec<f32>,
+    pub cells: Vec<Vec<str>>,
+    pub item_indices: Vec<u64>,
+    pub kind: TableKind,
+}
+
+pub fn Table.new(columns: Vec<f32>, rows: Vec<f32>, cells: Vec<Vec<str>>, item_indices: Vec<u64>) -> Table {
+    let kind: TableKind = if is_table_of_contents(cells) { .Toc } else { .Data }
+    Table { columns: columns.clone(), rows: rows.clone(), cells: cells.clone(), item_indices: item_indices.clone(), kind }
+}
+
+pub fn crosses_other_rows(item: TextItem, row_baselines: [f32], own_row: Option<u64>) -> bool {
+    if is_horizontal_item(item) { return false }
+    let foot = item.y + 2.0
+    let head = item.y + item.height - 2.0
+    let count: u64 = 0
+    for row in 0..row_baselines.len() {
+        let baseline = row_baselines[row]
+        let is_own = own_row is .Some(o) && o == row
+        if !is_own && baseline > foot && baseline < head { count += 1 }
+    }
+    count >= 2
+}
+
+pub fn to_roman_lower(mut n: u32) -> str {
+    let vals: [u32] = [100u32, 90u32, 50u32, 40u32, 10u32, 9u32, 5u32, 4u32, 1u32]
+    let syms: [str] = ["c", "xc", "l", "xl", "x", "ix", "v", "iv", "i"]
+    let out = ""
+    for i in 0..vals.len() {
+        let val = vals[i]
+        while n >= val {
+            out.push(syms[i])
+            n -= val
+        }
+    }
+    out
+}
+
+pub fn canonical_roman_value(token: str) -> Option<u32> {
+    let lower = token.trim().lower()
+    if lower.len() == 0 || lower.len() > 8 { return .None }
+    for c in lower.chars() {
+        if !(c == 'i' || c == 'v' || c == 'x' || c == 'l' || c == 'c') { return .None }
+    }
+    let total: i32 = 0
+    let prev: i32 = 0
+    let chars: Vec<std.text.Char> = []
+    for c in lower.chars() { chars.push(c) }
+    let k = chars.len()
+    while k > 0 {
+        let idx = k - 1
+        let c = chars[idx]
+        let v: i32 = if c == 'i' { 1 } else if c == 'v' { 5 } else if c == 'x' { 10 }
+            else if c == 'l' { 50 } else if c == 'c' { 100 } else { return .None }
+        if v < prev { total -= v } else { total += v; prev = v }
+        k -= 1
+    }
+    if total <= 0 { return .None }
+    let value = total.to_u32()
+    if to_roman_lower(mut value) == lower { .Some(value) } else { .None }
+}
+
+pub fn split_merged_numbers(item: TextItem, col_boundaries: [f32]) -> Vec<TextItem> {
+    let tokens = item.text.split_whitespace()
+    if tokens.len() <= 1 { return [item.clone()] }
+    let leading_numeric: u64 = 0
+    for t in tokens {
+        let all_digits = t.len() > 0
+        for c in t.chars() { if !(c >= 48u32 && c <= 57u32) { all_digits = false; break } }
+        if all_digits { leading_numeric += 1 } else { break }
+    }
+    if leading_numeric == 0 { return [item.clone()] }
+    let token_width = item.width / tokens.len().to_f32()
+    let result: Vec<TextItem> = []
+    let start_col: u64 = 0
+    let k = col_boundaries.len()
+    while k > 0 {
+        k -= 1
+        if col_boundaries[k] <= item.x + 2.0 { start_col = k; break }
+    }
+    for i in 0..leading_numeric {
+        let token = tokens[i]
+        let col_idx = start_col + i
+        let snapped_x = if col_idx < col_boundaries.len() {
+            col_boundaries[col_idx]
+        } else {
+            let raw_x = item.x + i.to_f32() * token_width + token_width / 2.0
+            let found = raw_x
+            let j = col_boundaries.len()
+            while j > 0 {
+                j -= 1
+                if col_boundaries[j] <= raw_x + 2.0 { found = col_boundaries[j]; break }
+            }
+            found
+        }
+        result.push(TextItem {
+            text: token.clone(),
+            x: snapped_x,
+            width: token_width,
+            y: item.y,
+            height: item.height,
+            font: item.font.clone(),
+            font_tag: item.font_tag.clone(),
+            legacy_symbol_rewrite: item.legacy_symbol_rewrite,
+            font_size: item.font_size,
+            page: item.page,
+            is_bold: item.is_bold,
+            is_italic: item.is_italic,
+            font_weight: item.font_weight,
+            bold_source: item.bold_source,
+            fixed_pitch: item.fixed_pitch,
+            fill_color: item.fill_color,
+            stroke_color: item.stroke_color,
+            render_mode: item.render_mode,
+            is_underline: item.is_underline,
+            is_strikeout: item.is_strikeout,
+            layout_strikeout: item.layout_strikeout,
+            rotation: item.rotation,
+            advance_known: item.advance_known,
+            item_type: item.item_type.clone(),
+            mcid: item.mcid,
+            baseline_shift: item.baseline_shift,
+        })
+    }
+    if leading_numeric < tokens.len() {
+        let annotation = ""
+        for i in leading_numeric..tokens.len() {
+            if annotation.len() > 0 { annotation.push(" ") }
+            annotation.push(tokens[i])
+        }
+        let last_x = if result.len() > 0 { result[result.len() - 1].x } else { item.x }
+        result.push(TextItem {
+            text: annotation,
+            x: last_x,
+            width: token_width,
+            y: item.y,
+            height: item.height,
+            font: item.font.clone(),
+            font_tag: item.font_tag.clone(),
+            legacy_symbol_rewrite: item.legacy_symbol_rewrite,
+            font_size: item.font_size,
+            page: item.page,
+            is_bold: item.is_bold,
+            is_italic: item.is_italic,
+            font_weight: item.font_weight,
+            bold_source: item.bold_source,
+            fixed_pitch: item.fixed_pitch,
+            fill_color: item.fill_color,
+            stroke_color: item.stroke_color,
+            render_mode: item.render_mode,
+            is_underline: item.is_underline,
+            is_strikeout: item.is_strikeout,
+            layout_strikeout: item.layout_strikeout,
+            rotation: item.rotation,
+            advance_known: item.advance_known,
+            item_type: item.item_type.clone(),
+            mcid: item.mcid,
+            baseline_shift: item.baseline_shift,
+        })
+    }
+    result
+}
+
+pub fn try_build_rect_guided_table(items: [TextItem], cluster_rects: [(f32, f32, f32, f32)]) -> Option<Table> {
+    if items.len() == 0 || cluster_rects.len() == 0 { return .None }
+    let x_lefts: Vec<f32> = []
+    for r in cluster_rects { x_lefts.push(r.0) }
+    x_lefts.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    let col_boundaries: Vec<f32> = []
+    for x in x_lefts {
+        if col_boundaries.len() == 0 || std.f32.abs(x - col_boundaries[col_boundaries.len() - 1]) > 2.0 {
+            col_boundaries.push(x)
+        }
+    }
+    if col_boundaries.len() < 5 { return .None }
+    if col_boundaries.len() >= 2 {
+        let spacings: Vec<f32> = []
+        for i in 0..(col_boundaries.len() - 1) { spacings.push(col_boundaries[i + 1] - col_boundaries[i]) }
+        spacings.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+        let median_spacing = spacings[spacings.len() / 2]
+        let threshold = median_spacing * 1.5
+        let filled: Vec<f32> = []
+        filled.push(col_boundaries[0])
+        for i in 1..col_boundaries.len() {
+            let gap = col_boundaries[i] - col_boundaries[i - 1]
+            if gap > threshold {
+                let n = std.f32.round(gap / median_spacing).to_u64()
+                if n >= 2 {
+                    let step = gap / n.to_f32()
+                    for j in 1..n { filled.push(col_boundaries[i - 1] + j.to_f32() * step) }
+                }
+            }
+            filled.push(col_boundaries[i])
+        }
+        col_boundaries = filled
+    }
+    let expanded_texts: Vec<TextItem> = []
+    let expanded_orig: Vec<u64> = []
+    for idx in 0..items.len() {
+        let splits = split_merged_numbers(items[idx], col_boundaries)
+        for split_item in splits {
+            expanded_texts.push(split_item.clone())
+            expanded_orig.push(idx)
+        }
+    }
+    let y_values: Vec<f32> = []
+    for item in expanded_texts { y_values.push(item.line_y()) }
+    y_values.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    let row_boundaries: Vec<f32> = []
+    for y in y_values {
+        if row_boundaries.len() == 0 || std.f32.abs(row_boundaries[row_boundaries.len() - 1] - y) > 5.0 {
+            row_boundaries.push(y)
+        }
+    }
+    if row_boundaries.len() == 0 { return .None }
+    let n_rows = row_boundaries.len()
+    let n_cols = col_boundaries.len()
+    let cells: Vec<Vec<str>> = []
+    let last_items: Vec<Vec<Option<u64>>> = []
+    for _ in 0..n_rows {
+        let row_cells: Vec<str> = []
+        let row_last: Vec<Option<u64>> = []
+        for _ in 0..n_cols { row_cells.push(""); row_last.push(.None) }
+        cells.push(row_cells)
+        last_items.push(row_last)
+    }
+    let used_indices: Vec<u64> = []
+    let col_spacing = if col_boundaries.len() >= 2 {
+        (col_boundaries[col_boundaries.len() - 1] - col_boundaries[0]) / (col_boundaries.len() - 1).to_f32()
+    } else { 20.0 }
+    let max_x = col_boundaries[col_boundaries.len() - 1] + col_spacing * 1.5
+    for ei in 0..expanded_texts.len() {
+        let item = expanded_texts[ei]
+        if item.x > max_x { continue }
+        let row: Option<u64> = .None
+        for ri in 0..row_boundaries.len() {
+            if std.f32.abs(row_boundaries[ri] - item.line_y()) <= 5.0 { row = .Some(ri); break }
+        }
+        let col: Option<u64> = .None
+        let k = col_boundaries.len()
+        while k > 0 {
+            k -= 1
+            if item.x >= col_boundaries[k] - 4.0 { col = .Some(k); break }
+        }
+        if row is .Some(r) && col is .Some(c) {
+            push_cell_item(mut cells[r][c], mut last_items[r][c], expanded_texts, ei, item.text.trim())
+            used_indices.push(expanded_orig[ei])
+        }
+    }
+    for ri in 0..cells.len() {
+        for ci in 0..cells[ri].len() {
+            let pos_opt: Option<u64> = try { .Some(cells[ri][ci].find("~~~")?) } catch { NotFound { .. } => .None }
+            if pos_opt is .Some(pos) {
+                cells[ri][ci] = cells[ri][ci][0..pos].trim_end().clone()
+            }
+        }
+    }
+    let best_row_fill: u64 = 0
+    for row in cells {
+        let n: u64 = 0
+        for c in row { if c.len() > 0 { n += 1 } }
+        if n > best_row_fill { best_row_fill = n }
+    }
+    if best_row_fill < 5 { return .None }
+    used_indices.sort()
+    used_indices.dedup()
+    .Some(Table.new(col_boundaries, row_boundaries, cells, used_indices))
+}
+
+pub struct VisualRow {
+    pub y: f32,
+    pub items: Vec<u64>,
+}
+
+pub struct KeyValueRow {
+    pub y: f32,
+    pub left: str,
+    pub right: str,
+    pub item_indices: Vec<u64>,
+}
+
+@derive(Copy)
+pub struct KeyValueSinglePairStats {
+    pub paired_rows: u64,
+    pub section_rows: u64,
+    pub raw_left_only_rows: u64,
+    pub raw_right_only_rows: u64,
+}
+
+pub fn normalize_key_value_rows(rows: Vec<KeyValueRow>, header_inferred: bool) -> Vec<KeyValueRow> {
+    let normalized: Vec<KeyValueRow> = []
+    for row in rows {
+        if row.left.len() == 0 && row.right.len() == 0 { continue }
+        if row.left.len() == 0 && row.right.len() > 0 {
+            let merged = false
+            if normalized.len() > 0 {
+                let last = normalized.len() - 1
+                if normalized[last].right.len() > 0 {
+                    append_key_value_text(mut normalized[last].right, row.right)
+                    for idx in row.item_indices { normalized[last].item_indices.push(idx) }
+                    merged = true
+                }
+            }
+            if !merged { normalized.push(row.clone()) }
+            continue
+        }
+        if row.left.len() > 0 && row.right.len() == 0 {
+            let normalized_len = normalized.len()
+            let merged = false
+            if normalized.len() > 0 {
+                let last = normalized.len() - 1
+                let last_is_header = header_inferred && normalized_len == 1
+                if !last_is_header && normalized[last].left.len() > 0 && normalized[last].right.len() > 0
+                    && key_value_left_continuation_allowed(normalized[last].left, row.left)
+                {
+                    append_key_value_text(mut normalized[last].left, row.left)
+                    for idx in row.item_indices { normalized[last].item_indices.push(idx) }
+                    merged = true
+                }
+            }
+            if !merged { normalized.push(row.clone()) }
+            continue
+        }
+        normalized.push(row.clone())
+    }
+    normalized
+}
+
+pub fn append_key_value_text(mut target: str, addition: str) {
+    let a = addition.trim()
+    if a.len() == 0 { return }
+    if target.trim().len() > 0 { target.push(" ") }
+    target.push(a)
+}
+
+pub fn key_value_left_continuation_allowed(previous_left: str, continuation: str) -> bool {
+    let trimmed = continuation.trim()
+    if trimmed.len() == 0 || looks_like_key_value_section_label(trimmed) { return false }
+    let previous = previous_left.trim_end()
+    let continuation_chars = std.text.char_count(trimmed)
+    let continuation_words = word_count_simple(trimmed)
+    tables_ends_with_any(previous, [45u32, 47u32, 44u32, 59u32, 58u32])
+        || first_alpha_is_lowercase(trimmed) || continuation_chars > 28 || continuation_words > 4
+}
+
+pub fn group_key_value_visual_rows(items: [TextItem], row_indices: Vec<u64>, y_tol: f32) -> Vec<VisualRow> {
+    let sorted = row_indices.clone()
+    sorted.sort_by { a, b =>
+        if items[b].y > items[a].y { .Less }
+        else if items[b].y < items[a].y { .Greater }
+        else if items[a].x > items[b].x { .Less }
+        else if items[a].x < items[b].x { .Greater }
+        else { .Equal }
+    }
+    let rows: Vec<VisualRow> = []
+    for idx in sorted {
+        let item = items[idx]
+        let found = false
+        for ri in 0..rows.len() {
+            if std.f32.abs(rows[ri].y - item.y) <= y_tol {
+                let len = rows[ri].items.len().to_f32()
+                rows[ri].y = (rows[ri].y * len + item.y) / (len + 1.0)
+                rows[ri].items.push(idx)
+                found = true
+                break
+            }
+        }
+        if !found {
+            let its: Vec<u64> = []
+            its.push(idx)
+            rows.push(VisualRow { y: item.y, items: its })
+        }
+    }
+    for ri in 0..rows.len() {
+        rows[ri].items.sort_by { a, b => if items[a].x > items[b].x { .Less } else if items[a].x < items[b].x { .Greater } else { .Equal } }
+    }
+    rows.sort_by { a, b => if a.y > b.y { .Less } else if a.y < b.y { .Greater } else { .Equal } }
+    rows
+}
+
+pub fn infer_key_value_split_x(rows: [VisualRow], items: [TextItem], median_font_size: f32) -> Option<f32> {
+    let min_gap = std.f32.max(median_font_size * 2.0, 24.0)
+    let splits: Vec<f32> = []
+    for row in rows {
+        if row.items.len() < 2 { continue }
+        let best_gap: f32 = 0.0
+        let best_split: Option<f32> = .None
+        for i in 0..(row.items.len() - 1) {
+            let left = items[row.items[i]]
+            let right = items[row.items[i + 1]]
+            let left_right = left.x + std.f32.max(left.width, 0.0)
+            let gap = right.x - left_right
+            if gap > best_gap { best_gap = gap; best_split = .Some(left_right + gap / 2.0) }
+        }
+        if best_gap >= min_gap {
+            if best_split is .Some(split) { splits.push(split) }
+        }
+    }
+    if splits.len() < 2 {
+        let paired_visual_rows: u64 = 0
+        for row in rows { if row.items.len() >= 2 { paired_visual_rows += 1 } }
+        if splits.len() == 1 && paired_visual_rows == 1 {
+            let all_small = rows.len() == 1
+            if !all_small {
+                all_small = true
+                for row in rows { if row.items.len() > 2 { all_small = false; break } }
+            }
+            if all_small { return .Some(splits[0]) }
+        }
+        return .None
+    }
+    median_f32(splits)
+}
+
+pub fn join_row_item_text(items: [TextItem], row_indices: [u64]) -> str {
+    let text = ""
+    let last: Option<u64> = .None
+    for idx in row_indices {
+        let trimmed = items[idx].text.trim()
+        if trimmed.len() > 0 { push_cell_item(mut text, mut last, items, idx, trimmed) }
+    }
+    normalize_cell_text(text)
+}
+
+pub fn normalize_cell_text(text: str) -> str {
+    let out = ""
+    for w in text.split_whitespace() {
+        if out.len() > 0 { out.push(" ") }
+        out.push(w)
+    }
+    out
+}
+
+pub fn key_value_first_pair_is_header(rows: [KeyValueRow]) -> bool {
+    if rows.len() == 0 { return false }
+    let first = rows[0]
+    if first.left.len() == 0 || first.right.len() == 0 { return false }
+    if !looks_like_key_value_header_cell(first.left) || !looks_like_key_value_header_cell(first.right) { return false }
+    for i in 1..rows.len() {
+        if rows[i].left.len() > 0 && rows[i].right.len() > 0 { return true }
+    }
+    false
+}
+
+pub fn looks_like_key_value_header_cell(cell: str) -> bool {
+    let trimmed = cell.trim()
+    if trimmed.len() < 2 || trimmed.len() > 40 { return false }
+    let words = word_count_simple(trimmed)
+    if words < 1 || words > 4 { return false }
+    let lower = trimmed.lower()
+    if lower == "yes" || lower == "no" || lower == "true" || lower == "false" || lower == "none" || lower == "n/a" || lower == "na" {
+        return false
+    }
+    let has_alpha = false
+    for c in trimmed.chars() {
+        if std.text.is_alphabetic(c) { has_alpha = true }
+        if c >= 48u32 && c <= 57u32 { return false }
+    }
+    has_alpha && !tables_ends_with_any(trimmed, [46u32, 44u32, 59u32, 58u32])
+}
+
+pub fn looks_like_key_value_label(cell: str) -> bool {
+    let trimmed = cell.trim()
+    if trimmed.len() < 2 || trimmed.len() > 90 { return false }
+    let words = word_count_simple(trimmed)
+    if words == 0 || words > 10 { return false }
+    if tables_ends_with_any(trimmed, [46u32, 44u32, 59u32]) { return false }
+    for c in trimmed.chars() { if std.text.is_alphabetic(c) { return true } }
+    false
+}
+
+pub fn key_value_rows_look_like_edgar_tags(rows: [KeyValueRow]) -> bool {
+    let paired_rows: u64 = 0
+    for row in rows { if row.left.len() > 0 && row.right.len() > 0 { paired_rows += 1 } }
+    if paired_rows < 2 { return false }
+    let tag_pairs: u64 = 0
+    for row in rows {
+        if row.left.len() > 0 && row.right.len() > 0 && is_edgar_tag_cell(row.left) { tag_pairs += 1 }
+    }
+    let first_marker = rows.len() > 0 && rows[0].left.lower() == "<s>" && rows[0].right.lower() == "<c>"
+    tag_pairs >= 3 || (first_marker && tag_pairs >= 2)
+}
+
+pub fn is_edgar_tag_cell(cell: str) -> bool {
+    let trimmed = cell.trim()
+    if !(trimmed.starts_with("<") && trimmed.ends_with(">")) { return false }
+    let inner = trimmed[1..trimmed.len() - 1]
+    if inner.len() == 0 || inner.len() > 48 { return false }
+    for ch in inner.chars() {
+        let ok = (ch >= 65u32 && ch <= 90u32) || (ch >= 48u32 && ch <= 57u32) || ch == 45u32 || ch == 95u32
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_edgar_table_boundary_cell(cell: str) -> bool {
+    let trimmed = cell.trim().lower()
+    trimmed == "<table>" || trimmed == "</table>"
+}
+
+pub fn key_value_single_pair_allowed(stats: KeyValueSinglePairStats, rows: [KeyValueRow], header_inferred: bool, left_x: f32, right_x: f32) -> bool {
+    if header_inferred || stats.paired_rows != 1 || stats.section_rows != 0 || rows.len() != 1 { return false }
+    if right_x - left_x < 60.0 { return false }
+    let row_opt: Option<KeyValueRow> = .None
+    for row in rows {
+        if row.left.len() > 0 && row.right.len() > 0 { row_opt = .Some(row.clone()); break }
+    }
+    if row_opt is .None { return false }
+    let row = row_opt ?? KeyValueRow { y: 0.0, left: "", right: "", item_indices: [] }
+    let left_chars = std.text.char_count(row.left)
+    let right_chars = std.text.char_count(row.right)
+    if left_chars < 2 || left_chars > 120 || right_chars == 0 { return false }
+    if key_value_cell_looks_like_sentence(row.left) { return false }
+    if stats.raw_left_only_rows == 0 && stats.raw_right_only_rows >= 2 && left_chars <= 70 && right_chars <= 1500 && looks_like_key_value_label(row.left) {
+        return true
+    }
+    if right_chars > 80 { return false }
+    if key_value_cell_looks_like_sentence(row.right) && !compact_key_value_scalar(row.right) { return false }
+    (looks_like_key_value_label(row.left) || left_chars <= 90) && compact_key_value_scalar(row.right)
+}
+
+pub fn compact_key_value_scalar(cell: str) -> bool {
+    let trimmed = cell.trim()
+    let chars = std.text.char_count(trimmed)
+    let words = word_count_simple(trimmed)
+    if trimmed.len() == 0 || chars > 60 || words > 6 || tables_ends_with_any(trimmed, [46u32, 33u32, 63u32]) { return false }
+    let lower = trimmed.lower()
+    let has_digit = false
+    for ch in trimmed.chars() { if ch >= 48u32 && ch <= 57u32 { has_digit = true; break } }
+    has_digit || lower == "yes" || lower == "no" || lower == "true" || lower == "false" || lower == "none" || lower == "n/a" || lower == "na" || words <= 4
+}
+
+pub fn looks_like_key_value_section_label(cell: str) -> bool {
+    let trimmed = cell.trim()
+    let chars = std.text.char_count(trimmed)
+    let words = word_count_simple(trimmed)
+    if words < 1 || words > 5 || chars < 2 || chars > 48 { return false }
+    if tables_ends_with_any(trimmed, [46u32, 44u32, 59u32, 58u32]) || first_alpha_is_lowercase(trimmed) { return false }
+    for ch in trimmed.chars() {
+        if ch == 46u32 || ch == 44u32 || ch == 59u32 || ch == 40u32 || ch == 41u32 || ch == 91u32 || ch == 93u32 { return false }
+    }
+    for ch in trimmed.chars() { if std.text.is_alphabetic(ch) { return true } }
+    false
+}
+
+pub fn first_alpha_is_lowercase(cell: str) -> bool {
+    for ch in cell.chars() {
+        if std.text.is_alphabetic(ch) { return tables_is_lower_char(ch) }
+    }
+    false
+}
+
+pub fn key_value_cell_looks_like_sentence(cell: str) -> bool {
+    let trimmed = cell.trim()
+    let chars = std.text.char_count(trimmed)
+    chars > 90 || word_count_simple(trimmed) > 12 || (chars > 42 && tables_ends_with_any(trimmed, [46u32, 33u32, 63u32]))
+}
+
+pub fn key_value_rows_look_like_prose(rows: [KeyValueRow], header_inferred: bool) -> bool {
+    let left_cells: u64 = 0
+    let left_prose_cells: u64 = 0
+    let left_label_like: u64 = 0
+    let total_left_chars: u64 = 0
+    let paired_rows: u64 = 0
+    let paired_sentence_rows: u64 = 0
+    let solo_prose_rows: u64 = 0
+    let start: u64 = if header_inferred { 1 } else { 0 }
+    for ri in start..rows.len() {
+        let row = rows[ri]
+        if row.left.len() > 0 && row.right.len() > 0 {
+            paired_rows += 1
+            let left = row.left.trim()
+            let right = row.right.trim()
+            let left_prose = key_value_cell_looks_like_sentence(left)
+            let right_prose = key_value_cell_looks_like_sentence(right)
+            left_cells += 1
+            total_left_chars += std.text.char_count(left)
+            if looks_like_key_value_label(left) { left_label_like += 1 }
+            if left_prose { left_prose_cells += 1 }
+            if left_prose && right_prose { paired_sentence_rows += 1 }
+        } else {
+            let solo = if row.left.len() == 0 { row.right.trim() } else { row.left.trim() }
+            if std.text.char_count(solo) > 70 || word_count_simple(solo) > 9
+                || (std.text.char_count(solo) > 35 && tables_ends_with_any(solo, [46u32, 33u32, 63u32]))
+            {
+                solo_prose_rows += 1
+            }
+        }
+    }
+    if paired_rows < 1 || left_cells == 0 { return true }
+    if solo_prose_rows >= 3 { return true }
+    if paired_rows >= 2 && paired_sentence_rows * 2 >= paired_rows { return true }
+    if !header_inferred && left_prose_cells * 2 >= left_cells { return true }
+    let avg_left_chars = total_left_chars.to_f32() / left_cells.to_f32()
+    !header_inferred && avg_left_chars > 70.0 && left_label_like * 2 < left_cells
+}
+
+pub fn marker_matrix_value_rows(rows: [KeyValueRow]) -> u64 {
+    let count: u64 = 0
+    for row in rows {
+        if row.left.len() > 0 && compact_marker_value(row.right) { count += 1 }
+    }
+    count
+}
+
+pub fn compact_marker_value(cell: str) -> bool {
+    let trimmed = cell.trim()
+    if trimmed.len() == 0 || std.text.char_count(trimmed) > 80 { return false }
+    for ch in trimmed.chars() { if std.text.is_alphabetic(ch) { return false } }
+    for ch in trimmed.chars() {
+        if (ch >= 48u32 && ch <= 57u32) || ch == 0x2022u32 || ch == 0x25CFu32 || ch == 0xB7u32 { return true }
+    }
+    false
+}
+
+pub fn significant_side_x_clusters(rows: [VisualRow], items: [TextItem], split_x: f32, left_side: bool) -> u64 {
+    let xs: Vec<f32> = []
+    for row in rows {
+        for idx in row.items {
+            let is_left = items[idx].x < split_x
+            if is_left == left_side { xs.push(items[idx].x) }
+        }
+    }
+    xs.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    let counts: Vec<u64> = []
+    let center: Option<f32> = .None
+    let count: u64 = 0
+    for x in xs {
+        if center is .Some(current) {
+            if std.f32.abs(x - current) <= 8.0 {
+                center = .Some((current * count.to_f32() + x) / (count + 1).to_f32())
+                count += 1
+            } else {
+                counts.push(count)
+                center = .Some(x)
+                count = 1
+            }
+        } else {
+            center = .Some(x)
+            count = 1
+        }
+    }
+    if count > 0 { counts.push(count) }
+    let out: u64 = 0
+    for c in counts { if c >= 2 { out += 1 } }
+    out
+}
+
+pub fn word_count_simple(cell: str) -> u64 {
+    let count: u64 = 0
+    for word in cell.split_whitespace() {
+        for c in word.chars() {
+            if std.text.is_alphanumeric(c) { count += 1; break }
+        }
+    }
+    count
+}
+
+pub fn median_f32(values: Vec<f32>) -> Option<f32> {
+    let kept: Vec<f32> = []
+    for v in values { if std.f32.is_finite(v) { kept.push(v) } }
+    if kept.len() == 0 { return .None }
+    kept.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    .Some(kept[kept.len() / 2])
+}
+
+pub fn is_superscript_marker_cell(value: str) -> bool {
+    let trimmed = value.trim()
+    if trimmed.len() == 0 || std.text.char_count(trimmed) > 2 { return false }
+    for ch in trimmed.chars() {
+        let ok = ch == 42u32 || ch == 35u32 || ch == 111u32 || ch == 79u32 || ch == 0xB0u32
+            || ch == 0xBAu32 || ch == 0x2020u32 || ch == 0x2021u32
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn merge_superscript_marker_rows(mut row_ys: Vec<f32>, mut cells: Vec<Vec<str>>) {
+    let row_idx: u64 = 0
+    while row_idx < cells.len() {
+        let non_empty: Vec<(u64, str)> = []
+        for col_idx in 0..cells[row_idx].len() {
+            let trimmed = cells[row_idx][col_idx].trim()
+            if trimmed.len() > 0 { non_empty.push((col_idx, trimmed.clone())) }
+        }
+        if non_empty.len() != 1 || !is_superscript_marker_cell(non_empty[0].1) {
+            row_idx += 1
+            continue
+        }
+        let marker_col = non_empty[0].0
+        let marker = non_empty[0].1.clone()
+        let prev: Option<(u64, f32)> = if row_idx > 0 { .Some((row_idx - 1, std.f32.abs(row_ys[row_idx - 1] - row_ys[row_idx]))) } else { .None }
+        let next: Option<(u64, f32)> = if row_idx + 1 < cells.len() { .Some((row_idx + 1, std.f32.abs(row_ys[row_idx] - row_ys[row_idx + 1]))) } else { .None }
+        let target: Option<u64> = .None
+        let best_gap: f32 = 1.0e30
+        if prev is .Some(p) && p.1 <= 10.0 && p.1 < best_gap { best_gap = p.1; target = .Some(p.0) }
+        if next is .Some(n) && n.1 <= 10.0 && n.1 < best_gap { best_gap = n.1; target = .Some(n.0) }
+        if target is .None { row_idx += 1; continue }
+        let ti = target ?? 0
+        if cells[ti][marker_col].trim().len() == 0 {
+            cells[ti][marker_col] = marker
+        } else {
+            cells[ti][marker_col].push(marker)
+        }
+        cells.remove(row_idx) ?? []
+        row_ys.remove(row_idx) ?? 0.0
+    }
+}
+
+pub fn try_build_key_value_table_from_rows(items: [TextItem], page: u32) -> Option<Table> {
+    let page_items: Vec<u64> = []
+    for idx in 0..items.len() {
+        let item = items[idx]
+        if item.page == page && item.text.trim().len() > 0 { page_items.push(idx) }
+    }
+    if page_items.len() < 2 { return .None }
+    let font_sizes: Vec<f32> = []
+    for idx in page_items { font_sizes.push(items[idx].font_size) }
+    let median_font_size = std.f32.max(median_f32(font_sizes) ?? 10.0, 1.0)
+    let y_tol = std.f32.clamp(median_font_size * 0.75, 4.0, 9.0)
+    let rows = group_key_value_visual_rows(items, page_items, y_tol)
+    if rows.len() == 0 || rows.len() > 80 { return .None }
+    let split_x = infer_key_value_split_x(rows, items, median_font_size) ?? return .None
+    let kv_rows: Vec<KeyValueRow> = []
+    let left_starts: Vec<f32> = []
+    let right_starts: Vec<f32> = []
+    for row in rows {
+        let left_items: Vec<u64> = []
+        let right_items: Vec<u64> = []
+        for idx in row.items {
+            if items[idx].x < split_x { left_items.push(idx) } else { right_items.push(idx) }
+        }
+        let left = join_row_item_text(items, left_items)
+        let right = join_row_item_text(items, right_items)
+        if left.len() == 0 && right.len() == 0 { continue }
+        let item_indices = row.items.clone()
+        item_indices.sort()
+        item_indices.dedup()
+        if left.len() > 0 && right.len() > 0 {
+            if left_items.len() > 0 { left_starts.push(items[left_items[0]].x) }
+            if right_items.len() > 0 { right_starts.push(items[right_items[0]].x) }
+        }
+        kv_rows.push(KeyValueRow { y: row.y, left, right, item_indices })
+    }
+    if kv_rows.len() == 0 { return .None }
+    let raw_left_only_rows: u64 = 0
+    let raw_right_only_rows: u64 = 0
+    for row in kv_rows {
+        if row.left.len() > 0 && row.right.len() == 0 { raw_left_only_rows += 1 }
+        if row.left.len() == 0 && row.right.len() > 0 { raw_right_only_rows += 1 }
+    }
+    let edgar_tag_rows = key_value_rows_look_like_edgar_tags(kv_rows)
+    if edgar_tag_rows {
+        let kept: Vec<KeyValueRow> = []
+        for row in kv_rows {
+            if row.right.len() > 0 || !is_edgar_table_boundary_cell(row.left) { kept.push(row.clone()) }
+        }
+        kv_rows = kept
+    }
+    let header_inferred = !edgar_tag_rows && key_value_first_pair_is_header(kv_rows)
+    let kv_rows = normalize_key_value_rows(kv_rows, header_inferred)
+    let paired_rows: u64 = 0
+    let section_rows: u64 = 0
+    let dangling_right_rows: u64 = 0
+    let left_label_like: u64 = 0
+    for row in kv_rows {
+        if row.left.len() > 0 && row.right.len() > 0 {
+            paired_rows += 1
+            if looks_like_key_value_label(row.left) { left_label_like += 1 }
+        } else if row.left.len() > 0 {
+            section_rows += 1
+        } else if row.right.len() > 0 {
+            dangling_right_rows += 1
+        }
+    }
+    if paired_rows < 1 { return .None }
+    if dangling_right_rows > 0 { return .None }
+    let left_x = median_f32(left_starts) ?? {
+        let m: f32 = std.f32.INFINITY
+        for row in rows {
+            for idx in row.items {
+                if items[idx].x < m { m = items[idx].x }
+            }
+        }
+        m
+    }
+    let right_x = median_f32(right_starts) ?? split_x
+    if !std.f32.is_finite(left_x) || !std.f32.is_finite(right_x) || right_x - left_x < 40.0 { return .None }
+    let stats = KeyValueSinglePairStats { paired_rows, section_rows, raw_left_only_rows, raw_right_only_rows }
+    let single_pair_allowed = key_value_single_pair_allowed(stats, kv_rows, header_inferred, left_x, right_x)
+    if (kv_rows.len() < 2 || paired_rows < 2) && !single_pair_allowed { return .None }
+    let data_pairs = if header_inferred { paired_rows - 1 } else { paired_rows }
+    if data_pairs < 1 { return .None }
+    if section_rows > paired_rows * 2 + 2 && !single_pair_allowed { return .None }
+    let label_rows_for_score = if header_inferred { paired_rows - 1 } else { paired_rows }
+    let label_like_for_score = if header_inferred && kv_rows.len() > 0 { left_label_like - 1 } else { left_label_like }
+    if !header_inferred && !edgar_tag_rows && label_rows_for_score >= 2 && label_like_for_score * 2 < label_rows_for_score { return .None }
+    let right_cluster_count = significant_side_x_clusters(rows, items, split_x, false)
+    let marker_rows = marker_matrix_value_rows(kv_rows)
+    if !single_pair_allowed && !edgar_tag_rows
+        && ((right_cluster_count >= 5 && paired_rows >= 3)
+            || (right_cluster_count >= 3 && marker_rows >= 3 && marker_rows * 2 >= paired_rows))
+    {
+        return .None
+    }
+    if !edgar_tag_rows && key_value_rows_look_like_prose(kv_rows, header_inferred) { return .None }
+    let table_rows: Vec<f32> = []
+    let cells: Vec<Vec<str>> = []
+    let item_indices: Vec<u64> = []
+    let start_idx: u64 = 0
+    if header_inferred {
+        let header = kv_rows[0]
+        table_rows.push(header.y)
+        let cell_row: Vec<str> = []
+        cell_row.push(header.left.clone())
+        cell_row.push(header.right.clone())
+        cells.push(cell_row)
+        for idx in header.item_indices { item_indices.push(idx) }
+        start_idx = 1
+    } else {
+        table_rows.push(if kv_rows.len() > 0 { kv_rows[0].y + y_tol } else { 0.0 })
+        let cell_row: Vec<str> = []
+        cell_row.push("Field")
+        cell_row.push("Value")
+        cells.push(cell_row)
+    }
+    for ri in start_idx..kv_rows.len() {
+        let row = kv_rows[ri]
+        if row.left.len() > 0 && row.right.len() > 0 {
+            table_rows.push(row.y)
+            let cell_row: Vec<str> = []
+            cell_row.push(row.left.clone())
+            cell_row.push(row.right.clone())
+            cells.push(cell_row)
+            for idx in row.item_indices { item_indices.push(idx) }
+        } else if row.left.len() > 0 {
+            table_rows.push(row.y)
+            let cell_row: Vec<str> = []
+            cell_row.push("Section")
+            cell_row.push(row.left.clone())
+            cells.push(cell_row)
+            for idx in row.item_indices { item_indices.push(idx) }
+        } else if row.right.len() > 0 {
+            if cells.len() > 0 {
+                let last = cells.len() - 1
+                if cells[last].len() > 1 {
+                    if cells[last][1].trim().len() > 0 { cells[last][1].push(" ") }
+                    cells[last][1].push(row.right)
+                    for idx in row.item_indices { item_indices.push(idx) }
+                }
+            }
+        }
+    }
+    if cells.len() < 2 { return .None }
+    item_indices.sort()
+    item_indices.dedup()
+    let columns: Vec<f32> = []
+    columns.push(left_x)
+    columns.push(right_x)
+    .Some(Table.new(columns, table_rows, cells, item_indices))
+}
+
+pub struct ColumnGrouping {
+    pub per_column_lines: Vec<Vec<TextLine>>,
+    pub row_ys: Vec<f32>,
+}
+
+pub fn group_column_lines(items: [TextItem], page: u32, columns: [ColumnRegion], excluded: [u64]) -> ColumnGrouping {
+    let col_buckets: Vec<Vec<TextItem>> = []
+    for ci in 0..columns.len() {
+        let bucket: Vec<TextItem> = []
+        col_buckets.push(bucket)
+    }
+    for item_idx in 0..items.len() {
+        let item = items[item_idx]
+        if item.page != page || tables_contains_u64(excluded, item_idx) { continue }
+        let item_left = item.x
+        let item_right = item.x + item.width
+        let spans: u64 = 0
+        for col in columns {
+            let overlap = std.f32.max(std.f32.min(item_right, col.x_max) - std.f32.max(item_left, col.x_min), 0.0)
+            if overlap > 0.0 { spans += 1 }
+        }
+        if spans > 1 { continue }
+        let best_col: u64 = 0
+        let best_overlap: f32 = -std.f32.INFINITY
+        for ci in 0..columns.len() {
+            let col = columns[ci]
+            let overlap = std.f32.max(std.f32.min(item_right, col.x_max) - std.f32.max(item_left, col.x_min), 0.0)
+            if overlap > best_overlap { best_overlap = overlap; best_col = ci }
+        }
+        col_buckets[best_col].push(item.clone())
+    }
+    let per_column_lines: Vec<Vec<TextLine>> = []
+    for ci in 0..col_buckets.len() {
+        let lines = group_into_lines_with_thresholds(col_buckets[ci].clone(), [], [])
+        per_column_lines.push(lines)
+    }
+    let row_ys: Vec<f32> = []
+    for col_lines in per_column_lines {
+        for line in col_lines {
+            let y = line.y
+            let exists = false
+            for ry in row_ys { if std.f32.abs(ry - y) < 5.0 { exists = true; break } }
+            if !exists { row_ys.push(y) }
+        }
+    }
+    row_ys.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    ColumnGrouping { per_column_lines, row_ys }
+}
+
+pub fn try_build_table_from_columns(items: [TextItem], page: u32) -> Option<Table> {
+    let columns = detect_columns(items, page, false)
+    if columns.len() < 4 { return .None }
+
+    let page_items: Vec<u64> = []
+    for idx in 0..items.len() {
+        if items[idx].page == page { page_items.push(idx) }
+    }
+    let y_tol: f32 = 3.0
+    let ys: Vec<f32> = []
+    for idx in page_items { ys.push(items[idx].y) }
+    ys.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    let deduped_ys: Vec<f32> = []
+    for y in ys {
+        let dup = false
+        for prev in deduped_ys { if std.f32.abs(prev - y) < y_tol { dup = true; break } }
+        if !dup { deduped_ys.push(y) }
+    }
+    let header_limit = std.num.min<u64>(5, deduped_ys.len())
+    for hi in 0..header_limit {
+        let header_y = deduped_ys[hi]
+        let row_items: Vec<u64> = []
+        for idx in page_items {
+            if std.f32.abs(items[idx].y - header_y) < y_tol { row_items.push(idx) }
+        }
+        if row_items.len() < columns.len() { continue }
+        let new_columns: Vec<ColumnRegion> = []
+        let did_split = false
+        for col in columns {
+            let col_items: Vec<u64> = []
+            for idx in row_items {
+                let item = items[idx]
+                if item.x >= col.x_min && item.x < col.x_max { col_items.push(idx) }
+            }
+            if col_items.len() >= 2 {
+                let sorted: Vec<f32> = []
+                for idx in col_items { sorted.push(items[idx].x) }
+                sorted.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+                let first_x = sorted[0]
+                let first_width: f32 = 0.0
+                for idx in col_items {
+                    if items[idx].x == first_x { first_width = items[idx].width; break }
+                }
+                let split_x = (first_x + first_width + sorted[1]) / 2.0
+                new_columns.push(ColumnRegion { x_min: col.x_min, x_max: split_x })
+                new_columns.push(ColumnRegion { x_min: split_x, x_max: col.x_max })
+                did_split = true
+            } else {
+                new_columns.push(col.clone())
+            }
+        }
+        if did_split {
+            columns = new_columns
+            break
+        }
+    }
+
+    let y_tol2: f32 = 5.0
+    let grouping = group_column_lines(items, page, columns, [])
+    let crossing: Vec<u64> = []
+    for item_idx in 0..items.len() {
+        let item = items[item_idx]
+        if item.page != page { continue }
+        let own: Option<u64> = .None
+        for ri in 0..grouping.row_ys.len() {
+            if std.f32.abs(grouping.row_ys[ri] - item.line_y()) < y_tol2 { own = .Some(ri); break }
+        }
+        if crosses_other_rows(item, grouping.row_ys, own) { crossing.push(item_idx) }
+    }
+    if crossing.len() > 0 {
+        grouping = group_column_lines(items, page, columns, crossing)
+    }
+    let per_column_lines = grouping.per_column_lines
+    let row_ys = grouping.row_ys
+
+    if is_newspaper_layout(per_column_lines, columns) { return .None }
+    if row_ys.len() < 3 || row_ys.len() > 40 { return .None }
+
+    let col_xs: Vec<f32> = []
+    for col in columns { col_xs.push(col.x_min) }
+    let cells: Vec<Vec<str>> = []
+    let last_items: Vec<Vec<Option<u64>>> = []
+    for ri in 0..row_ys.len() {
+        let row: Vec<str> = []
+        let last_row: Vec<Option<u64>> = []
+        for ci in 0..columns.len() {
+            row.push("")
+            last_row.push(.None)
+        }
+        cells.push(row)
+        last_items.push(last_row)
+    }
+    let item_indices: Vec<u64> = []
+
+    for item_idx in 0..items.len() {
+        let item = items[item_idx]
+        if item.page != page { continue }
+        let item_left = item.x
+        let item_right = item.x + item.width
+        let best_col: Option<u64> = .None
+        let best_overlap: f32 = 0.0
+        let span_count: u64 = 0
+        for ci in 0..columns.len() {
+            let col = columns[ci]
+            let overlap = std.f32.max(std.f32.min(item_right, col.x_max) - std.f32.max(item_left, col.x_min), 0.0)
+            if overlap > 0.0 { span_count += 1 }
+            if overlap > best_overlap { best_overlap = overlap; best_col = .Some(ci) }
+        }
+        if span_count > 1 || best_col is .None { continue }
+        let col = best_col ?? 0
+        let row_opt: Option<u64> = .None
+        for ri in 0..row_ys.len() {
+            if std.f32.abs(row_ys[ri] - item.line_y()) < y_tol2 { row_opt = .Some(ri); break }
+        }
+        if tables_contains_u64(crossing, item_idx) { continue }
+        if row_opt is .Some(r) {
+            let cell = cells[r][col].clone()
+            let last = last_items[r][col]
+            push_cell_item(mut cell, mut last, items, item_idx, item.text.clone())
+            cells[r][col] = cell
+            last_items[r][col] = last
+            item_indices.push(item_idx)
+        }
+    }
+    merge_superscript_marker_rows(mut row_ys, mut cells)
+
+    let total_cells = (row_ys.len() * columns.len()).to_f32()
+    let filled_cells: u64 = 0
+    for row in cells {
+        for cell in row { if cell.trim().len() > 0 { filled_cells += 1 } }
+    }
+    let fill_rate = filled_cells.to_f32() / total_cells
+    if fill_rate < 0.15 { return .None }
+
+    let multi_col_rows: u64 = 0
+    for row in cells {
+        let non_empty: u64 = 0
+        for cell in row { if cell.trim().len() > 0 { non_empty += 1 } }
+        if non_empty >= 2 { multi_col_rows += 1 }
+    }
+    if multi_col_rows * 2 < row_ys.len() { return .None }
+
+    let cell_lengths: Vec<u64> = []
+    for row in cells {
+        for cell in row {
+            let t = cell.trim()
+            if t.len() > 0 { cell_lengths.push(t.len()) }
+        }
+    }
+    if cell_lengths.len() > 0 {
+        let sum: u64 = 0
+        for l in cell_lengths { sum += l }
+        let avg_cell_len = sum.to_f32() / cell_lengths.len().to_f32()
+        if avg_cell_len > 40.0 { return .None }
+        let long_cells: u64 = 0
+        for l in cell_lengths { if l > 80 { long_cells += 1 } }
+        if long_cells.to_f32() / cell_lengths.len().to_f32() > 0.10 { return .None }
+    }
+
+    let prose_cells: u64 = 0
+    for row in cells {
+        for cell in row {
+            let t = cell.trim()
+            if t.len() > 20 && tables_ends_with_any(t, [46u32, 33u32, 63u32, 58u32]) { prose_cells += 1 }
+        }
+    }
+    if filled_cells > 0 && prose_cells.to_f32() / filled_cells.to_f32() > 0.15 { return .None }
+
+    let items_per_col: Vec<u64> = []
+    for ci in 0..columns.len() { items_per_col.push(0) }
+    for row in cells {
+        for ci in 0..row.len() {
+            if row[ci].trim().len() > 0 { items_per_col[ci] += 1 }
+        }
+    }
+    let max_col_items: u64 = 0
+    for n in items_per_col { if n > max_col_items { max_col_items = n } }
+    if filled_cells > 0 && max_col_items.to_f32() / filled_cells.to_f32() > 0.60 { return .None }
+
+    .Some(Table.new(col_xs, row_ys, cells, item_indices))
+}

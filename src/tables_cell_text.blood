@@ -1,0 +1,264 @@
+namespace pdf_inspector
+
+// Table-cell text rendering and shared script helpers.
+
+pub fn is_text_layout_item(item: TextItem) -> bool {
+    !(item.item_type is .Image)
+}
+
+pub fn is_horizontal_item(item: TextItem) -> bool {
+    let r = std.f32.rem_euclid(item.rotation, 360.0)
+    let vertical = (r > 45.0 && r < 135.0) || (r > 225.0 && r < 315.0)
+    !vertical
+}
+
+pub fn is_upright_item(item: TextItem) -> bool {
+    let r = std.f32.rem_euclid(item.rotation, 360.0)
+    r <= 45.0 || r >= 315.0
+}
+
+pub fn is_script_item(item: TextItem) -> bool {
+    item.baseline_shift != 0.0
+}
+
+pub fn tables_stacked_fraction_slash(prev: TextItem, item: TextItem) -> bool {
+    if !(prev.baseline_shift > 0.0 && item.baseline_shift < 0.0) { return false }
+    let max_fs = std.f32.max(prev.font_size, item.font_size)
+    if std.f32.abs(prev.line_y() - item.line_y()) > max_fs * 0.5 { return false }
+    let pt = prev.text.trim()
+    let it = item.text.trim()
+    if pt.len() == 0 || it.len() == 0 { return false }
+    let pd = true
+    for c in pt.chars() { if !std.text.is_alphanumeric(c) { pd = false; break } }
+    let id = true
+    for c in it.chars() { if !std.text.is_alphanumeric(c) { id = false; break } }
+    pd && id && item.x < prev.x + prev.width && prev.x < item.x + item.width
+}
+
+pub fn tables_script_edge_needs_space(prev: TextItem, item: TextItem, result: str, text: str) -> Option<bool> {
+    if !(prev.baseline_shift != 0.0 || item.baseline_shift != 0.0) { return .None }
+    if tables_stacked_fraction_slash(prev, item) { return .Some(false) }
+    let max_fs = std.f32.max(prev.font_size, item.font_size)
+    if std.f32.abs(prev.line_y() - item.line_y()) > max_fs * 0.5 { return .Some(true) }
+    let curr = text.trim_start()
+    let prev_trim = prev.text.trim_end()
+    let prev_last: std.text.Char = 32u32
+    for c in prev_trim.chars() { prev_last = c }
+    let curr_first: std.text.Char = 32u32
+    for c in curr.chars() { curr_first = c; break }
+    let prev_edge = prev_last == 45u32 || prev_last == 40u32 || prev_last == 91u32 || prev_last == 123u32
+    let curr_punct = curr_first == 46u32 || curr_first == 44u32 || curr_first == 59u32 || curr_first == 58u32
+        || curr_first == 33u32 || curr_first == 63u32 || curr_first == 41u32 || curr_first == 93u32 || curr_first == 125u32
+    if result.ends_with(" ") || result.ends_with("-") || result.ends_with("(") || result.ends_with("[") || result.ends_with("{")
+        || prev.text.ends_with(" ") || prev_edge || text.starts_with(" ") || curr.starts_with("-") || curr_punct
+    {
+        return .Some(false)
+    }
+    let gap = if prev.x <= item.x { item.x - (prev.x + prev.width) } else { prev.x - (item.x + item.width) }
+    .Some(gap >= max_fs * 0.12)
+}
+
+pub fn tables_push_item_text(mut result: str, item: TextItem, text: str) {
+    if item.baseline_shift > 0.0 {
+        result.push("<sup>")
+        result.push(text)
+        result.push("</sup>")
+    } else if item.baseline_shift < 0.0 {
+        result.push("<sub>")
+        result.push(text)
+        result.push("</sub>")
+    } else {
+        result.push(text)
+    }
+}
+
+pub fn cell_fragment(item: TextItem, text: str) -> str {
+    let fragment = ""
+    tables_push_item_text(mut fragment, item, text)
+    fragment
+}
+
+pub fn join_cell_items(items: [TextItem], indices: [u64]) -> str {
+    let result = ""
+    let last_idx: Option<u64> = .None
+    for k in 0..indices.len() {
+        let idx = indices[k]
+        let item = items[idx]
+        let text = item.text.trim()
+        if text.len() == 0 { continue }
+        if last_idx is .Some(prev_idx) {
+            let prev_item = items[prev_idx]
+            let prev_ends_with_hyphen = result.ends_with("-")
+            let curr_is_hyphen = text == "-"
+            let curr_starts_with_hyphen = text.starts_with("-")
+            let prev_ends_with_open_delimiter = result.ends_with("(") || result.ends_with("[") || result.ends_with("{")
+            let curr_starts_with_close_delimiter = text.starts_with(")") || text.starts_with("]") || text.starts_with("}")
+            let font_ratio = item.font_size / prev_item.font_size
+            let reverse_font_ratio = prev_item.font_size / item.font_size
+            let y_diff = std.f32.abs(item.y - prev_item.y)
+            let is_sub_super = font_ratio < 0.85 && y_diff > 1.0
+            let was_sub_super = reverse_font_ratio < 0.85 && y_diff > 1.0
+            let needs_space = false
+            if tables_script_edge_needs_space(prev_item, item, result, text) is .Some(v) {
+                needs_space = v
+            } else {
+                needs_space = !(prev_ends_with_hyphen || curr_is_hyphen || curr_starts_with_hyphen
+                    || is_sub_super || was_sub_super || prev_ends_with_open_delimiter || curr_starts_with_close_delimiter)
+            }
+            if needs_space { result.push(" ") }
+            if tables_stacked_fraction_slash(prev_item, item) { result.push("/") }
+            tables_push_item_text(mut result, item, text)
+        } else {
+            tables_push_item_text(mut result, item, text)
+        }
+        last_idx = .Some(idx)
+    }
+    result
+}
+
+pub fn push_cell_item(mut cell: str, mut last: Option<u64>, items: [TextItem], item_idx: u64, text: str) {
+    if text.trim().len() == 0 { return }
+    let item = items[item_idx]
+    if cell.len() > 0 {
+        let needs_space = true
+        if last is .Some(prev_idx) {
+            let prev = items[prev_idx]
+            if tables_script_edge_needs_space(prev, item, cell, text) is .Some(v) {
+                needs_space = v
+            }
+            if tables_stacked_fraction_slash(prev, item) { cell.push("/") }
+        }
+        if needs_space { cell.push(" ") }
+    }
+    tables_push_item_text(mut cell, item, text)
+    last = .Some(item_idx)
+}
+
+priv fn tables_is_script_marker_content(content: str) -> bool {
+    let t = content.trim()
+    if t.len() == 0 { return false }
+    for c in t.chars() {
+        let ok = (c >= 48u32 && c <= 57u32) || c == 40u32 || c == 41u32 || c == 91u32 || c == 93u32
+            || c == 42u32 || c == 0x2020u32 || c == 0x2021u32 || c == 0xA7u32 || c == 0xB6u32
+            || c == 44u32 || c == 32u32
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn tables_has_script_markup(text: str) -> bool {
+    text.contains("<sup>") || text.contains("<sub>")
+}
+
+// Split cell text into segments: returns Vec<(bool, str)> where bool true = span.
+priv fn tables_script_segments(text: str) -> Vec<(bool, str)> {
+    let segments: Vec<(bool, str)> = []
+    let rest: str = text.clone()
+    loop {
+        let sup_idx: Option<u64> = try { .Some(rest.find("<sup>")?) } catch { NotFound { .. } => .None }
+        let sub_idx: Option<u64> = try { .Some(rest.find("<sub>")?) } catch { NotFound { .. } => .None }
+        let open: u64 = 0
+        let tag = ""
+        let close = ""
+        if sup_idx is .Some(a) && sub_idx is .Some(b) {
+            if a <= b { open = a; tag = "<sup>"; close = "</sup>" }
+            else { open = b; tag = "<sub>"; close = "</sub>" }
+        } else if sup_idx is .Some(a) {
+            open = a; tag = "<sup>"; close = "</sup>"
+        } else if sub_idx is .Some(b) {
+            open = b; tag = "<sub>"; close = "</sub>"
+        } else {
+            break
+        }
+        if open > 0 { segments.push((false, rest[0..open].clone())) }
+        let body: str = rest[open + tag.len()..].clone()
+        let close_idx: Option<u64> = try { .Some(body.find(close)?) } catch { NotFound { .. } => .None }
+        if close_idx is .Some(i) {
+            segments.push((true, body[0..i].clone()))
+            rest = body[i + close.len()..].clone()
+        } else {
+            rest = body.clone()
+        }
+    }
+    if rest.len() > 0 { segments.push((false, rest.clone())) }
+    segments
+}
+
+pub fn strip_script_markup(text: str) -> str {
+    if !tables_has_script_markup(text) { return text.clone() }
+    let out = ""
+    for seg in tables_script_segments(text) {
+        out.push(seg.1)
+    }
+    out
+}
+
+pub fn strip_marker_spans(text: str) -> str {
+    if !tables_has_script_markup(text) { return text.clone() }
+    let out = ""
+    for seg in tables_script_segments(text) {
+        if !seg.0 { out.push(seg.1) }
+        else if !tables_is_script_marker_content(seg.1) { out.push(seg.1) }
+    }
+    out
+}
+
+pub fn strip_script_spans(text: str) -> str {
+    if !tables_has_script_markup(text) { return text.clone() }
+    let out = ""
+    for seg in tables_script_segments(text) {
+        if !seg.0 { out.push(seg.1) }
+    }
+    out
+}
+
+pub fn has_letter_script_span(text: str) -> bool {
+    if !tables_has_script_markup(text) { return false }
+    for seg in tables_script_segments(text) {
+        if seg.0 && !tables_is_script_marker_content(seg.1) { return true }
+    }
+    false
+}
+
+pub fn tables_is_rtl_cp(c: u32) -> bool {
+    (c >= 0x590u32 && c <= 0x6FFu32) || (c >= 0x750u32 && c <= 0x77Fu32)
+        || (c >= 0xFB50u32 && c <= 0xFDFFu32) || (c >= 0xFE70u32 && c <= 0xFEFFu32)
+}
+
+pub fn is_rtl_text_indices(items: [TextItem], indices: [u64]) -> bool {
+    let rtl: u64 = 0
+    let ltr: u64 = 0
+    for k in 0..indices.len() {
+        let text = items[indices[k]].text
+        for c in text.chars() {
+            if !std.text.is_alphabetic(c) { continue }
+            if tables_is_rtl_cp(c) { rtl += 1 }
+            else { ltr += 1 }
+        }
+    }
+    rtl > 0 && rtl > ltr
+}
+
+pub fn sort_rtl_cell_items(items: [TextItem], mut indices: Vec<u64>) {
+    indices.sort_by { a, b => items[b].line_y().cmp(items[a].line_y()) }
+    let start: u64 = 0
+    while start < indices.len() {
+        let y0 = items[indices[start]].line_y()
+        let end = start + 1
+        while end < indices.len() && std.f32.abs(items[indices[end]].line_y() - y0) <= 2.0 {
+            end += 1
+        }
+        // Sort the band right-to-left by x.
+        let n = end - start
+        for a in 1..n {
+            let key = indices[start + a]
+            let b = a
+            while b > 0 && items[indices[start + b - 1]].x < items[key].x {
+                indices[start + b] = indices[start + b - 1]
+                b -= 1
+            }
+            indices[start + b] = key
+        }
+        start = end
+    }
+}
