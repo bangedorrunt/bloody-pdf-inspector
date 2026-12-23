@@ -1,0 +1,101 @@
+namespace pdf_inspector
+
+// Financial token splitting for consolidated value items.
+
+pub fn is_numeric_token(tok: str) -> bool {
+    if tok.len() == 0 { return false }
+    let has_digit = false
+    for c in tok.chars() {
+        if c >= 48u32 && c <= 57u32 { has_digit = true }
+        else if c == 44u32 || c == 46u32 || c == 40u32 || c == 41u32 || c == 45u32 || c == 43u32 || c == 37u32 {}
+        else { return false }
+    }
+    has_digit
+}
+
+pub fn is_dash_token(tok: str) -> bool {
+    tok == "\u{2014}" || tok == "\u{2013}" || tok == "-" || tok == "\u{2012}"
+}
+
+pub fn has_alphabetic_words(text: str) -> bool {
+    let consecutive: u32 = 0
+    for c in text.chars() {
+        if std.text.is_alphabetic(c) {
+            consecutive += 1
+            if consecutive >= 2 { return true }
+        } else {
+            consecutive = 0
+        }
+    }
+    false
+}
+
+pub fn tokenize_financial_values(text: str) -> Option<Vec<str>> {
+    let tokens = text.split_whitespace()
+    if tokens.len() == 0 { return .None }
+    let values: Vec<str> = []
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if tok == "$" {
+            if i + 1 < tokens.len() && is_numeric_token(tokens[i + 1]) {
+                let v = "$ "
+                v.push(tokens[i + 1])
+                values.push(v)
+                i += 2
+            } else {
+                return .None
+            }
+        } else if is_numeric_token(tok) || is_dash_token(tok) {
+            values.push(tok.clone())
+            i += 1
+        } else {
+            return .None
+        }
+    }
+    if values.len() == 0 { .None } else { .Some(values) }
+}
+
+pub fn try_split_financial_item(item: TextItem) -> Option<Vec<TextItem>> {
+    if item.width <= item.font_size * 20.0 { return .None }
+    if has_alphabetic_words(item.text) { return .None }
+    let values = tokenize_financial_values(item.text) ?? return .None
+    if values.len() < 3 { return .None }
+    let n = values.len().to_f32()
+    let spacing = item.width / n
+    let sub_width = spacing * 0.9
+    let sub_items: Vec<TextItem> = []
+    for i in 0..values.len() {
+        let val = values[i]
+        let x = item.x + spacing * i.to_f32() + spacing * 0.5
+        sub_items.push(TextItem {
+            text: val.clone(),
+            x,
+            y: item.y,
+            width: sub_width,
+            height: item.height,
+            font: item.font.clone(),
+            font_tag: item.font_tag.clone(),
+            legacy_symbol_rewrite: item.legacy_symbol_rewrite,
+            font_size: item.font_size,
+            page: item.page,
+            is_bold: item.is_bold,
+            is_italic: item.is_italic,
+            font_weight: item.font_weight,
+            bold_source: item.bold_source,
+            fixed_pitch: item.fixed_pitch,
+            fill_color: item.fill_color,
+            stroke_color: item.stroke_color,
+            render_mode: item.render_mode,
+            is_underline: item.is_underline,
+            is_strikeout: item.is_strikeout,
+            layout_strikeout: item.layout_strikeout,
+            rotation: item.rotation,
+            advance_known: item.advance_known,
+            item_type: item.item_type.clone(),
+            mcid: item.mcid,
+            baseline_shift: item.baseline_shift,
+        })
+    }
+    .Some(sub_items)
+}

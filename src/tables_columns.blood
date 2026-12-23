@@ -1,0 +1,568 @@
+namespace pdf_inspector
+
+// Column detection and line grouping approximations used by the table
+// column builder. Ported from extractor/layout.rs where the Blood extractor
+// has no equivalent yet.
+
+@derive(Copy, Show)
+pub struct ColumnRegion {
+    pub x_min: f32,
+    pub x_max: f32,
+}
+
+pub fn tables_effective_width(item: TextItem) -> f32 {
+    if item.width > 0.0 { item.width }
+    else { std.text.char_count(item.text).to_f32() * item.font_size * 0.5 }
+}
+
+pub fn tables_is_text_layout_item(item: TextItem) -> bool {
+    !(item.item_type is .Image)
+}
+
+pub fn group_into_lines_with_thresholds(items: Vec<TextItem>, page_thresholds: [f32], table_pages: [u32]) -> Vec<TextLine> {
+    group_into_lines(items)
+}
+
+pub fn detect_columns(items: [TextItem], page: u32, page_has_table: bool) -> Vec<ColumnRegion> {
+    let page_items: Vec<u64> = []
+    for idx in 0..items.len() {
+        if items[idx].page == page && tables_is_text_layout_item(items[idx]) { page_items.push(idx) }
+    }
+    if page_items.len() == 0 { return [] }
+
+    let min_left: f32 = std.f32.INFINITY
+    let max_right: f32 = -std.f32.INFINITY
+    let total: u64 = 0
+    for idx in page_items {
+        let item = items[idx]
+        let left = item.x
+        let width = tables_effective_width(item)
+        if std.f32.is_finite(left) && std.f32.is_finite(left + width) {
+            if left < min_left { min_left = left }
+            if left + width > max_right { max_right = left + width }
+            total += 1
+        }
+    }
+    if total == 0 { return [] }
+
+    let x_min: f32 = min_left
+    let x_max: f32 = max_right
+    if max_right - min_left > 14400.0 {
+        let spans: Vec<(f32, f32)> = []
+        for idx in page_items {
+            let item = items[idx]
+            let left = item.x
+            let width = tables_effective_width(item)
+            if std.f32.is_finite(left) && std.f32.is_finite(left + width) { spans.push((left, width)) }
+        }
+        spans.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+        let core_start: u64 = 0
+        let core_end: u64 = spans.len()
+        let best_start: u64 = 0
+        let best_end: u64 = spans.len()
+        let best_len: u64 = 0
+        let start: u64 = 0
+        for i in 1..=spans.len() {
+            if i < spans.len() && spans[i].0 - spans[i - 1].0 <= 14400.0 { continue }
+            if i - start > best_len { best_len = i - start; best_start = start; best_end = i }
+            start = i
+        }
+        core_start = best_start
+        core_end = best_end
+        let dropped = spans.len() - (core_end - core_start)
+        if dropped.to_f32() > spans.len().to_f32() * 0.10 {
+            core_start = 0
+            core_end = spans.len()
+        }
+        if core_end > core_start {
+            let lo = spans[core_start].0
+            let widest_left = spans[core_end - 1].0
+            let max_run_width = (widest_left - lo) + 14400.0
+            let hi: f32 = widest_left
+            for si in core_start..core_end {
+                let (left, width) = spans[si]
+                if width <= max_run_width && left + width > hi { hi = left + width }
+            }
+            x_min = lo
+            x_max = hi
+        }
+    }
+
+    let page_width = x_max - x_min
+    if !std.f32.is_finite(page_width) || page_width < 200.0 {
+        let out: Vec<ColumnRegion> = []
+        out.push(ColumnRegion { x_min, x_max })
+        return out
+    }
+    if page_items.len() < 20 {
+        let out: Vec<ColumnRegion> = []
+        out.push(ColumnRegion { x_min, x_max })
+        return out
+    }
+
+    let max_bins: u64 = 65536
+    let bin_width = std.f32.max(2.0, page_width / max_bins.to_f32())
+    let wide_threshold = page_width * 0.6
+    let num_bins_f = page_width / bin_width
+    let num_bins = std.f32.max(1.0, std.f32.min(-std.f32.floor(-num_bins_f), max_bins.to_f32())).to_u64()
+    let histogram: Vec<u32> = Vec.filled(num_bins, 0u32)
+    for idx in page_items {
+        let item = items[idx]
+        let w = tables_effective_width(item)
+        if w > wide_threshold { continue }
+        let left_f = std.f32.floor((item.x - x_min) / bin_width)
+        let right_f = -std.f32.floor(-((item.x + w - x_min) / bin_width))
+        let left = if left_f < 0.0 { 0u64 } else { left_f.to_u64() }
+        let right = if right_f < 0.0 { 0u64 } else { right_f.to_u64() }
+        let l = std.num.min<u64>(left, num_bins)
+        let r = std.num.min<u64>(right, num_bins)
+        for b in l..r { histogram[b] += 1 }
+    }
+
+    let max_count: u32 = 0
+    for b in 0..num_bins { if histogram[b] > max_count { max_count = histogram[b] } }
+    let noise_threshold = (max_count.to_f32() * 0.15).to_u32()
+
+    let valleys: Vec<(u64, u64)> = []
+    let valley_start: Option<u64> = .None
+    for i in 0..num_bins {
+        if histogram[i] <= noise_threshold {
+            if valley_start is .None { valley_start = .Some(i) }
+        } else if valley_start is .Some(start) {
+            valleys.push((start, i))
+            valley_start = .None
+        }
+    }
+    if valley_start is .Some(start) { valleys.push((start, num_bins)) }
+
+    let margin_threshold = page_width * 0.05
+    let filtered: Vec<(u64, u64)> = []
+    for v in valleys {
+        let width_pts = (v.1 - v.0).to_f32() * bin_width
+        if width_pts < 8.0 { continue }
+        let center_pts = ((v.0 + v.1).to_f32() / 2.0) * bin_width
+        if center_pts > margin_threshold && center_pts < page_width - margin_threshold { filtered.push(v) }
+    }
+
+    if filtered.len() == 0 && page_items.len() >= 30 {
+        let rel = find_relative_valleys(histogram, num_bins, bin_width, page_width, margin_threshold)
+        if rel.len() > 0 {
+            let result = validate_and_build_columns(rel, items, page_items, x_min, bin_width, x_max, 10, 0.30, true)
+            if result.len() > 1 {
+                if columns_have_prose(result, items, page_items) { return result }
+            }
+        }
+        if !page_has_table {
+            if try_xy_cut_split(items, page_items, x_min, x_max) is .Some(cols) { return cols }
+        }
+        let out: Vec<ColumnRegion> = []
+        out.push(ColumnRegion { x_min, x_max })
+        return out
+    }
+
+    let result = validate_and_build_columns(filtered, items, page_items, x_min, bin_width, x_max, 10, 0.30, true)
+    if result.len() > 1 { return result }
+    let result2 = validate_and_build_columns(filtered, items, page_items, x_min, bin_width, x_max, 10, 0.30, false)
+    if result2.len() > 1 { return result2 }
+    if page_items.len() >= 20 && !page_has_table {
+        if try_xy_cut_split(items, page_items, x_min, x_max) is .Some(cols) { return cols }
+    }
+    let out: Vec<ColumnRegion> = []
+    out.push(ColumnRegion { x_min, x_max })
+    out
+}
+
+pub fn find_relative_valleys(histogram: [u32], num_bins: u64, bin_width: f32, page_width: f32, margin_threshold: f32) -> Vec<(u64, u64)> {
+    if num_bins < 10 { return [] }
+    let smoothed: Vec<f32> = Vec.filled(num_bins, 0.0)
+    for i in 0..num_bins {
+        let lo = if i > 2 { i - 2 } else { 0 }
+        let hi = std.num.min<u64>(i + 3, num_bins)
+        let sum: u64 = 0
+        for j in lo..hi { sum += histogram[j].to_u64() }
+        smoothed[i] = sum.to_f32() / (hi - lo).to_f32()
+    }
+    let candidates: Vec<(u64, f32, f32)> = []
+    let peak_window: u64 = 25
+    if num_bins > peak_window * 2 {
+        for i in peak_window..(num_bins - peak_window) {
+            let val = smoothed[i]
+            if val < 1.0 { continue }
+            let local_lo = if i > 3 { i - 3 } else { 0 }
+            let local_hi = std.num.min<u64>(i + 4, num_bins)
+            let is_local_min = true
+            for j in local_lo..local_hi {
+                if smoothed[j] < val - 0.5 { is_local_min = false; break }
+            }
+            if !is_local_min { continue }
+            let left_peak: f32 = 0.0
+            for j in (i - peak_window)..i { if smoothed[j] > left_peak { left_peak = smoothed[j] } }
+            let right_peak: f32 = 0.0
+            let rhi = std.num.min<u64>(i + 1 + peak_window, num_bins)
+            for j in (i + 1)..rhi { if smoothed[j] > right_peak { right_peak = smoothed[j] } }
+            if left_peak < 20.0 || right_peak < 20.0 { continue }
+            let peak_balance = std.f32.min(left_peak, right_peak) / std.f32.max(left_peak, right_peak)
+            if peak_balance < 0.40 { continue }
+            let ref_peak = std.f32.min(left_peak, right_peak)
+            let contrast = val / ref_peak
+            if contrast < 0.60 {
+                let center_pts = i.to_f32() * bin_width
+                if center_pts > margin_threshold && center_pts < page_width - margin_threshold {
+                    candidates.push((i, val, contrast))
+                }
+            }
+        }
+    }
+    if candidates.len() == 0 { return [] }
+    let valleys: Vec<(u64, u64)> = []
+    let best_bin = candidates[0].0
+    let best_contrast = candidates[0].2
+    for ci in 1..candidates.len() {
+        let prev_bin = candidates[ci - 1].0
+        let next_bin = candidates[ci].0
+        let next_contrast = candidates[ci].2
+        if next_bin - prev_bin <= 5 {
+            if next_contrast < best_contrast { best_bin = next_bin; best_contrast = next_contrast }
+        } else {
+            let half: u64 = 2
+            valleys.push((if best_bin > half { best_bin - half } else { 0 }, std.num.min<u64>(best_bin + half + 1, num_bins)))
+            best_bin = next_bin
+            best_contrast = next_contrast
+        }
+    }
+    let half: u64 = 2
+    valleys.push((if best_bin > half { best_bin - half } else { 0 }, std.num.min<u64>(best_bin + half + 1, num_bins)))
+    if valleys.len() > 1 {
+        let best_idx: u64 = 0
+        let best_c: f32 = 1.0e30
+        for vi in 0..valleys.len() {
+            let mid = (valleys[vi].0 + valleys[vi].1) / 2
+            let cmin: f32 = 1.0e30
+            for c in candidates {
+                let diff = if c.0 > mid { c.0 - mid } else { mid - c.0 }
+                if diff <= 5 && c.2 < cmin { cmin = c.2 }
+            }
+            if cmin < best_c { best_c = cmin; best_idx = vi }
+        }
+        let out: Vec<(u64, u64)> = []
+        out.push(valleys[best_idx])
+        return out
+    }
+    valleys
+}
+
+pub fn is_list_marker_column(items: [TextItem], indices: [u64]) -> bool {
+    if indices.len() == 0 { return false }
+    let marker_count: u64 = 0
+    for idx in indices {
+        let t = items[idx].text.trim()
+        let chars: Vec<std.text.Char> = []
+        for c in t.chars() { chars.push(c) }
+        if chars.len() == 1 {
+            let c = chars[0]
+            if c == 0x2022u32 || c == 0x25CFu32 || c == 0x25CBu32 || c == 0x25E6u32 || c == 0x25AAu32
+                || c == 0x25ABu32 || c == 0x25C6u32 || c == 0x25C7u32 || c == 0x25A0u32 || c == 0x25A1u32
+            {
+                marker_count += 1
+            }
+        }
+    }
+    marker_count.to_f32() / indices.len().to_f32() >= 0.8
+}
+
+pub fn validate_and_build_columns(valleys: [(u64, u64)], items: [TextItem], page_items: [u64], x_min: f32, bin_width: f32, x_max: f32, min_items: u64, min_vertical_span: f32, center_assign: bool) -> Vec<ColumnRegion> {
+    let x_span: f32 = 0.0
+    let lo: f32 = std.f32.INFINITY
+    let hi: f32 = -std.f32.INFINITY
+    for idx in page_items {
+        let item = items[idx]
+        let w = tables_effective_width(item)
+        if item.x < lo { lo = item.x }
+        if item.x + w > hi { hi = item.x + w }
+    }
+    x_span = hi - lo
+    let narrow: Vec<u64> = []
+    for idx in page_items {
+        if tables_effective_width(items[idx]) <= x_span * 0.6 { narrow.push(idx) }
+    }
+    let y_min: f32 = std.f32.INFINITY
+    let y_max: f32 = -std.f32.INFINITY
+    for idx in narrow {
+        let y = items[idx].y
+        if y < y_min { y_min = y }
+        if y > y_max { y_max = y }
+    }
+    let y_range = y_max - y_min
+
+    let valid: Vec<(u64, u64, u64, u64)> = []
+    for v in valleys {
+        let gutter_left = x_min + v.0.to_f32() * bin_width
+        let gutter_right = x_min + v.1.to_f32() * bin_width
+        let gutter_center = (gutter_left + gutter_right) / 2.0
+        let left_items: Vec<u64> = []
+        let right_items: Vec<u64> = []
+        for idx in page_items {
+            let item = items[idx]
+            let w = tables_effective_width(item)
+            if center_assign {
+                if item.x + w / 2.0 <= gutter_center { left_items.push(idx) } else { right_items.push(idx) }
+            } else {
+                if item.x + w <= gutter_center { left_items.push(idx) }
+                if item.x >= gutter_center { right_items.push(idx) }
+            }
+        }
+        let smaller = std.num.min<u64>(left_items.len(), right_items.len())
+        let larger = std.num.max<u64>(left_items.len(), right_items.len())
+        if larger < min_items || smaller < 3 { continue }
+        let smaller_items = if left_items.len() <= right_items.len() { left_items } else { right_items }
+        if is_list_marker_column(items, smaller_items) { continue }
+        if y_range > 0.0 {
+            let left_y_min: f32 = std.f32.INFINITY
+            let left_y_max: f32 = -std.f32.INFINITY
+            let right_y_min: f32 = std.f32.INFINITY
+            let right_y_max: f32 = -std.f32.INFINITY
+            for idx in left_items {
+                let y = items[idx].y
+                if y < left_y_min { left_y_min = y }
+                if y > left_y_max { left_y_max = y }
+            }
+            for idx in right_items {
+                let y = items[idx].y
+                if y < right_y_min { right_y_min = y }
+                if y > right_y_max { right_y_max = y }
+            }
+            let overlap_min = std.f32.max(left_y_min, right_y_min)
+            let overlap_max = std.f32.min(left_y_max, right_y_max)
+            let overlap = std.f32.max(overlap_max - overlap_min, 0.0)
+            if overlap / y_range < min_vertical_span { continue }
+        }
+        valid.push((v.0, v.1, left_items.len(), right_items.len()))
+    }
+    if valid.len() == 0 {
+        let out: Vec<ColumnRegion> = []
+        out.push(ColumnRegion { x_min, x_max })
+        return out
+    }
+    if valid.len() > 3 {
+        valid.sort_by { a, b =>
+            let score_a = (a.1 - a.0).to_f32() * std.num.min<u64>(a.2, a.3).to_f32()
+            let score_b = (b.1 - b.0).to_f32() * std.num.min<u64>(b.2, b.3).to_f32()
+            if score_b > score_a { .Less } else if score_b < score_a { .Greater } else { .Equal }
+        }
+        while valid.len() > 3 { valid.remove(valid.len() - 1) ?? (0u64, 0u64, 0u64, 0u64) }
+        valid.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    }
+    let columns: Vec<ColumnRegion> = []
+    let col_start: f32 = x_min
+    for v in valid {
+        let gutter_center = x_min + ((v.0 + v.1).to_f32() / 2.0) * bin_width
+        columns.push(ColumnRegion { x_min: col_start, x_max: gutter_center })
+        col_start = gutter_center
+    }
+    columns.push(ColumnRegion { x_min: col_start, x_max })
+    columns
+}
+
+pub fn columns_have_prose(columns: [ColumnRegion], items: [TextItem], page_items: [u64]) -> bool {
+    for col in columns {
+        let col_width = col.x_max - col.x_min
+        if col_width < 120.0 { return false }
+        let col_items: Vec<u64> = []
+        for idx in page_items {
+            let item = items[idx]
+            let center = item.x + tables_effective_width(item) / 2.0
+            if center >= col.x_min && center <= col.x_max { col_items.push(idx) }
+        }
+        if col_items.len() < 8 { return false }
+        col_items.sort_by { a, b =>
+            let ya = items[a].line_y()
+            let yb = items[b].line_y()
+            if yb > ya { .Less } else if yb < ya { .Greater } else { .Equal }
+        }
+        let full_lines: u64 = 0
+        let total_lines: u64 = 0
+        let total_items: u64 = 0
+        let current_run: u64 = 0
+        let best_run: u64 = 0
+        let prev_y: Option<f32> = .None
+        let prev_h: f32 = 0.0
+        let line_items: Vec<u64> = []
+        let line_y: f32 = 0.0
+        for idx in col_items {
+            let item = items[idx]
+            let iy = item.line_y()
+            if line_items.len() == 0 || std.f32.abs(line_y - iy) < 3.0 {
+                if line_items.len() == 0 { line_y = iy }
+                line_items.push(idx)
+            } else {
+                flush_prose_line(line_items, items, col, col_width, mut full_lines, mut total_lines, mut total_items, mut current_run, mut best_run, mut prev_y, mut prev_h)
+                line_items.clear()
+                line_y = iy
+                line_items.push(idx)
+            }
+        }
+        flush_prose_line(line_items, items, col, col_width, mut full_lines, mut total_lines, mut total_items, mut current_run, mut best_run, mut prev_y, mut prev_h)
+        if total_lines < 8 { return false }
+        let ratio = full_lines.to_f32() / total_lines.to_f32()
+        let avg_items = total_items.to_f32() / total_lines.to_f32()
+        if ratio < 0.40 && best_run < 6 { return false }
+        if avg_items > 3.5 { return false }
+    }
+    true
+}
+
+pub fn flush_prose_line(line_items: Vec<u64>, items: [TextItem], col: ColumnRegion, col_width: f32, mut full_lines: u64, mut total_lines: u64, mut total_items: u64, mut current_run: u64, mut best_run: u64, mut prev_y: Option<f32>, mut prev_h: f32) {
+    if line_items.len() == 0 { return }
+    total_lines += 1
+    for idx in line_items { if items[idx].baseline_shift == 0.0 { total_items += 1 } }
+    let line_y = items[line_items[0]].line_y()
+    let line_height: f32 = 1.0
+    for idx in line_items {
+        let item = items[idx]
+        let h = if item.rotation == 0.0 { item.height } else { item.font_size }
+        if h > line_height { line_height = h }
+    }
+    if prev_y is .Some(py) {
+        let leading = std.f32.abs(py - line_y)
+        if leading > std.f32.max(prev_h, line_height) * 2.5 { current_run = 0 }
+    }
+    prev_y = .Some(line_y)
+    prev_h = line_height
+    let left: f32 = std.f32.INFINITY
+    let right: f32 = -std.f32.INFINITY
+    for idx in line_items {
+        let item = items[idx]
+        let l = std.f32.max(item.x, col.x_min)
+        let r = std.f32.min(item.x + tables_effective_width(item), col.x_max)
+        if l < left { left = l }
+        if r > right { right = r }
+    }
+    let span = std.f32.max(right - left, 0.0)
+    if span >= col_width * 0.45 {
+        full_lines += 1
+        current_run += 1
+        if current_run > best_run { best_run = current_run }
+    } else {
+        current_run = 0
+    }
+}
+
+pub fn try_xy_cut_split(items: [TextItem], page_items: [u64], page_x_min: f32, page_x_max: f32) -> Option<Vec<ColumnRegion>> {
+    let page_width = page_x_max - page_x_min
+    if page_width < 200.0 { return .None }
+    let sorted_by_left: Vec<(f32, f32)> = []
+    for idx in page_items {
+        let item = items[idx]
+        sorted_by_left.push((item.x, item.x + tables_effective_width(item)))
+    }
+    sorted_by_left.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let best_gap: f32 = 0.0
+    let best_split: f32 = 0.0
+    let max_right_so_far: f32 = -std.f32.INFINITY
+    if sorted_by_left.len() >= 2 {
+        for i in 0..(sorted_by_left.len() - 1) {
+            let right = sorted_by_left[i].1
+            if right > max_right_so_far { max_right_so_far = right }
+            let next_left = sorted_by_left[i + 1].0
+            let gap = next_left - max_right_so_far
+            if gap > best_gap { best_gap = gap; best_split = (max_right_so_far + next_left) / 2.0 }
+        }
+    }
+    if best_gap < 15.0 { return .None }
+    let margin = page_width * 0.10
+    if best_split - page_x_min < margin || page_x_max - best_split < margin { return .None }
+    let left_count: u64 = 0
+    let right_count: u64 = 0
+    for idx in page_items {
+        let item = items[idx]
+        if item.x + tables_effective_width(item) / 2.0 <= best_split { left_count += 1 } else { right_count += 1 }
+    }
+    let minor = std.num.min<u64>(left_count, right_count)
+    let major = std.num.max<u64>(left_count, right_count)
+    if major < 10 || minor < 3 { return .None }
+    let l_y_min: f32 = std.f32.INFINITY
+    let l_y_max: f32 = -std.f32.INFINITY
+    let r_y_min: f32 = std.f32.INFINITY
+    let r_y_max: f32 = -std.f32.INFINITY
+    for idx in page_items {
+        let item = items[idx]
+        if item.x + tables_effective_width(item) / 2.0 <= best_split {
+            if item.y < l_y_min { l_y_min = item.y }
+            if item.y > l_y_max { l_y_max = item.y }
+        } else {
+            if item.y < r_y_min { r_y_min = item.y }
+            if item.y > r_y_max { r_y_max = item.y }
+        }
+    }
+    let overlap_min = std.f32.max(l_y_min, r_y_min)
+    let overlap_max = std.f32.min(l_y_max, r_y_max)
+    let overlap = std.f32.max(overlap_max - overlap_min, 0.0)
+    let y_range = std.f32.max(std.f32.max(l_y_max, r_y_max) - std.f32.min(l_y_min, r_y_min), 1.0)
+    if overlap / y_range < 0.20 { return .None }
+    let out: Vec<ColumnRegion> = []
+    out.push(ColumnRegion { x_min: page_x_min, x_max: best_split })
+    out.push(ColumnRegion { x_min: best_split, x_max: page_x_max })
+    .Some(out)
+}
+
+pub fn is_newspaper_layout(per_column_lines: [Vec<TextLine>], columns: [ColumnRegion]) -> bool {
+    if per_column_lines.len() < 2 { return false }
+    let min_lines: u64 = per_column_lines[0].len()
+    let max_lines: u64 = per_column_lines[0].len()
+    for ci in 1..per_column_lines.len() {
+        let n = per_column_lines[ci].len()
+        if n < min_lines { min_lines = n }
+        if n > max_lines { max_lines = n }
+    }
+    if min_lines < 5 { return false }
+    if min_lines < 15 {
+        if columns.len() == 2 && per_column_lines.len() == 2 {
+            let w0 = columns[0].x_max - columns[0].x_min
+            let w1 = columns[1].x_max - columns[1].x_min
+            let width_ratio = std.f32.min(w0, w1) / std.f32.max(w0, w1)
+            let line_balance = if max_lines > 0 { min_lines.to_f32() / max_lines.to_f32() } else { 1.0 }
+            let narrow_width = std.f32.min(w0, w1)
+            if width_ratio < 0.50 && line_balance < 0.35 && max_lines >= 20 && narrow_width >= 160.0 {
+                let narrower_idx: u64 = if w0 < w1 { 0 } else { 1 }
+                let fewest_idx: u64 = if per_column_lines[0].len() <= per_column_lines[1].len() { 0 } else { 1 }
+                if narrower_idx == fewest_idx {
+                    let narrow_gap = avg_line_gap(per_column_lines[narrower_idx])
+                    let wide_gap = avg_line_gap(per_column_lines[1 - narrower_idx])
+                    if wide_gap > 0.0 && narrow_gap / wide_gap >= 2.5 { return true }
+                }
+            }
+        }
+        return false
+    }
+    let balance_ratio = min_lines.to_f32() / max_lines.to_f32()
+    if balance_ratio > 0.7 { return true }
+    let smallest_idx: u64 = 0
+    let smallest_len = per_column_lines[0].len()
+    for ci in 1..per_column_lines.len() {
+        if per_column_lines[ci].len() < smallest_len { smallest_idx = ci; smallest_len = per_column_lines[ci].len() }
+    }
+    let smallest = per_column_lines[smallest_idx]
+    let collisions: u64 = 0
+    for line in smallest {
+        let hit = false
+        for ci in 0..per_column_lines.len() {
+            if ci == smallest_idx { continue }
+            for ol in per_column_lines[ci] {
+                if std.f32.abs(ol.y - line.y) < 5.0 { hit = true; break }
+            }
+            if hit { break }
+        }
+        if hit { collisions += 1 }
+    }
+    if smallest.len() == 0 { return false }
+    collisions.to_f32() / smallest.len().to_f32() > 0.5
+}
+
+pub fn avg_line_gap(lines: [TextLine]) -> f32 {
+    if lines.len() < 2 { return 0.0 }
+    let ys: Vec<f32> = []
+    for line in lines { ys.push(line.y) }
+    ys.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let span = ys[ys.len() - 1] - ys[0]
+    span / (lines.len() - 1).to_f32()
+}

@@ -1,0 +1,278 @@
+namespace pdf_inspector
+
+// Column/row boundary detection and cell assignment for heuristic tables.
+
+priv struct ClusterInfo {
+    center: f32,
+    count: u64,
+    numeric_frac: f32,
+}
+
+pub fn find_column_boundaries(items: [TextItem], indices: [u64], mode: TableDetectionMode) -> Vec<f32> {
+    let x_positions: Vec<f32> = []
+    for k in 0..indices.len() { x_positions.push(items[indices[k]].x) }
+    x_positions.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    if x_positions.len() == 0 { return [] }
+    let x_range = x_positions[x_positions.len() - 1] - x_positions[0]
+    let avg_gap = if x_positions.len() > 1 { x_range / (x_positions.len() - 1).to_f32() } else { 60.0 }
+    let cluster_threshold = std.f32.clamp(avg_gap, 25.0, 50.0)
+    let use_edge_clustering = false
+    let consec_gaps: Vec<f32> = []
+    for i in 0..(x_positions.len() - 1) {
+        let g = x_positions[i + 1] - x_positions[i]
+        if g > 0.1 { consec_gaps.push(g) }
+    }
+    if consec_gaps.len() > 2 {
+        consec_gaps.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        let best_split: u64 = consec_gaps.len() / 2
+        let best_jump: f32 = 0.0
+        let half_gaps = consec_gaps.len() / 2
+        let min_side = if half_gaps < 3u64 { half_gaps } else { 3u64 }
+        for i in 0..(consec_gaps.len() - 1) {
+            let left_count = i + 1
+            let right_count = consec_gaps.len() - i - 1
+            if left_count < min_side || right_count < min_side { continue }
+            let jump = consec_gaps[i + 1] - consec_gaps[i]
+            if jump > best_jump { best_jump = jump; best_split = i }
+        }
+        let next_idx = if best_split + 1 < consec_gaps.len() - 1 { best_split + 1 } else { consec_gaps.len() - 1 }
+        let threshold = (consec_gaps[best_split] + consec_gaps[next_idx]) / 2.0
+        if threshold < 15.0 && best_jump > 2.0 && x_positions.len() > 500 {
+            cluster_threshold = std.f32.clamp(threshold, 8.0, 25.0)
+            use_edge_clustering = true
+        } else if best_jump > 10.0 && threshold < cluster_threshold {
+            cluster_threshold = std.f32.max(threshold, 8.0)
+        }
+    }
+    let cluster_xs: Vec<Vec<f32>> = []
+    let first_cluster: Vec<f32> = []
+    first_cluster.push(x_positions[0])
+    cluster_xs.push(first_cluster)
+    for i in 1..x_positions.len() {
+        let x = x_positions[i]
+        let last_cluster = cluster_xs[cluster_xs.len() - 1]
+        let reference = if use_edge_clustering {
+            last_cluster[last_cluster.len() - 1]
+        } else {
+            let sum: f32 = 0.0
+            for v in last_cluster { sum += v }
+            sum / last_cluster.len().to_f32()
+        }
+        if x - reference > cluster_threshold {
+            let nc: Vec<f32> = []
+            nc.push(x)
+            cluster_xs.push(nc)
+        } else {
+            cluster_xs[cluster_xs.len() - 1].push(x)
+        }
+    }
+    let columns_before_merge = cluster_xs.len()
+    if columns_before_merge >= 3 {
+        cluster_xs = merge_numeric_adjacent_clusters(move cluster_xs, items, indices, cluster_threshold)
+    }
+    let columns: Vec<f32> = []
+    for xs in cluster_xs {
+        let sum: f32 = 0.0
+        for v in xs { sum += v }
+        columns.push(sum / xs.len().to_f32())
+    }
+    let denom = if columns.len() > 1u64 { columns.len() } else { 1u64 }
+    let raw_min = indices.len() / denom / 4
+    let min_items_per_col = if raw_min > 2u64 { raw_min } else { 2u64 }
+    let filtered: Vec<f32> = []
+    for col_x in columns {
+        let count: u64 = 0
+        for k in 0..indices.len() {
+            if std.f32.abs(items[indices[k]].x - col_x) < cluster_threshold { count += 1 }
+        }
+        if count >= min_items_per_col { filtered.push(col_x) }
+    }
+    if mode is .BodyFont {
+        let total_items = indices.len()
+        for col_x in filtered {
+            let count: u64 = 0
+            for k in 0..indices.len() {
+                if std.f32.abs(items[indices[k]].x - col_x) < cluster_threshold { count += 1 }
+            }
+            if count.to_f32() / total_items.to_f32() > 0.60 { return [] }
+        }
+    }
+    filtered
+}
+
+pub fn is_numeric_text(s: str) -> bool {
+    let t = s.trim()
+    if t.len() == 0 { return false }
+    let has_digit = false
+    for c in t.chars() {
+        if c >= 48u32 && c <= 57u32 { has_digit = true }
+        else if c == 46u32 || c == 44u32 || c == 45u32 || c == 43u32 || c == 37u32 {}
+        else { return false }
+    }
+    has_digit
+}
+
+priv fn cluster_info(xs: [f32], items: [TextItem], indices: [u64], threshold: f32) -> ClusterInfo {
+    let sum: f32 = 0.0
+    for v in xs { sum += v }
+    let center = sum / xs.len().to_f32()
+    let total: u64 = 0
+    let numeric: u64 = 0
+    for k in 0..indices.len() {
+        let item = items[indices[k]]
+        if std.f32.abs(item.x - center) < threshold {
+            total += 1
+            if is_numeric_text(item.text) { numeric += 1 }
+        }
+    }
+    let numeric_frac = if total > 0 { numeric.to_f32() / total.to_f32() } else { 0.0 }
+    ClusterInfo { center, count: total, numeric_frac }
+}
+
+pub fn merge_numeric_adjacent_clusters(move clusters: Vec<Vec<f32>>, items: [TextItem], indices: [u64], threshold: f32) -> Vec<Vec<f32>> {
+    let merge_dist = threshold * 1.5
+    let merged = true
+    while merged {
+        merged = false
+        let i: u64 = 0
+        while i + 1 < clusters.len() {
+            let info_a = cluster_info(clusters[i], items, indices, threshold)
+            let info_b = cluster_info(clusters[i + 1], items, indices, threshold)
+            let dist = std.f32.abs(info_b.center - info_a.center)
+            if dist > merge_dist { i += 1; continue }
+            let sparse = if info_a.count < info_b.count { info_a } else { info_b }
+            let dense = if info_a.count < info_b.count { info_b } else { info_a }
+            let should_merge = dense.numeric_frac > 0.50 && sparse.count <= dense.count / 2 && sparse.count <= 5
+            if should_merge {
+                let next = clusters.remove(i + 1) ?? []
+                for v in next { clusters[i].push(v) }
+                merged = true
+            } else {
+                i += 1
+            }
+        }
+    }
+    clusters
+}
+
+pub fn find_row_boundaries(items: [TextItem], indices: [u64]) -> Vec<f32> {
+    let y_positions: Vec<f32> = []
+    for k in 0..indices.len() { y_positions.push(items[indices[k]].y) }
+    y_positions.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    if y_positions.len() == 0 { return [] }
+    let font_sizes: Vec<f32> = []
+    for k in 0..indices.len() { font_sizes.push(items[indices[k]].font_size) }
+    font_sizes.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let median_font = font_sizes[font_sizes.len() / 2]
+    let cluster_threshold = std.f32.max(median_font * 0.8, 4.0)
+    let rows: Vec<f32> = []
+    let cluster_items: Vec<f32> = []
+    cluster_items.push(y_positions[0])
+    for i in 1..y_positions.len() {
+        let y = y_positions[i]
+        let sum: f32 = 0.0
+        for v in cluster_items { sum += v }
+        let cluster_center = sum / cluster_items.len().to_f32()
+        if cluster_center - y >= cluster_threshold {
+            rows.push(cluster_center)
+            cluster_items.clear()
+            cluster_items.push(y)
+        } else {
+            cluster_items.push(y)
+        }
+    }
+    if cluster_items.len() > 0 {
+        let sum: f32 = 0.0
+        for v in cluster_items { sum += v }
+        rows.push(sum / cluster_items.len().to_f32())
+    }
+    rows
+}
+
+pub fn find_column_index(columns: [f32], x: f32) -> Option<u64> {
+    let threshold = if columns.len() >= 2 {
+        let min_gap: f32 = 1.0e30
+        for i in 0..(columns.len() - 1) {
+            let g = std.f32.abs(columns[i + 1] - columns[i])
+            if g < min_gap { min_gap = g }
+        }
+        std.f32.clamp(min_gap / 2.0, 25.0, 50.0)
+    } else { 50.0 }
+    let best: Option<u64> = .None
+    let best_dist: f32 = 1.0e30
+    for i in 0..columns.len() {
+        let d = std.f32.abs(x - columns[i])
+        if d < best_dist { best_dist = d; best = .Some(i) }
+    }
+    if best is .Some(idx) && std.f32.abs(x - columns[idx]) < threshold { .Some(idx) } else { .None }
+}
+
+pub fn find_row_index(rows: [f32], y: f32) -> Option<u64> {
+    let threshold = 15.0
+    let best: Option<u64> = .None
+    let best_dist: f32 = 1.0e30
+    for i in 0..rows.len() {
+        let d = std.f32.abs(y - rows[i])
+        if d < best_dist { best_dist = d; best = .Some(i) }
+    }
+    if best is .Some(idx) && std.f32.abs(y - rows[idx]) < threshold { .Some(idx) } else { .None }
+}
+
+pub fn recover_header_row(mut table: Table, all_items: [TextItem], small_font_threshold: f32) {
+    if table.rows.len() == 0 || table.columns.len() == 0 { return }
+    let first_row_y = table.rows[0]
+    let row_gap_limit = if table.rows.len() >= 2 {
+        let avg_spacing = (table.rows[0] - table.rows[table.rows.len() - 1]) / (table.rows.len() - 1).to_f32()
+        std.f32.clamp(avg_spacing * 2.0, 10.0, 40.0)
+    } else { 30.0 }
+    let header_candidates: Vec<u64> = []
+    for idx in 0..all_items.len() {
+        let item = all_items[idx]
+        if !item.is_strikeout && item.font_size > small_font_threshold && item.y > first_row_y && item.y <= first_row_y + row_gap_limit {
+            header_candidates.push(idx)
+        }
+    }
+    if header_candidates.len() == 0 { return }
+    header_candidates.sort_by { a, b => if all_items[b].y > all_items[a].y { .Less } else if all_items[b].y < all_items[a].y { .Greater } else { .Equal } }
+    let header_y_groups: Vec<(f32, Vec<u64>)> = []
+    for idx in header_candidates {
+        let item = all_items[idx]
+        let found: Option<u64> = .None
+        for gi in 0..header_y_groups.len() {
+            if std.f32.abs(item.y - header_y_groups[gi].0) < 5.0 { found = .Some(gi); break }
+        }
+        if found is .Some(gi) {
+            header_y_groups[gi].1.push(idx)
+        } else {
+            let group: Vec<u64> = []
+            group.push(idx)
+            header_y_groups.push((item.y, group))
+        }
+    }
+    let last_group = header_y_groups.len() - 1
+    let header_y = header_y_groups[last_group].0
+    let header_items = header_y_groups[last_group].1
+    let num_cols = table.columns.len()
+    let header_cells: Vec<str> = []
+    for _ in 0..num_cols { header_cells.push("") }
+    let mapped_count: u64 = 0
+    let header_indices: Vec<u64> = []
+    for idx in header_items {
+        let item = all_items[idx]
+        if find_column_index(table.columns, item.x) is .Some(col) {
+            let text = item.text.trim()
+            if text.len() > 0 {
+                if header_cells[col].len() > 0 { header_cells[col].push(" ") }
+                header_cells[col].push(text)
+                mapped_count += 1
+                header_indices.push(idx)
+            }
+        }
+    }
+    let populated: u64 = 0
+    for c in header_cells { if c.len() > 0 { populated += 1 } }
+    if populated < 2 || mapped_count < 2 { return }
+    table.rows.insert(0, header_y) ?? ()
+    table.cells.insert(0, header_cells) ?? ()
+    for idx in header_indices { table.item_indices.push(idx) }
+}

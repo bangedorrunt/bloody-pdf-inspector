@@ -1,0 +1,448 @@
+namespace pdf_inspector
+
+// Table-to-markdown formatting and cell cleanup.
+
+pub fn tables_is_upper_char(c: std.text.Char) -> bool {
+    if c >= 65u32 && c <= 90u32 { return true }
+    std.text.is_alphabetic(c) && std.text.upper_char(c) == c && std.text.lower_char(c) != c
+}
+
+pub fn tables_is_lower_char(c: std.text.Char) -> bool {
+    if c >= 97u32 && c <= 122u32 { return true }
+    std.text.is_alphabetic(c) && std.text.lower_char(c) == c && std.text.upper_char(c) != c
+}
+
+pub fn tables_ends_with_any(s: str, chars: [u32]) -> bool {
+    let last: std.text.Char = 32u32
+    let any = false
+    for c in s.chars() { last = c; any = true }
+    if !any { return false }
+    for i in 0..chars.len() {
+        if last == chars[i] { return true }
+    }
+    false
+}
+
+pub fn tables_contains_ascii_digit(s: str) -> bool {
+    for c in s.chars() {
+        if c >= 48u32 && c <= 57u32 { return true }
+    }
+    false
+}
+
+pub fn table_to_markdown(table: Table) -> str {
+    if table.cells.len() == 0 || table.cells[0].len() == 0 { return "" }
+    if table.kind is .Toc {
+        let no_footnotes: Vec<str> = []
+        return format_toc_as_list(table.cells, no_footnotes)
+    }
+    let (cleaned_cells, footnotes) = clean_table_cells(table.cells)
+    if cleaned_cells.len() == 0 { return "" }
+    let num_cols = cleaned_cells[0].len()
+    let output = ""
+    for row_idx in 0..cleaned_cells.len() {
+        let row = cleaned_cells[row_idx]
+        output.push("|")
+        for cell in row {
+            output.push(cell)
+            output.push("|")
+        }
+        output.push("\n")
+        if row_idx == 0 {
+            output.push("|")
+            for _ in 0..num_cols {
+                output.push("---|")
+            }
+            output.push("\n")
+        }
+    }
+    if footnotes.len() > 0 {
+        output.push("\n")
+        for footnote in footnotes {
+            output.push(footnote)
+            output.push("\n")
+        }
+    }
+    output
+}
+
+pub fn is_complete_data_table(table: Table) -> bool {
+    if !(table.kind is .Data) { return false }
+    let (cleaned_cells, _footnotes) = clean_table_cells(table.cells)
+    cleaned_cells.len() >= 2 && cleaned_cells[0].len() >= 2
+}
+
+pub fn format_toc_as_list(cells: [Vec<str>], footnotes: [str]) -> str {
+    let output = ""
+    for row in cells {
+        let trimmed: Vec<str> = []
+        for c in row { trimmed.push(c.trim().clone()) }
+        let last_idx: Option<u64> = .None
+        let k = trimmed.len()
+        while k > 0 {
+            let idx = k - 1
+            if trimmed[idx].len() > 0 { last_idx = .Some(idx); break }
+            k -= 1
+        }
+        if last_idx is .None { continue }
+        let li = last_idx ?? 0
+        let last_cell_raw = trimmed[li]
+        let last_cell = last_cell_raw.clone()
+        if last_cell_raw.starts_with(".") || last_cell_raw.starts_with("\u{2026}") {
+            let stripped = tables_trim_leader_start(last_cell_raw)
+            if stripped.len() > 0 && is_page_number_cell(stripped) {
+                last_cell = stripped
+            }
+        }
+        let last_is_page = is_page_number_cell(last_cell)
+        let title_end = if last_is_page && li > 0 { li } else { li + 1 }
+        let trailing: Option<str> = if last_is_page && li > 0 { .Some(last_cell.clone()) } else { .None }
+        let title = ""
+        for ti in 0..title_end {
+            let c = trimmed[ti]
+            if c.len() > 0 && !is_dots_only(c) {
+                if title.len() > 0 { title.push(" ") }
+                title.push(c)
+            }
+        }
+        if title.len() == 0 && trailing is .None { continue }
+        if title.len() > 0 { output.push(title) }
+        if trailing is .Some(page) {
+            if title.len() > 0 { output.push("\t") }
+            output.push(page)
+        }
+        output.push("\n")
+    }
+    if footnotes.len() > 0 {
+        output.push("\n")
+        for footnote in footnotes {
+            output.push(footnote)
+            output.push("\n")
+        }
+    }
+    output
+}
+
+priv fn tables_trim_leader_start(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '.' || c == ' ' { i += 1 }
+        else if s[i..].starts_with("\u{2026}") { i += 3 }
+        else { break }
+    }
+    s[i..].clone()
+}
+
+pub fn is_page_number_cell(cell: str) -> bool {
+    let base = strip_script_spans(cell)
+    let has_alpha = false
+    for c in base.chars() {
+        if std.text.is_alphabetic(c) { has_alpha = true; break }
+    }
+    if has_alpha && has_letter_script_span(cell) { return false }
+    let tokens = base.split_whitespace()
+    if tokens.len() == 0 { return false }
+    for t in tokens {
+        if t.len() == 0 || t.len() > 8 { return false }
+        let all_digits = true
+        for c in t.chars() {
+            if !(c >= 48u32 && c <= 57u32) { all_digits = false; break }
+        }
+        if all_digits {
+            if t.len() > 4 { return false }
+        } else if canonical_roman_value(t) is .Some(_) {
+            // roman page number
+        } else {
+            let ok = true
+            let has_digit = false
+            for c in t.chars() {
+                if c >= 48u32 && c <= 57u32 { has_digit = true }
+                else if c >= 65u32 && c <= 90u32 {}
+                else if c == 45u32 {}
+                else { ok = false; break }
+            }
+            if !(ok && has_digit) { return false }
+        }
+    }
+    true
+}
+
+pub fn is_dots_only(cell: str) -> bool {
+    let t = cell.trim()
+    let dots: u64 = 0
+    for c in t.chars() {
+        if c == 46u32 { dots += 1 }
+        else if !std.text.is_whitespace(c) { return false }
+    }
+    dots >= 3
+}
+
+pub fn starts_with_uppercase_word(cell: str) -> bool {
+    for c in cell.chars() {
+        if std.text.is_alphanumeric(c) { return tables_is_upper_char(c) }
+    }
+    false
+}
+
+pub fn starts_with_uppercase_alpha(cell: str) -> bool {
+    for c in cell.chars() {
+        if std.text.is_alphabetic(c) { return tables_is_upper_char(c) }
+    }
+    false
+}
+
+pub fn starts_with_lowercase_alpha(cell: str) -> bool {
+    for c in cell.chars() {
+        if std.text.is_alphabetic(c) { return tables_is_lower_char(c) }
+    }
+    false
+}
+
+pub fn starts_with_numbered_label(cell: str) -> bool {
+    let trimmed = cell.trim_start()
+    let digit_count: u64 = 0
+    let next: std.text.Char = 0u32
+    let have_next = false
+    for c in trimmed.chars() {
+        if c >= 48u32 && c <= 57u32 && !have_next {
+            digit_count += 1
+        } else {
+            next = c
+            have_next = true
+            break
+        }
+    }
+    if !have_next { return false }
+    digit_count > 0 && digit_count <= 3 && (next == 46u32 || next == 41u32 || next == 45u32 || next == 58u32)
+}
+
+pub fn starts_with_hierarchical_numbered_label(cell: str) -> bool {
+    let words = cell.split_whitespace()
+    let token_raw = if words.len() > 0 { words[0] } else { "" }
+    let token = tables_trim_end_any(token_raw, [46u8, 41u8, 58u8, 45u8])
+    let levels = token.split(".")
+    if levels.len() < 2 || levels.len() > 4 { return false }
+    for level in levels {
+        if level.len() == 0 || level.len() > 3 { return false }
+        for c in level.chars() {
+            if !(c >= 48u32 && c <= 57u32) { return false }
+        }
+    }
+    true
+}
+
+priv fn tables_trim_end_any(s: str, chars: [u8]) -> str {
+    let end = s.len()
+    while end > 0 {
+        let b = s.byte(end - 1)
+        let cut = false
+        for i in 0..chars.len() {
+            if b == chars[i] { cut = true; break }
+        }
+        if !cut { break }
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+pub fn alpha_word_count(cell: str) -> u64 {
+    let count: u64 = 0
+    for word in cell.split_whitespace() {
+        for c in word.chars() {
+            if std.text.is_alphabetic(c) { count += 1; break }
+        }
+    }
+    count
+}
+
+pub fn looks_like_compact_entry_label(cell: str) -> bool {
+    let trimmed = cell.trim()
+    if trimmed.len() < 3 || trimmed.len() > 80 { return false }
+    if !starts_with_uppercase_alpha(trimmed) && !starts_with_numbered_label(trimmed) { return false }
+    if tables_ends_with_any(trimmed, [46u32, 44u32, 59u32, 58u32]) { return false }
+    let words = alpha_word_count(trimmed)
+    words >= 1 && words <= 6
+}
+
+pub fn looks_like_plain_section_label(cell: str) -> bool {
+    let trimmed = cell.trim()
+    if trimmed.len() < 4 || trimmed.len() > 40 { return false }
+    if tables_ends_with_any(trimmed, [46u32, 44u32, 59u32, 58u32]) { return false }
+    if tables_contains_ascii_digit(trimmed) { return false }
+    if trimmed.len() <= 4 {
+        let all_non_lower = true
+        for ch in trimmed.chars() {
+            if tables_is_lower_char(ch) { all_non_lower = false; break }
+        }
+        if all_non_lower { return false }
+    }
+    for ch in trimmed.chars() {
+        let ok = std.text.is_alphabetic(ch) || std.text.is_whitespace(ch) || ch == 38u32 || ch == 47u32 || ch == 45u32
+        if !ok { return false }
+    }
+    if !starts_with_uppercase_alpha(trimmed) { return false }
+    let words = alpha_word_count(trimmed)
+    words >= 1 && words <= 4
+}
+
+pub fn ends_like_incomplete_phrase(cell: str) -> bool {
+    let lower = cell.trim_end().lower()
+    lower.ends_with(" and") || lower.ends_with(" or") || lower.ends_with(",") || lower.ends_with("-") || lower.ends_with("/")
+}
+
+pub fn clean_table_cells(cells: [Vec<str>]) -> (Vec<Vec<str>>, Vec<str>) {
+    let cleaned: Vec<Vec<str>> = []
+    let footnotes: Vec<str> = []
+    for row in cells {
+        let row_empty = true
+        for c in row { if c.trim().len() > 0 { row_empty = false; break } }
+        if row_empty { continue }
+        let first_cell: str = if row.len() > 0 { row[0].trim().clone() } else { "" }
+        if is_footnote_row(first_cell) {
+            let footnote_text = ""
+            for c in row {
+                let t = c.trim()
+                if t.len() > 0 {
+                    if footnote_text.len() > 0 { footnote_text.push(" ") }
+                    footnote_text.push(t)
+                }
+            }
+            footnotes.push(footnote_text)
+            continue
+        }
+        let num_cols = row.len()
+        let filled_cells: u64 = 0
+        for c in row { if c.trim().len() > 0 { filled_cells += 1 } }
+        let non_first_cells: Vec<str> = []
+        for ci in 1..row.len() {
+            let t = row[ci].trim()
+            if t.len() > 0 { non_first_cells.push(t.clone()) }
+        }
+        let plain_cells: Vec<str> = []
+        for c in non_first_cells { plain_cells.push(strip_script_markup(c)) }
+        let is_short_subheader = plain_cells.len() == 1 && plain_cells[0].len() <= 5
+        let avg_cell_len: f32 = if plain_cells.len() == 0 { 0.0 } else {
+            let total: u64 = 0
+            for c in plain_cells { total += c.len() }
+            total.to_f32() / plain_cells.len().to_f32()
+        }
+        let numeric_cells: u64 = 0
+        for c in non_first_cells {
+            let value = strip_marker_spans(c)
+            let vt = value.trim()
+            if vt.len() == 0 { numeric_cells += 1; continue }
+            let ok = true
+            for ch in vt.chars() {
+                if !(ch >= 48u32 && ch <= 57u32 || ch == 46u32 || ch == 45u32 || ch == 44u32 || ch == 32u32) { ok = false; break }
+            }
+            if ok { numeric_cells += 1 }
+        }
+        let looks_like_data_row = non_first_cells.len() >= 2 && avg_cell_len <= 10.0 && numeric_cells > non_first_cells.len() / 2
+        let uppercase_leading_cells: u64 = 0
+        for cell in plain_cells { if starts_with_uppercase_word(cell) { uppercase_leading_cells += 1 } }
+        let first_non_empty_col: Option<u64> = .None
+        for ci in 0..row.len() {
+            if row[ci].trim().len() > 0 { first_non_empty_col = .Some(ci); break }
+        }
+        let first_non_empty_cell: str = if first_non_empty_col is .Some(idx) { row[idx].trim().clone() } else { "" }
+        let title_like_later_cells: u64 = 0
+        if first_non_empty_col is .Some(idx) {
+            for ci in (idx + 1)..row.len() {
+                let t = row[ci].trim()
+                if t.len() > 0 && starts_with_uppercase_alpha(t) { title_like_later_cells += 1 }
+            }
+        }
+        let prev_first_cell_empty = cleaned.len() > 0 && cleaned[cleaned.len() - 1].len() > 0 && cleaned[cleaned.len() - 1][0].trim().len() == 0
+        let prev_first_cell: str = if cleaned.len() > 0 && cleaned[cleaned.len() - 1].len() > 0 { cleaned[cleaned.len() - 1][0].trim().clone() } else { "" }
+        let header_filled: u64 = if cleaned.len() > 0 {
+            let n: u64 = 0
+            for c in cleaned[0] { if c.trim().len() > 0 { n += 1 } }
+            n
+        } else { num_cols }
+        let looks_like_spanning_first_column_row = first_cell.len() == 0 && row.len() >= 4
+            && non_first_cells.len() == row.len() - 1
+            && uppercase_leading_cells + 1 >= non_first_cells.len()
+        let looks_like_hierarchical_subrow = first_cell.len() == 0
+            && first_non_empty_col is .Some(1u64)
+            && looks_like_compact_entry_label(first_non_empty_cell)
+            && ((row.len() == 2 && starts_with_hierarchical_numbered_label(first_non_empty_cell))
+                || (row.len() >= 3 && non_first_cells.len() >= 2 && title_like_later_cells > 0)
+                || (non_first_cells.len() == 1 && row.len() >= 3 && prev_first_cell_empty && alpha_word_count(first_non_empty_cell) >= 2))
+        let any_compact = false
+        for cell in non_first_cells { if looks_like_compact_entry_label(cell) { any_compact = true; break } }
+        let looks_like_new_first_column_entry = first_cell.len() > 0
+            && (starts_with_numbered_label(first_cell) || starts_with_uppercase_alpha(first_cell))
+            && filled_cells >= 2 && any_compact
+        let looks_like_section_label_row = first_cell.len() > 0 && filled_cells == 1 && header_filled >= 3 && looks_like_plain_section_label(first_cell)
+        let is_classic_continuation = first_cell.len() == 0 && non_first_cells.len() > 0 && !is_short_subheader
+            && !looks_like_data_row && !looks_like_spanning_first_column_row && !looks_like_hierarchical_subrow
+            && cleaned.len() > 1
+        let prev_filled: u64 = if cleaned.len() > 0 {
+            let n: u64 = 0
+            for c in cleaned[cleaned.len() - 1] { if c.trim().len() > 0 { n += 1 } }
+            n
+        } else { 0 }
+        let max_filled_for_merge = if header_filled >= 5 { header_filled / 2 } else { header_filled - 1 }
+        let continues_wrapped_first_column_label = first_cell.len() > 0 && starts_with_lowercase_alpha(first_cell) && ends_like_incomplete_phrase(prev_first_cell)
+        let is_wrapped_continuation = cleaned.len() > 1 && filled_cells <= max_filled_for_merge
+            && (prev_filled > filled_cells || (continues_wrapped_first_column_label && prev_filled >= filled_cells))
+            && !looks_like_data_row && !looks_like_spanning_first_column_row && !looks_like_hierarchical_subrow
+            && !looks_like_new_first_column_entry && !looks_like_section_label_row && !is_short_subheader
+        let is_continuation = is_classic_continuation || is_wrapped_continuation
+        if is_continuation {
+            if cleaned.len() > 0 {
+                let pi = cleaned.len() - 1
+                for col_idx in 0..row.len() {
+                    let cell_text = row[col_idx].trim()
+                    if cell_text.len() > 0 && col_idx < cleaned[pi].len() {
+                        if cleaned[pi][col_idx].len() > 0 { cleaned[pi][col_idx].push(" ") }
+                        cleaned[pi][col_idx].push(cell_text)
+                    }
+                }
+            }
+        } else {
+            let new_row: Vec<str> = []
+            for c in row { new_row.push(c.trim().clone()) }
+            cleaned.push(new_row)
+        }
+    }
+    (cleaned, footnotes)
+}
+
+pub fn is_footnote_row(text: str) -> bool {
+    let trimmed = text.trim()
+    if trimmed.starts_with("※") {
+        let rest = trimmed[3..]
+        for c in rest.chars() {
+            if (c >= 48u32 && c <= 57u32) || (c >= 0xFF10u32 && c <= 0xFF19u32) { return true }
+            return false
+        }
+        return false
+    }
+    if trimmed.starts_with("(") && trimmed.len() >= 2 {
+        let inside = trimmed[1..]
+        let close: Option<u64> = try { .Some(inside.find(")")?) } catch { NotFound { .. } => .None }
+        if close is .Some(ci) {
+            let num_part = inside[0..ci]
+            let all_digits = num_part.len() > 0
+            for c in num_part.chars() {
+                if !(c >= 48u32 && c <= 57u32) { all_digits = false; break }
+            }
+            if all_digits { return true }
+        }
+    }
+    if trimmed.len() >= 2 {
+        let paren: Option<u64> = try { .Some(trimmed.find(")")?) } catch { NotFound { .. } => .None }
+        if paren is .Some(pi) {
+            let num_part = trimmed[0..pi]
+            let all_digits = num_part.len() > 0
+            for c in num_part.chars() {
+                if !(c >= 48u32 && c <= 57u32) { all_digits = false; break }
+            }
+            if all_digits { return true }
+        }
+    }
+    let lower = trimmed.lower()
+    lower.starts_with("note:") || lower.starts_with("notes:")
+}
