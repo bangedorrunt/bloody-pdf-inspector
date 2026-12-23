@@ -1,0 +1,292 @@
+namespace pdf_inspector
+
+// Glyph-name and glyph-id resolution over the minimal TrueType parser in
+// ttf.blood: Adobe Glyph List names, `uniXXXX`/`uXXXX` forms, numbered
+// glyph names (`g12`, `cid12`, ...), cmap reverse lookup, and the
+// `resolve_numbered_glyph_names` entry point used for `/Differences` names.
+
+/// A `/Differences` name that spells a number instead of naming a glyph.
+@derive(Copy, Eq, Show)
+pub enum NumberedGlyph {
+    Index { value: u16 },
+    Cid { value: u16 },
+}
+
+/// One face of a font program with its cmap characters and post names.
+pub struct TtfFaceInfo {
+    pub offset: u64
+    pub cmap_chars: Map<u16, u32>
+    pub post: Option<PostTable>
+}
+
+priv fn scalar_to_str(cp: u32) -> str {
+    let out: str = ""
+    std.text.push_scalar(mut out, cp)
+    out
+}
+
+priv fn is_valid_scalar(cp: u32) -> bool {
+    cp <= 0x10FFFFu32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32)
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn all_ascii_hex(s: str) -> bool {
+    for i in 0..s.len() {
+        if !is_ascii_hex(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_bmp_private_use(c: u32) -> bool {
+    c >= 0xE000u32 && c <= 0xF8FFu32
+}
+
+priv fn lookup_glyph_name(name: str) -> Option<u32> {
+    let lo: u64 = 0
+    let hi: u64 = GLYPH_NAMES.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let entry = GLYPH_NAMES[mid]
+        if entry.0 == name { return .Some(entry.1) }
+        if entry.0 < name { lo = mid + 1 } else { hi = mid }
+    }
+    // The generated GLYPH_NAMES table keeps code points below U+3000; the
+    // AGL ligature names above it are still common in embedded fonts.
+    if name == "ff" { return .Some(0xFB00u32) }
+    if name == "fi" { return .Some(0xFB01u32) }
+    if name == "fl" { return .Some(0xFB02u32) }
+    if name == "ffi" { return .Some(0xFB03u32) }
+    if name == "ffl" { return .Some(0xFB04u32) }
+    .None
+}
+
+/// The text a glyph name stands for, by the Adobe Glyph List Specification:
+/// a suffix from the first period is dropped (`a.sc`, `f_t.liga`); a `uni`
+/// name of several four-digit groups (`uni00660069`) or a `uXXXX` name is
+/// the code points it spells; a name of components joined by underscores
+/// (`f_t`, `f_f_i`, `T_h`) is the concatenation of what its components
+/// stand for, each resolved the same way; and the common ligature names the
+/// list itself lacks (`ft`, `st`, ...) are their letters. `None` when any
+/// part is unknown.
+pub fn glyph_name_to_string(name: str) -> Option<str> {
+    let parts = name.split(".")
+    if parts.len() == 0 { return .None }
+    let base = parts[0]
+    if base.len() == 0 { return .None }
+    if base.contains("_") {
+        let comps = base.split("_")
+        let out: str = ""
+        for i in 0..comps.len() {
+            let .Some(part) = glyph_name_to_string(comps[i]) else { return .None }
+            out.push(part)
+        }
+        return .Some(out)
+    }
+    if lookup_glyph_name(base) is .Some(cp) {
+        return .Some(scalar_to_str(cp))
+    }
+    if base.starts_with("uni") {
+        let hex: view str = base[3..]
+        if hex.len() == 0 || hex.len() % 4 != 0 { return .None }
+        for i in 0..hex.len() {
+            if !is_ascii_hex(hex.byte(i)) { return .None }
+        }
+        let out: str = ""
+        let i: u64 = 0
+        while i + 4 <= hex.len() {
+            let .Some(cp) = parse_hex_u32(hex[i..(i + 4)]) else { return .None }
+            let code = if cp >= 0xF000u32 && cp <= 0xF0FFu32 { cp - 0xF000u32 } else { cp }
+            if !is_valid_scalar(code) { return .None }
+            std.text.push_scalar(mut out, code)
+            i += 4
+        }
+        return .Some(out)
+    }
+    if base.starts_with("u") {
+        let hex: view str = base[1..]
+        if hex.len() < 4 || hex.len() > 6 { return .None }
+        for i in 0..hex.len() {
+            if !is_ascii_hex(hex.byte(i)) { return .None }
+        }
+        let .Some(cp) = parse_hex_u32(hex) else { return .None }
+        if !is_valid_scalar(cp) { return .None }
+        return .Some(scalar_to_str(cp))
+    }
+    if base == "ft" || base == "st" || base == "ct" || base == "tt" || base == "ti"
+        || base == "tz" || base == "fj" || base == "fb" || base == "fh" || base == "fk"
+    {
+        return .Some(base.clone())
+    }
+    .None
+}
+
+/// Convert a glyph name to its Unicode scalar value (the simpler
+/// `glyph_to_char` form: full name, suffix-stripped base, `uniXXXX`, `uXXXX`).
+pub fn glyph_to_char(name: str) -> Option<u32> {
+    if lookup_glyph_name(name) is .Some(cp) { return .Some(cp) }
+    if name.contains(".") {
+        let idx = name.find(".") ?? 0
+        let base = name[0..idx]
+        if lookup_glyph_name(base) is .Some(cp) { return .Some(cp) }
+    }
+    if name.starts_with("uni") && name.len() >= 7 && name.is_char_boundary(7) {
+        let hex = name[3..7]
+        if all_ascii_hex(hex) {
+            if parse_hex_u32(hex) is .Some(cp) {
+                let code = if cp >= 0xF000u32 && cp <= 0xF0FFu32 { cp - 0xF000u32 } else { cp }
+                if is_valid_scalar(code) { return .Some(code) }
+            }
+        }
+        return .None
+    }
+    if name.starts_with("u") && name.len() >= 5 {
+        let hex = name[1..]
+        if all_ascii_hex(hex) {
+            if parse_hex_u32(hex) is .Some(cp) {
+                if is_valid_scalar(cp) { return .Some(cp) }
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Recognize a numbered glyph name (`g12`, `gid00053`, `glyph3`, `index7`,
+/// `G5`, `cid00012`).
+priv fn numbered_prefix_index(name: str) -> Option<u64> {
+    let prefixes: [str; 6] = ["glyph", "index", "gid", "cid", "g", "G"]
+    for i in 0..6u64 {
+        if name.starts_with(prefixes[i]) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn numbered_glyph_name(name: str) -> Option<NumberedGlyph> {
+    let .Some(prefix_idx) = numbered_prefix_index(name) else { return .None }
+    let prefixes: [str; 6] = ["glyph", "index", "gid", "cid", "g", "G"]
+    let p = prefixes[prefix_idx]
+    let digits = name[p.len()..]
+    if digits.len() == 0 { return .None }
+    let n: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if b < '0' || b > '9' { return .None }
+        n = n * 10u64 + (b - '0').to_u64()
+        if n > 65535u64 { return .None }
+    }
+    if prefix_idx == 3u64 { return .Some(.Cid { value: n.to_u16() }) }
+    .Some(.Index { value: n.to_u16() })
+}
+
+/// Glyph index -> the character the font's Unicode and Windows Symbol cmap
+/// subtables give it, the first (lowest) code point of each glyph.
+pub fn cmap_glyph_chars(program: [u8]) -> Map<u16, u32> {
+    ttf_cmap_glyph_chars(program)
+}
+
+/// What one glyph reads as, given the cmap's characters and parsed post
+/// names: the glyph's name wins over a private-use code point from the
+/// cmap, and a name of several letters (a ligature) reads as all of them; a
+/// glyph with neither reads as nothing.
+pub fn glyph_text_parts(cmap_chars: Map<u16, u32>, post: Option<PostTable>, gid: u16) -> Option<str> {
+    let from_cmap: Option<u32> = cmap_chars.lookup(gid)
+    if from_cmap is .Some(ch) {
+        if !is_bmp_private_use(ch) {
+            return .Some(scalar_to_str(ch))
+        }
+    }
+    if post is .Some(p) {
+        if post_glyph_name(p, gid) is .Some(name) {
+            if glyph_name_to_string(name) is .Some(text) {
+                return .Some(text)
+            }
+        }
+    }
+    if from_cmap is .Some(ch) {
+        return .Some(scalar_to_str(ch))
+    }
+    .None
+}
+
+/// What one glyph of the first face reads as, parsing its post table.
+pub fn glyph_text(program: [u8], cmap_chars: Map<u16, u32>, gid: u16) -> Option<str> {
+    let post = ttf_post_table(program)
+    glyph_text_parts(cmap_chars, post, gid)
+}
+
+/// Glyph index -> text for one face: from its Unicode and Windows Symbol
+/// cmap subtables, then from its glyph names.
+pub fn face_build_gid_to_unicode(program: [u8], face_offset: u64) -> Map<u16, str> {
+    let out: Map<u16, str> = Map.new()
+    let cmap_chars = ttf_face_cmap_glyph_chars(program, face_offset)
+    let post = ttf_face_post_table(program, face_offset)
+    let num_glyphs = ttf_face_num_glyphs(program, face_offset)
+    for gid_i in 0..num_glyphs.to_u64() {
+        let gid = gid_i.to_u16()
+        if out.contains(gid) { continue }
+        if glyph_text_parts(cmap_chars, post, gid) is .Some(text) {
+            out.insert(gid, text)
+        }
+    }
+    let keys = cmap_chars.keys_view()
+    for i in 0..keys.len() {
+        let gid = keys[i]
+        if out.contains(gid) { continue }
+        if glyph_text_parts(cmap_chars, post, gid) is .Some(text) {
+            out.insert(gid, text)
+        }
+    }
+    out
+}
+
+/// Glyph index -> text for the first face.
+pub fn build_gid_to_unicode(program: [u8]) -> Map<u16, str> {
+    let .Some(face) = ttf_face_offset(program, 0) else { return Map.new() }
+    face_build_gid_to_unicode(program, face)
+}
+
+priv fn resolve_one_numbered_name(program: [u8], faces: Vec<TtfFaceInfo>, name: str) -> Option<str> {
+    for i in 0..faces.len() {
+        let f = faces[i]
+        if f.post is .Some(post) {
+            if post_glyph_by_name(post, name) is .Some(gid) {
+                return glyph_text_parts(f.cmap_chars, f.post, gid)
+            }
+        }
+    }
+    let .Some(numbered) = numbered_glyph_name(name) else { return .None }
+    match numbered {
+        .Index { value } => glyph_text_parts(faces[0].cmap_chars, faces[0].post, value),
+        .Cid { value } => glyph_text_parts(faces[0].cmap_chars, faces[0].post, value),
+    }
+}
+
+/// Resolve numbered names against one font program stream: the character
+/// of each name's glyph, `None` for a glyph the program does not identify.
+/// A stream holding a TrueType collection is read face by face: a glyph the
+/// program names, or a CID it maps, may sit in any member, while a bare
+/// index reads in the first.
+pub fn resolve_numbered_glyph_names(program: [u8], names: [str]) -> Map<str, Option<str>> {
+    let out: Map<str, Option<str>> = Map.new()
+    let faces: Vec<TtfFaceInfo> = []
+    let count = ttf_font_count(program)
+    for i in 0..count {
+        if ttf_face_offset(program, i) is .Some(off) {
+            faces.push(TtfFaceInfo {
+                offset: off,
+                cmap_chars: ttf_face_cmap_glyph_chars(program, off),
+                post: ttf_face_post_table(program, off),
+            })
+        }
+    }
+    if faces.len() == 0 { return out }
+    for i in 0..names.len() {
+        let name = names[i]
+        let resolved = resolve_one_numbered_name(program, faces, name)
+        out.insert(name.clone(), resolved)
+    }
+    out
+}

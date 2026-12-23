@@ -1,0 +1,605 @@
+namespace pdf_inspector
+
+// Minimal pure-Blood TrueType parser over raw font program bytes.
+//
+// Reads the table directory (including TrueType collections), `head`,
+// `hhea`, `maxp`, `hmtx`, `loca`, `glyf`, `cmap` (formats 0, 4, 6, 12) and
+// `post` format 2.0 glyph names. CFF/CFF2 outlines and bare CFF programs are
+// not parsed here.
+
+/// One `cmap` encoding record's subtable.
+@derive(Copy, Eq, Show)
+pub struct CmapSubtable {
+    pub platform_id: u16
+    pub encoding_id: u16
+    pub offset: u64
+    pub format: u16
+}
+
+/// Parsed `post` format 2.0 glyph names.
+pub struct PostTable {
+    pub glyph_indexes: Vec<u16>
+    pub custom_names: Vec<str>
+}
+
+priv fn read_u8(b: [u8], off: u64) -> Option<u8> {
+    if off >= b.len() { return .None }
+    .Some(b[off])
+}
+
+priv fn read_u16(b: [u8], off: u64) -> Option<u16> {
+    if off > b.len() || b.len() - off < 2 { return .None }
+    .Some(b[off].to_u16() * 256u16 + b[off + 1].to_u16())
+}
+
+priv fn read_u32(b: [u8], off: u64) -> Option<u32> {
+    if off > b.len() || b.len() - off < 4 { return .None }
+    let v: u32 = b[off].to_u32() * 16_777_216u32
+        + b[off + 1].to_u32() * 65_536u32
+        + b[off + 2].to_u32() * 256u32
+        + b[off + 3].to_u32()
+    .Some(v)
+}
+
+priv fn tag_matches(b: [u8], off: u64, tag: str) -> bool {
+    if tag.len() != 4 || off > b.len() || b.len() - off < 4 { return false }
+    for i in 0..4u64 {
+        if b[off + i] != tag.byte(i) { return false }
+    }
+    true
+}
+
+priv fn is_ttcf(program: [u8]) -> bool {
+    tag_matches(program, 0, "ttcf")
+}
+
+priv fn is_valid_face_magic(program: [u8], off: u64) -> bool {
+    let .Some(m) = read_u32(program, off) else { return false }
+    m == 0x00010000u32 || m == 0x74727565u32 || m == 0x4F54544Fu32
+}
+
+/// Number of faces in a font program: the collection count for a TTC,
+/// otherwise 1.
+pub fn ttf_font_count(program: [u8]) -> u64 {
+    if is_ttcf(program) {
+        if read_u32(program, 8) is .Some(n) { return n.to_u64() }
+    }
+    1
+}
+
+/// Byte offset of face `index` in a font program, or `None` when the index
+/// is out of range or the face magic is invalid.
+pub fn ttf_face_offset(program: [u8], index: u64) -> Option<u64> {
+    if is_ttcf(program) {
+        let .Some(n) = read_u32(program, 8) else { return .None }
+        if index >= n.to_u64() { return .None }
+        let .Some(off) = read_u32(program, 12u64 + index * 4u64) else { return .None }
+        let off64 = off.to_u64()
+        if !is_valid_face_magic(program, off64) { return .None }
+        return .Some(off64)
+    }
+    if index != 0u64 { return .None }
+    if !is_valid_face_magic(program, 0) { return .None }
+    .Some(0)
+}
+
+/// `(offset, length)` of a table in one face, or `None` if absent or out of
+/// bounds.
+pub fn ttf_face_table(program: [u8], face_offset: u64, tag: str) -> Option<(u64, u64)> {
+    let .Some(num_tables) = read_u16(program, face_offset + 4u64) else { return .None }
+    let dir = face_offset + 12u64
+    for i in 0..num_tables.to_u64() {
+        let rec = dir + i * 16u64
+        if tag_matches(program, rec, tag) {
+            let .Some(off) = read_u32(program, rec + 8u64) else { return .None }
+            let .Some(len) = read_u32(program, rec + 12u64) else { return .None }
+            let o = off.to_u64()
+            let l = len.to_u64()
+            if o > program.len() || l > program.len() - o { return .None }
+            return .Some((o, l))
+        }
+    }
+    .None
+}
+
+/// `(offset, length)` of a table in the first face.
+pub fn ttf_table(program: [u8], tag: str) -> Option<(u64, u64)> {
+    let .Some(face) = ttf_face_offset(program, 0) else { return .None }
+    ttf_face_table(program, face, tag)
+}
+
+/// `maxp.numGlyphs` for one face.
+pub fn ttf_face_num_glyphs(program: [u8], face_offset: u64) -> u16 {
+    let .Some((off, _len)) = ttf_face_table(program, face_offset, "maxp") else { return 0 }
+    read_u16(program, off + 4u64) ?? 0
+}
+
+/// `maxp.numGlyphs` for the first face.
+pub fn ttf_num_glyphs(program: [u8]) -> u16 {
+    let .Some(face) = ttf_face_offset(program, 0) else { return 0 }
+    ttf_face_num_glyphs(program, face)
+}
+
+/// Horizontal advance of a glyph from `hmtx`, or `None` when absent.
+pub fn ttf_face_glyph_advance(program: [u8], face_offset: u64, gid: u16) -> Option<u16> {
+    let num_glyphs = ttf_face_num_glyphs(program, face_offset)
+    if gid >= num_glyphs { return .None }
+    let .Some((hhea_off, _)) = ttf_face_table(program, face_offset, "hhea") else { return .None }
+    let .Some(n_metrics) = read_u16(program, hhea_off + 34u64) else { return .None }
+    if n_metrics == 0u16 { return .None }
+    let .Some((hmtx_off, hmtx_len)) = ttf_face_table(program, face_offset, "hmtx") else { return .None }
+    if n_metrics.to_u64() * 4u64 > hmtx_len { return .None }
+    let idx: u64 = if gid < n_metrics { gid.to_u64() } else { n_metrics.to_u64() - 1u64 }
+    read_u16(program, hmtx_off + idx * 4u64)
+}
+
+/// Horizontal advance of a glyph in the first face.
+pub fn ttf_glyph_advance(program: [u8], gid: u16) -> Option<u16> {
+    let .Some(face) = ttf_face_offset(program, 0) else { return .None }
+    ttf_face_glyph_advance(program, face, gid)
+}
+
+priv fn ttf_face_glyph_range(program: [u8], face_offset: u64, gid: u16) -> Option<(u64, u64)> {
+    let num_glyphs = ttf_face_num_glyphs(program, face_offset)
+    if gid >= num_glyphs { return .None }
+    let .Some((head_off, _)) = ttf_face_table(program, face_offset, "head") else { return .None }
+    let .Some(fmt) = read_u16(program, head_off + 50u64) else { return .None }
+    let .Some((loca_off, loca_len)) = ttf_face_table(program, face_offset, "loca") else { return .None }
+    let .Some((glyf_off, glyf_len)) = ttf_face_table(program, face_offset, "glyf") else { return .None }
+    let start: u64 = 0
+    let end: u64 = 0
+    if fmt == 0u16 {
+        if gid.to_u64() * 2u64 + 4u64 > loca_len { return .None }
+        let .Some(s) = read_u16(program, loca_off + gid.to_u64() * 2u64) else { return .None }
+        let .Some(e) = read_u16(program, loca_off + gid.to_u64() * 2u64 + 2u64) else { return .None }
+        start = s.to_u64() * 2u64
+        end = e.to_u64() * 2u64
+    } else if fmt == 1u16 {
+        if gid.to_u64() * 4u64 + 8u64 > loca_len { return .None }
+        let .Some(s) = read_u32(program, loca_off + gid.to_u64() * 4u64) else { return .None }
+        let .Some(e) = read_u32(program, loca_off + gid.to_u64() * 4u64 + 4u64) else { return .None }
+        start = s.to_u64()
+        end = e.to_u64()
+    } else {
+        return .None
+    }
+    if start >= end { return .None }
+    if end > glyf_len { return .None }
+    .Some((glyf_off + start, glyf_off + end))
+}
+
+priv fn simple_outline_valid(program: [u8], start: u64, end: u64, n_contours: u16, points_total: u64) -> bool {
+    let endpoints_end = start + 10u64 + n_contours.to_u64() * 2u64
+    if endpoints_end > end { return false }
+    let .Some(instr_len) = read_u16(program, endpoints_end) else { return false }
+    let flags_start = endpoints_end + 2u64 + instr_len.to_u64()
+    if flags_start > end { return false }
+    let pos = flags_start
+    let left = points_total
+    let x_len: u64 = 0
+    let y_len: u64 = 0
+    while left > 0u64 {
+        if pos >= end { return false }
+        let flags = program[pos]
+        pos += 1u64
+        let repeats: u64 = 1u64
+        if (flags & 0x08u8) != 0 {
+            if pos >= end { return false }
+            repeats = program[pos].to_u64() + 1u64
+            pos += 1u64
+        }
+        if repeats > left { return false }
+        if (flags & 0x02u8) != 0 { x_len += repeats }
+        else if (flags & 0x12u8) == 0 { x_len += repeats * 2u64 }
+        if (flags & 0x04u8) != 0 { y_len += repeats }
+        else if (flags & 0x24u8) == 0 { y_len += repeats * 2u64 }
+        left -= repeats
+    }
+    let x_end = pos + x_len
+    let y_end = x_end + y_len
+    if y_end > end { return false }
+    true
+}
+
+priv fn face_glyph_has_outline_opt(program: [u8], face_offset: u64, gid: u16, depth: u8) -> Option<bool> {
+    if depth >= 32u8 { return .None }
+    let .Some((start, end)) = ttf_face_glyph_range(program, face_offset, gid) else { return .Some(false) }
+    let .Some(nc_u) = read_u16(program, start) else { return .None }
+    if nc_u == 0u16 { return .Some(false) }
+    if nc_u < 0x8000u16 {
+        let n_contours = nc_u
+        let .Some(last) = read_u16(program, start + 10u64 + (n_contours.to_u64() - 1u64) * 2u64) else { return .None }
+        if last == 0xFFFFu16 { return .None }
+        let points_total = last.to_u64() + 1u64
+        if points_total <= 1u64 { return .Some(false) }
+        if !simple_outline_valid(program, start, end, n_contours, points_total) { return .None }
+        return .Some(true)
+    }
+    let pos = start + 10u64
+    let has = false
+    loop {
+        let .Some(flags) = read_u16(program, pos) else { return .None }
+        let .Some(comp_gid) = read_u16(program, pos + 2u64) else { return .None }
+        pos += 4u64
+        if (flags & 0x0001u16) != 0 { pos += 4u64 } else { pos += 2u64 }
+        if (flags & 0x0008u16) != 0 { pos += 2u64 }
+        else if (flags & 0x0040u16) != 0 { pos += 4u64 }
+        else if (flags & 0x0080u16) != 0 { pos += 8u64 }
+        if pos > end { return .None }
+        if ttf_face_glyph_range(program, face_offset, comp_gid) is .Some(_) {
+            let .Some(comp_has) = face_glyph_has_outline_opt(program, face_offset, comp_gid, depth + 1u8) else { return .None }
+            if comp_has { has = true }
+        }
+        if (flags & 0x0020u16) == 0 { break }
+    }
+    .Some(has)
+}
+
+/// Whether a glyph paints an outline (a non-empty, non-single-point `glyf`
+/// record, directly or through composite components).
+pub fn ttf_face_glyph_has_outline(program: [u8], face_offset: u64, gid: u16) -> bool {
+    face_glyph_has_outline_opt(program, face_offset, gid, 0u8) ?? false
+}
+
+/// Whether a glyph in the first face paints an outline.
+pub fn ttf_glyph_has_outline(program: [u8], gid: u16) -> bool {
+    let .Some(face) = ttf_face_offset(program, 0) else { return false }
+    ttf_face_glyph_has_outline(program, face, gid)
+}
+
+/// The `cmap` subtables of one face, in encoding-record order.
+pub fn ttf_face_cmap_subtables(program: [u8], face_offset: u64) -> Vec<CmapSubtable> {
+    let out: Vec<CmapSubtable> = []
+    let .Some((cmap_off, cmap_len)) = ttf_face_table(program, face_offset, "cmap") else { return out }
+    let .Some(num_tables) = read_u16(program, cmap_off + 2u64) else { return out }
+    for i in 0..num_tables.to_u64() {
+        let rec = cmap_off + 4u64 + i * 8u64
+        let .Some(platform_id) = read_u16(program, rec) else { continue }
+        let .Some(encoding_id) = read_u16(program, rec + 2u64) else { continue }
+        let .Some(sub_off) = read_u32(program, rec + 4u64) else { continue }
+        let sub_rel = sub_off.to_u64()
+        if sub_rel + 2u64 > cmap_len { continue }
+        let sub_abs = cmap_off + sub_rel
+        let .Some(format) = read_u16(program, sub_abs) else { continue }
+        out.push(CmapSubtable { platform_id, encoding_id, offset: sub_abs, format })
+    }
+    out
+}
+
+/// The `cmap` subtables of the first face.
+pub fn ttf_cmap_subtables(program: [u8]) -> Vec<CmapSubtable> {
+    let empty: Vec<CmapSubtable> = []
+    let .Some(face) = ttf_face_offset(program, 0) else { return empty }
+    ttf_face_cmap_subtables(program, face)
+}
+
+priv fn cmap_subtable_is_unicode(sub: CmapSubtable) -> bool {
+    if sub.platform_id == 0u16 { return true }
+    if sub.platform_id == 3u16 {
+        if sub.encoding_id == 1u16 { return true }
+        if sub.encoding_id == 10u16 && (sub.format == 12u16 || sub.format == 13u16) { return true }
+    }
+    false
+}
+
+/// Map one code point through one `cmap` subtable (formats 0, 4, 6, 12).
+pub fn ttf_cmap_lookup_subtable(program: [u8], sub: CmapSubtable, code: u32) -> Option<u16> {
+    if sub.format == 0u16 {
+        if code >= 256u32 { return .None }
+        let .Some(gid) = read_u8(program, sub.offset + 6u64 + code.to_u64()) else { return .None }
+        if gid == 0u8 { return .None }
+        return .Some(gid.to_u16())
+    }
+    if sub.format == 4u16 {
+        if code > 0xFFFFu32 { return .None }
+        let code16 = code.to_u16()
+        let .Some(seg_x2) = read_u16(program, sub.offset + 6u64) else { return .None }
+        if seg_x2 < 2u16 { return .None }
+        let seg_count = seg_x2.to_u64() / 2u64
+        let end_codes = sub.offset + 14u64
+        let start_codes = end_codes + seg_count * 2u64 + 2u64
+        let id_deltas = start_codes + seg_count * 2u64
+        let id_range_offsets = id_deltas + seg_count * 2u64
+        let lo: u64 = 0
+        let hi: u64 = seg_count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            let .Some(end_v) = read_u16(program, end_codes + mid * 2u64) else { return .None }
+            if end_v >= code16 {
+                let .Some(start_v) = read_u16(program, start_codes + mid * 2u64) else { return .None }
+                if start_v > code16 {
+                    hi = mid
+                } else {
+                    let .Some(id_range_offset) = read_u16(program, id_range_offsets + mid * 2u64) else { return .None }
+                    let .Some(id_delta) = read_u16(program, id_deltas + mid * 2u64) else { return .None }
+                    if id_range_offset == 0u16 {
+                        let gid = ((code16.to_u32() + id_delta.to_u32()) & 0xFFFFu32).to_u16()
+                        return .Some(gid)
+                    }
+                    if id_range_offset == 0xFFFFu16 { return .None }
+                    let delta = (code16.to_u32() - start_v.to_u32()) * 2u32
+                    let pos = id_range_offsets + mid * 2u64 + id_range_offset.to_u64() + delta.to_u64()
+                    let .Some(value) = read_u16(program, pos) else { return .None }
+                    if value == 0u16 { return .None }
+                    let value_i: i32 = if value >= 0x8000u16 { value.to_i32() - 65536 } else { value.to_i32() }
+                    let delta_i: i32 = if id_delta >= 0x8000u16 { id_delta.to_i32() - 65536 } else { id_delta.to_i32() }
+                    let sum = value_i + delta_i
+                    let wrapped: i32 = if sum > 32767 { sum - 65536 } else if sum < -32768 { sum + 65536 } else { sum }
+                    if wrapped < 0 { return .None }
+                    return .Some(wrapped.to_u16())
+                }
+            } else {
+                lo = mid + 1u64
+            }
+        }
+        return .None
+    }
+    if sub.format == 6u16 {
+        if code > 0xFFFFu32 { return .None }
+        let .Some(first) = read_u16(program, sub.offset + 6u64) else { return .None }
+        let .Some(count) = read_u16(program, sub.offset + 8u64) else { return .None }
+        let first32 = first.to_u32()
+        let count32 = count.to_u32()
+        if code < first32 || code >= first32 + count32 { return .None }
+        let idx = (code - first32).to_u64()
+        return read_u16(program, sub.offset + 10u64 + idx * 2u64)
+    }
+    if sub.format == 12u16 {
+        let .Some(count) = read_u32(program, sub.offset + 12u64) else { return .None }
+        let groups = sub.offset + 16u64
+        let lo: u64 = 0
+        let hi: u64 = count.to_u64()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            let g = groups + mid * 12u64
+            let .Some(start_c) = read_u32(program, g) else { return .None }
+            let .Some(end_c) = read_u32(program, g + 4u64) else { return .None }
+            if start_c > code {
+                hi = mid
+            } else if end_c < code {
+                lo = mid + 1u64
+            } else {
+                let .Some(start_gid) = read_u32(program, g + 8u64) else { return .None }
+                let id = start_gid.to_u64() + (code - start_c).to_u64()
+                if id > 0xFFFFu64 { return .None }
+                return .Some(id.to_u16())
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Map a code point through the first Unicode `cmap` subtable of the first
+/// face.
+pub fn ttf_cmap_lookup(program: [u8], code: u32) -> Option<u16> {
+    let .Some(face) = ttf_face_offset(program, 0) else { return .None }
+    let subs = ttf_face_cmap_subtables(program, face)
+    for i in 0..subs.len() {
+        let sub = subs[i]
+        if !cmap_subtable_is_unicode(sub) { continue }
+        if ttf_cmap_lookup_subtable(program, sub, code) is .Some(gid) { return .Some(gid) }
+    }
+    .None
+}
+
+/// Glyph id -> the first code point the font's Unicode and Windows Symbol
+/// `cmap` subtables give it.
+pub fn ttf_face_cmap_glyph_chars(program: [u8], face_offset: u64) -> Map<u16, u32> {
+    let chars: Map<u16, u32> = Map.new()
+    let subs = ttf_face_cmap_subtables(program, face_offset)
+    for i in 0..subs.len() {
+        let sub = subs[i]
+        let is_symbol = sub.platform_id == 3u16 && sub.encoding_id == 0u16
+        if !cmap_subtable_is_unicode(sub) && !is_symbol { continue }
+        if sub.format == 0u16 {
+            for cp in 0..256u64 {
+                let .Some(gid) = read_u8(program, sub.offset + 6u64 + cp) else { continue }
+                if gid == 0u8 { continue }
+                let g = gid.to_u16()
+                if !chars.contains(g) { chars.insert(g, cp.to_u32()) }
+            }
+        } else if sub.format == 4u16 {
+            let .Some(seg_x2) = read_u16(program, sub.offset + 6u64) else { continue }
+            if seg_x2 < 2u16 { continue }
+            let seg_count = seg_x2.to_u64() / 2u64
+            let end_codes = sub.offset + 14u64
+            let start_codes = end_codes + seg_count * 2u64 + 2u64
+            for s in 0..seg_count {
+                let .Some(start_v) = read_u16(program, start_codes + s * 2u64) else { continue }
+                let .Some(end_v) = read_u16(program, end_codes + s * 2u64) else { continue }
+                if start_v == 0xFFFFu16 && end_v == 0xFFFFu16 { break }
+                if start_v > end_v { continue }
+                let cp: u32 = start_v.to_u32()
+                let end32: u32 = end_v.to_u32()
+                while cp <= end32 {
+                    if ttf_cmap_lookup_subtable(program, sub, cp) is .Some(gid) {
+                        if !chars.contains(gid) { chars.insert(gid, cp) }
+                    }
+                    cp += 1u32
+                }
+            }
+        } else if sub.format == 6u16 {
+            let .Some(first) = read_u16(program, sub.offset + 6u64) else { continue }
+            let .Some(count) = read_u16(program, sub.offset + 8u64) else { continue }
+            for k in 0..count.to_u64() {
+                let cp = first.to_u32() + k.to_u32()
+                if cp > 0xFFFFu32 { break }
+                if ttf_cmap_lookup_subtable(program, sub, cp) is .Some(gid) {
+                    if !chars.contains(gid) { chars.insert(gid, cp) }
+                }
+            }
+        } else if sub.format == 12u16 {
+            let .Some(count) = read_u32(program, sub.offset + 12u64) else { continue }
+            let groups = sub.offset + 16u64
+            for g in 0..count.to_u64() {
+                let base = groups + g * 12u64
+                let .Some(start_c) = read_u32(program, base) else { continue }
+                let .Some(end_c) = read_u32(program, base + 4u64) else { continue }
+                let .Some(start_gid) = read_u32(program, base + 8u64) else { continue }
+                if start_c > end_c { continue }
+                let cp: u64 = start_c.to_u64()
+                let end64: u64 = end_c.to_u64()
+                while cp <= end64 && cp <= 0x10FFFFu64 {
+                    if cp < 0xD800u64 || cp > 0xDFFFu64 {
+                        let gid64 = start_gid.to_u64() + (cp - start_c.to_u64())
+                        if gid64 <= 0xFFFFu64 {
+                            let gid = gid64.to_u16()
+                            if !chars.contains(gid) { chars.insert(gid, cp.to_u32()) }
+                        }
+                    }
+                    cp += 1u64
+                }
+            }
+        }
+    }
+    chars
+}
+
+/// Glyph id -> first code point for the first face.
+pub fn ttf_cmap_glyph_chars(program: [u8]) -> Map<u16, u32> {
+    let .Some(face) = ttf_face_offset(program, 0) else { return Map.new() }
+    ttf_face_cmap_glyph_chars(program, face)
+}
+
+/// Parse `post` format 2.0 glyph names for one face.
+pub fn ttf_face_post_table(program: [u8], face_offset: u64) -> Option<PostTable> {
+    let .Some((post_off, post_len)) = ttf_face_table(program, face_offset, "post") else { return .None }
+    if post_len < 32u64 { return .None }
+    let .Some(version) = read_u32(program, post_off) else { return .None }
+    if version != 0x00020000u32 { return .None }
+    let .Some(num_glyphs) = read_u16(program, post_off + 32u64) else { return .None }
+    let glyph_indexes: Vec<u16> = []
+    for i in 0..num_glyphs.to_u64() {
+        let .Some(idx) = read_u16(program, post_off + 34u64 + i * 2u64) else { return .None }
+        glyph_indexes.push(idx)
+    }
+    let custom_names: Vec<str> = []
+    let names_start = post_off + 34u64 + num_glyphs.to_u64() * 2u64
+    let names_end = post_off + post_len
+    let pos = names_start
+    while pos < names_end {
+        let len = program[pos]
+        pos += 1u64
+        if len == 0u8 { break }
+        let l = len.to_u64()
+        if pos + l > names_end { break }
+        let slice = program[pos..(pos + l)]
+        let valid = try { std.bytes.validate_utf8(slice)?; true } catch { std.Malformed { .. } => false }
+        if !valid { break }
+        custom_names.push(std.text.from_utf8_lossy(slice))
+        pos += l
+    }
+    .Some(PostTable { glyph_indexes, custom_names })
+}
+
+/// Parse `post` format 2.0 glyph names for the first face.
+pub fn ttf_post_table(program: [u8]) -> Option<PostTable> {
+    let .Some(face) = ttf_face_offset(program, 0) else { return .None }
+    ttf_face_post_table(program, face)
+}
+
+/// Glyph name from a parsed `post` table.
+pub fn post_glyph_name(post: PostTable, gid: u16) -> Option<str> {
+    if gid.to_u64() >= post.glyph_indexes.len() { return .None }
+    let index = post.glyph_indexes[gid.to_u64()]
+    if index < 258u16 { return mac_glyph_name(index) }
+    let custom = (index - 258u16).to_u64()
+    if custom >= post.custom_names.len() { return .None }
+    .Some(post.custom_names[custom].clone())
+}
+
+/// Glyph id whose `post` name is `name`, or `None`.
+pub fn post_glyph_by_name(post: PostTable, name: str) -> Option<u16> {
+    if mac_glyph_index(name) is .Some(std_index) {
+        for gid in 0..post.glyph_indexes.len() {
+            if post.glyph_indexes[gid] == std_index { return .Some(gid.to_u16()) }
+        }
+        return .None
+    }
+    let custom_idx: Option<u64> = .None
+    for i in 0..post.custom_names.len() {
+        if post.custom_names[i] == name { custom_idx = .Some(i); break }
+    }
+    let .Some(ci) = custom_idx else { return .None }
+    if ci > 65277u64 { return .None }
+    let target = 258u16 + ci.to_u16()
+    for gid in 0..post.glyph_indexes.len() {
+        if post.glyph_indexes[gid] == target { return .Some(gid.to_u16()) }
+    }
+    .None
+}
+
+/// Glyph name from the first face's `post` table.
+pub fn ttf_glyph_name(program: [u8], gid: u16) -> Option<str> {
+    let .Some(post) = ttf_post_table(program) else { return .None }
+    post_glyph_name(post, gid)
+}
+
+/// Glyph id of `name` in the first face's `post` table.
+pub fn ttf_glyph_by_name(program: [u8], name: str) -> Option<u16> {
+    let .Some(post) = ttf_post_table(program) else { return .None }
+    post_glyph_by_name(post, name)
+}
+
+priv fn blank_glyph_for_code(program: [u8], subs: Vec<CmapSubtable>, code: u8) -> Option<u16> {
+    let code32 = code.to_u32()
+    for i in 0..subs.len() {
+        let sub = subs[i]
+        if sub.platform_id == 1u16 && sub.encoding_id == 0u16 {
+            if ttf_cmap_lookup_subtable(program, sub, code32) is .Some(gid) {
+                if gid != 0u16 { return .Some(gid) }
+            }
+        } else if sub.platform_id == 3u16 && sub.encoding_id == 0u16 {
+            let candidates: [u32; 4] = [0xF000u32 + code32, 0xF100u32 + code32, 0xF200u32 + code32, code32]
+            for k in 0..4u64 {
+                if ttf_cmap_lookup_subtable(program, sub, candidates[k]) is .Some(gid) {
+                    if gid != 0u16 { return .Some(gid) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Glyph a symbolic font's code addresses through its own cmap: a (1,0)
+/// MacRoman table by code, or a (3,0) Windows Symbol table by code in one
+/// of the private ranges F000-F2FF, with the bare code as the last resort.
+pub fn ttf_face_symbol_glyph_for_code(program: [u8], face_offset: u64, code: u8) -> Option<u16> {
+    let subs = ttf_face_cmap_subtables(program, face_offset)
+    blank_glyph_for_code(program, subs, code)
+}
+
+/// Symbolic cmap lookup for the first face.
+pub fn ttf_symbol_glyph_for_code(program: [u8], code: u8) -> Option<u16> {
+    let .Some(face) = ttf_face_offset(program, 0) else { return .None }
+    ttf_face_symbol_glyph_for_code(program, face, code)
+}
+
+/// Codes of a symbolic TrueType font whose glyph has no outline but a
+/// positive advance (the font-program half of `blank_glyph_codes`).
+pub fn ttf_blank_glyph_codes(program: [u8]) -> Set<u8> {
+    let blank: Set<u8> = Set.new()
+    let .Some(face) = ttf_face_offset(program, 0) else { return blank }
+    let subs = ttf_face_cmap_subtables(program, face)
+    if subs.len() == 0 { return blank }
+    let outlined: u64 = 0
+    let mapped: u64 = 0
+    for code_i in 0x20u64..=255u64 {
+        let code = code_i.to_u8()
+        let gid_opt = blank_glyph_for_code(program, subs, code)
+        let .Some(gid) = gid_opt else { continue }
+        mapped += 1
+        if ttf_face_glyph_has_outline(program, face, gid) {
+            outlined += 1
+            continue
+        }
+        if ttf_face_glyph_advance(program, face, gid) is .Some(w) && w > 0u16 {
+            blank.insert(code)
+        }
+    }
+    if blank.len() == 0 || (outlined == 0 && mapped > 2) {
+        return Set.new()
+    }
+    blank
+}

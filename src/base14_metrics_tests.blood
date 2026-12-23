@@ -1,0 +1,149 @@
+namespace pdf_inspector
+
+priv fn width_table_sorted(table: [(u32, u16)]) -> bool {
+    for i in 1..table.len() {
+        if table[i - 1].0 >= table[i].0 { return false }
+    }
+    true
+}
+
+priv fn width_extra_sorted(table: [(u64, u16)]) -> bool {
+    for i in 1..table.len() {
+        if table[i - 1].0 >= table[i].0 { return false }
+    }
+    true
+}
+
+test "base14: times roman ascii widths" {
+    assert base14_char_width_by_name("Times-Roman", ' ') == .Some(250u16)
+    assert base14_char_width_by_name("Times-Roman", 'M') == .Some(889u16)
+    assert base14_char_width_by_name("Times-Roman", 'i') == .Some(278u16)
+    assert base14_metrics.base14_char_width("Times-Roman", 'M') == .Some(889u16)
+}
+
+test "base14: subset prefix and aliases normalize" {
+    assert base14_char_width_by_name("ABCDEF+Times-Bold", ' ') == base14_char_width_by_name("Times-Bold", ' ')
+    assert base14_char_width_by_name("ArialMT", 'a') is .Some(_)
+    assert base14_char_width_by_name("TimesNewRomanPSMT", 'a') is .Some(_)
+    assert base14_char_width_by_name("CourierNew", 'a') == .Some(600u16)
+    assert base14_char_width_by_name("Arial-BoldMT", 'a') == base14_char_width_by_name("Helvetica-Bold", 'a')
+    assert base14_char_width_by_name("TimesNewRomanPS-BoldItalicMT", 'a') == base14_char_width_by_name("Times-BoldItalic", 'a')
+}
+
+test "base14: non-base14 returns none" {
+    assert base14_char_width_by_name("DejaVuSans", 'a') == .None
+    assert !is_base14_font("Garamond")
+    assert !is_base14_font("MySymbolFont")
+    assert base14_char_width_by_name("MySymbolFont", 'a') == .None
+}
+
+test "base14: builtin encoding resolves symbol and zapf codes" {
+    assert builtin_symbol_encoding("Symbol") == .Some(ENC_SYMBOL)
+    assert builtin_symbol_encoding("ABCDEF+ZapfDingbats") == .Some(ENC_ZAPFDINGBATS)
+    assert symbol_encoding_char(ENC_SYMBOL, 0x61u8) == .Some(0x03B1u32)
+    assert symbol_encoding_char(ENC_SYMBOL, 0xA5u8) == .Some(0x221Eu32)
+    assert symbol_encoding_char(ENC_ZAPFDINGBATS, 0x21u8) == .Some(0x2701u32)
+    assert builtin_symbol_encoding("Times-Roman") == .None
+    assert symbol_encoding_char(ENC_WINANSI, 0x61u8) == .None
+    let alpha_w = base14_char_width_by_name("Symbol", 0x03B1u32)
+    match alpha_w {
+        .Some(w) => assert w != 500u16,
+        .None => assert false,
+    }
+}
+
+test "base14: symbol and zapfdingbats widths" {
+    assert base14_char_width_by_name("Symbol", ' ') == .Some(250u16)
+    assert base14_char_width_by_name("Symbol", 0x03B1u32) == .Some(631u16)
+    assert base14_char_width_by_name("Symbol", 0x221Eu32) == .Some(713u16)
+    assert base14_char_width_by_name("Symbol", 0x20ACu32) == .Some(750u16)
+    assert base14_char_width_by_name("Symbol", 0xF6D9u32) == .Some(790u16)
+    assert base14_char_width_by_name("SymbolMT", 0x03B1u32) == .Some(631u16)
+    assert base14_char_width_by_name("SymbolITC", 0x03B1u32) == .Some(631u16)
+    assert base14_char_width_by_name("ZapfDingbats", ' ') == .Some(278u16)
+    assert base14_char_width_by_name("ZapfDingbats", 0x2701u32) == .Some(974u16)
+    assert base14_char_width_by_name("ZapfDingbats", 0x2702u32) == .Some(961u16)
+    assert base14_char_width_by_name("ZapfDingbats", 0x27BEu32) == .Some(918u16)
+    assert base14_char_width_by_name("Dingbats", 0x2701u32) == .Some(974u16)
+    assert base14_char_width_by_name("ITCZapfDingbats", 0x2701u32) == .Some(974u16)
+    assert base14_char_width_by_name("ZapfDingbatsITC", 0x2701u32) == .Some(974u16)
+    assert base14_char_width_by_name("Symbol", 0x0041u32) == .None
+}
+
+test "base14: invisible variants and extra text widths" {
+    assert base14_char_width_by_name("Times-Roman", 0x00A0u32) == .Some(250u16)
+    assert base14_char_width_by_name("Times-Roman", 0x00ADu32) == .Some(333u16)
+    assert base14_char_width_by_name("Times-Roman", 0x2014u32) == .Some(1000u16)
+    assert base14_char_width_by_name("Times-Roman", 0x20ACu32) == .Some(500u16)
+    assert base14_char_width_by_name("Times-Roman", 0xFB01u32) == .Some(556u16)
+    assert base14_char_width_by_name("Helvetica", 0x2014u32) == .Some(1000u16)
+    assert base14_char_width_by_name("Courier", 0x20ACu32) == .Some(600u16)
+}
+
+test "base14: all standard names are base14" {
+    let names: [str; 14] = [
+        "Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique",
+        "Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique",
+        "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic",
+        "Symbol", "ZapfDingbats",
+    ]
+    for i in 0..names.len() {
+        assert is_base14_font(names[i])
+    }
+    assert builtin_symbol_encoding("ABCDEF+Symbol") == .Some(ENC_SYMBOL)
+    assert builtin_symbol_encoding("ABCDE+Symbol") == .None
+    assert builtin_symbol_encoding("ABCDEF+Symbol") == .Some(ENC_SYMBOL)
+    assert builtin_symbol_encoding("Symbolic") == .None
+}
+
+test "base14: encoding tables are sorted for binary search" {
+    let ok = true
+    for i in 1..SYMBOL_ENCODING.len() {
+        if SYMBOL_ENCODING[i - 1].0 >= SYMBOL_ENCODING[i].0 { ok = false }
+    }
+    for i in 1..ZAPFDINGBATS_ENCODING.len() {
+        if ZAPFDINGBATS_ENCODING[i - 1].0 >= ZAPFDINGBATS_ENCODING[i].0 { ok = false }
+    }
+    assert ok
+}
+
+test "base14: width tables are sorted for binary search" {
+    assert width_table_sorted(WIDTH_COURIER)
+    assert width_table_sorted(WIDTH_COURIER_BOLD)
+    assert width_table_sorted(WIDTH_COURIER_OBLIQUE)
+    assert width_table_sorted(WIDTH_COURIER_BOLDOBLIQUE)
+    assert width_table_sorted(WIDTH_HELVETICA)
+    assert width_table_sorted(WIDTH_HELVETICA_BOLD)
+    assert width_table_sorted(WIDTH_HELVETICA_OBLIQUE)
+    assert width_table_sorted(WIDTH_HELVETICA_BOLDOBLIQUE)
+    assert width_table_sorted(WIDTH_TIMES_ROMAN)
+    assert width_table_sorted(WIDTH_TIMES_BOLD)
+    assert width_table_sorted(WIDTH_TIMES_ITALIC)
+    assert width_table_sorted(WIDTH_TIMES_BOLDITALIC)
+    assert width_table_sorted(SYMBOL_WIDTH)
+    assert width_table_sorted(ZAPFDINGBATS_WIDTH)
+    assert width_extra_sorted(TEXT_EXTRA_WIDTH)
+}
+
+test "property: base14_char_width never traps on arbitrary names and scalars" {
+    verify.property(seed: 201, trials: 80) { mut t =>
+        let n: u64 = t.uint_span(0u64, 24u64)
+        let name: str = ""
+        for _ in 0..n {
+            let pick: u64 = t.uint_span(0u64, 7u64)
+            if pick == 0u64 { name.push("Times") }
+            else if pick == 1u64 { name.push("Symbol") }
+            else if pick == 2u64 { name.push("ZapfDingbats") }
+            else if pick == 3u64 { name.push("+") }
+            else if pick == 4u64 { name.push("A") }
+            else if pick == 5u64 { name.push("-") }
+            else { name.push("x") }
+        }
+        let cp: u32 = t.uint_span(0u64, 0x10FFFFu64).to_u32()
+        let _w = base14_char_width_by_name(name, cp)
+        let _b = is_base14_font(name)
+        let _e = builtin_symbol_encoding(name)
+        let _c = symbol_encoding_char(t.uint_span(0u64, 255u64).to_u8(), t.uint_span(0u64, 255u64).to_u8())
+        true
+    }
+}
