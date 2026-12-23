@@ -1,0 +1,812 @@
+namespace pdf_inspector
+
+priv fn fixture_font_programs() -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError, PdfError } {
+    let data: Vec<u8> = std.sys.Fs.read("fixtures/glyph_names_in_embedded_fonts.pdf")?
+    let d = load_pdf_mem(data)?
+    let out: Vec<(str, Vec<u8>)> = []
+    let entries = page_font_entries(mut d, d.pages[0])
+    for i in 0..entries.len() {
+        let fid = entries[i].1
+        let base = dict_get_name(mut d, fid, "BaseFont") ?? ""
+        let .Some(desc) = dict_get_dict(mut d, fid, "FontDescriptor") else { continue }
+        let .Some(ff) = dict_get(mut d, desc, "FontFile2") else { continue }
+        let bytes = stream_bytes(mut d, ff)?
+        out.push((base, bytes))
+    }
+    out
+}
+
+priv fn font_by_name(programs: Vec<(str, Vec<u8>)>, name: str) -> Option<Vec<u8>> {
+    for i in 0..programs.len() {
+        if programs[i].0 == name { return .Some(programs[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn opt_str_eq(v: Option<str>, expected: str) -> bool {
+    match v {
+        .Some(s) => s == expected,
+        .None => false,
+    }
+}
+
+priv fn map_str_opt_eq(m: Map<str, Option<str>>, key: str, expected: str) -> bool {
+    match m.lookup(key) {
+        .Some(v) => opt_str_eq(v, expected),
+        .None => false,
+    }
+}
+
+priv fn map_str_opt_none(m: Map<str, Option<str>>, key: str) -> bool {
+    match m.lookup(key) {
+        .Some(v) => v is .None,
+        .None => false,
+    }
+}
+
+test "glyph names: component names spell their letters" {
+    assert opt_str_eq(glyph_name_to_string("f_t"), "ft")
+    assert opt_str_eq(glyph_name_to_string("f_f_i"), "ffi")
+    assert opt_str_eq(glyph_name_to_string("T_h"), "Th")
+    assert opt_str_eq(glyph_name_to_string("uni0066_uni0069"), "fi")
+    assert glyph_name_to_string("f_zzz") is .None
+    assert glyph_name_to_string("f__t") is .None
+    assert glyph_name_to_string("f_!") is .None
+}
+
+test "glyph names: suffixes are dropped before the lookup" {
+    assert opt_str_eq(glyph_name_to_string("a.sc"), "a")
+    assert opt_str_eq(glyph_name_to_string("f_i.liga"), "fi")
+    assert opt_str_eq(glyph_name_to_string("zero.tf"), "0")
+    assert glyph_name_to_string(".notdef") is .None
+}
+
+test "glyph names: uni sequences and plain ligature names are read" {
+    assert opt_str_eq(glyph_name_to_string("uni00660069"), "fi")
+    assert opt_str_eq(glyph_name_to_string("uni03B1"), "α")
+    assert opt_str_eq(glyph_name_to_string("uniF041"), "A")
+    assert opt_str_eq(glyph_name_to_string("uniF041F042"), "AB")
+    assert opt_str_eq(glyph_name_to_string("u1F600"), "😀")
+    assert opt_str_eq(glyph_name_to_string("fi"), "ﬁ")
+    assert opt_str_eq(glyph_name_to_string("ft"), "ft")
+    assert opt_str_eq(glyph_name_to_string("st"), "st")
+    assert glyph_name_to_string("gid00136") is .None
+    assert glyph_name_to_string("uni0066X") is .None
+    assert glyph_name_to_string("uni006") is .None
+    assert glyph_name_to_string("u12") is .None
+    assert glyph_name_to_string("u1234567") is .None
+    assert opt_str_eq(glyph_name_to_string("union"), "∪")
+    assert opt_str_eq(glyph_name_to_string("uacute"), "ú")
+}
+
+test "glyph names: glyph_to_char parses uni and u forms" {
+    assert glyph_to_char("uni0041") == .Some(0x0041u32)
+    assert glyph_to_char("uni00e9") == .Some(0x00E9u32)
+    assert glyph_to_char("uniF041") == .Some(0x0041u32)
+    assert glyph_to_char("u0041") == .Some(0x0041u32)
+    assert glyph_to_char("u1F600") == .Some(0x1F600u32)
+    assert glyph_to_char("a.sc") == .Some(0x0061u32)
+    assert glyph_to_char("zero.tf") == .Some(0x0030u32)
+    assert glyph_to_char(".notdef") == .None
+}
+
+test "glyph names: non-ascii uni name does not panic" {
+    let crafted = "uni\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"
+    assert glyph_to_char(crafted) == .None
+    assert glyph_to_char("uni\u{FFFD}bc") == .None
+    assert glyph_to_char("uni\u{00E9}00") == .None
+}
+
+test "glyph names: numbered glyph names are recognized" {
+    match numbered_glyph_name("g12") {
+        .Some(.Index { value }) => assert value == 12u16,
+        _ => assert false,
+    }
+    match numbered_glyph_name("gid00053") {
+        .Some(.Index { value }) => assert value == 53u16,
+        _ => assert false,
+    }
+    match numbered_glyph_name("glyph3") {
+        .Some(.Index { value }) => assert value == 3u16,
+        _ => assert false,
+    }
+    match numbered_glyph_name("index7") {
+        .Some(.Index { value }) => assert value == 7u16,
+        _ => assert false,
+    }
+    match numbered_glyph_name("G5") {
+        .Some(.Index { value }) => assert value == 5u16,
+        _ => assert false,
+    }
+    match numbered_glyph_name("cid00012") {
+        .Some(.Cid { value }) => assert value == 12u16,
+        _ => assert false,
+    }
+    assert numbered_glyph_name("gamma") is .None
+    assert numbered_glyph_name("g") is .None
+    assert numbered_glyph_name("g12a") is .None
+    assert numbered_glyph_name("g65536") is .None
+}
+
+test "fixture: embedded font programs are extracted" {
+    provide { std.sys.SystemFs } {
+        let programs = fixture_font_programs()?
+        assert programs.len() == 3u64
+        assert font_by_name(programs, "SyntheticSymbolic") is .Some(_)
+        assert font_by_name(programs, "SyntheticIndexed") is .Some(_)
+        assert font_by_name(programs, "SyntheticNamedByProgram") is .Some(_)
+    }
+}
+
+test "fixture: cmap_glyph_chars reads symbol and unicode subtables" {
+    provide { std.sys.SystemFs } {
+        let programs = fixture_font_programs()?
+        let .Some(f1) = font_by_name(programs, "SyntheticSymbolic") else { assert false; return }
+        let chars1 = cmap_glyph_chars(f1)
+        assert chars1.len() == 5u64
+        assert chars1.lookup(1u16) == .Some(0xF041u32)
+        assert chars1.lookup(2u16) == .Some(0xF042u32)
+        assert chars1.lookup(3u16) == .Some(0xF043u32)
+        assert chars1.lookup(4u16) == .Some(0xF044u32)
+        assert chars1.lookup(5u16) == .Some(0xF020u32)
+        let .Some(f4) = font_by_name(programs, "SyntheticIndexed") else { assert false; return }
+        let chars4 = cmap_glyph_chars(f4)
+        assert chars4.len() == 3u64
+        assert chars4.lookup(1u16) == .Some(0x03B4u32)
+        assert chars4.lookup(2u16) == .Some(0x03B5u32)
+        assert chars4.lookup(3u16) == .Some(0x03B6u32)
+        let .Some(f7) = font_by_name(programs, "SyntheticNamedByProgram") else { assert false; return }
+        let chars7 = cmap_glyph_chars(f7)
+        assert chars7.len() == 3u64
+        assert chars7.lookup(1u16) == .Some(0x03B4u32)
+        assert chars7.lookup(2u16) == .Some(0x03B5u32)
+        assert chars7.lookup(3u16) == .Some(0x03B6u32)
+    }
+}
+
+test "fixture: glyph_text prefers glyph names over private-use cmap" {
+    provide { std.sys.SystemFs } {
+        let programs = fixture_font_programs()?
+        let .Some(f1) = font_by_name(programs, "SyntheticSymbolic") else { assert false; return }
+        let chars1 = cmap_glyph_chars(f1)
+        assert opt_str_eq(glyph_text(f1, chars1, 1u16), "α")
+        assert opt_str_eq(glyph_text(f1, chars1, 2u16), "β")
+        assert opt_str_eq(glyph_text(f1, chars1, 3u16), "γ")
+        assert opt_str_eq(glyph_text(f1, chars1, 4u16), "ω")
+        assert opt_str_eq(glyph_text(f1, chars1, 5u16), " ")
+        assert glyph_text(f1, chars1, 0u16) is .None
+        let .Some(f4) = font_by_name(programs, "SyntheticIndexed") else { assert false; return }
+        let chars4 = cmap_glyph_chars(f4)
+        assert opt_str_eq(glyph_text(f4, chars4, 1u16), "δ")
+        assert opt_str_eq(glyph_text(f4, chars4, 2u16), "ε")
+        assert opt_str_eq(glyph_text(f4, chars4, 3u16), "ζ")
+        let .Some(f7) = font_by_name(programs, "SyntheticNamedByProgram") else { assert false; return }
+        let chars7 = cmap_glyph_chars(f7)
+        assert opt_str_eq(glyph_text(f7, chars7, 1u16), "δ")
+        assert opt_str_eq(glyph_text(f7, chars7, 2u16), "ε")
+        assert opt_str_eq(glyph_text(f7, chars7, 3u16), "ζ")
+    }
+}
+
+test "fixture: build_gid_to_unicode maps every glyph" {
+    provide { std.sys.SystemFs } {
+        let programs = fixture_font_programs()?
+        let .Some(f1) = font_by_name(programs, "SyntheticSymbolic") else { assert false; return }
+        let map1 = build_gid_to_unicode(f1)
+        assert map1.len() == 5u64
+        assert opt_str_eq(map1.lookup(1u16), "α")
+        assert opt_str_eq(map1.lookup(2u16), "β")
+        assert opt_str_eq(map1.lookup(3u16), "γ")
+        assert opt_str_eq(map1.lookup(4u16), "ω")
+        assert opt_str_eq(map1.lookup(5u16), " ")
+        assert map1.lookup(0u16) is .None
+        let .Some(f4) = font_by_name(programs, "SyntheticIndexed") else { assert false; return }
+        let map4 = build_gid_to_unicode(f4)
+        assert map4.len() == 3u64
+        assert opt_str_eq(map4.lookup(1u16), "δ")
+        assert opt_str_eq(map4.lookup(2u16), "ε")
+        assert opt_str_eq(map4.lookup(3u16), "ζ")
+        let .Some(f7) = font_by_name(programs, "SyntheticNamedByProgram") else { assert false; return }
+        let map7 = build_gid_to_unicode(f7)
+        assert map7.len() == 3u64
+        assert opt_str_eq(map7.lookup(1u16), "δ")
+        assert opt_str_eq(map7.lookup(2u16), "ε")
+        assert opt_str_eq(map7.lookup(3u16), "ζ")
+    }
+}
+
+test "fixture: resolve_numbered_glyph_names resolves indexed glyphs" {
+    provide { std.sys.SystemFs } {
+        let programs = fixture_font_programs()?
+        let .Some(f4) = font_by_name(programs, "SyntheticIndexed") else { assert false; return }
+        let names4: Vec<str> = ["g1", "g2", "glyph3"]
+        let map4 = resolve_numbered_glyph_names(f4, names4)
+        assert map_str_opt_eq(map4, "g1", "δ")
+        assert map_str_opt_eq(map4, "g2", "ε")
+        assert map_str_opt_eq(map4, "glyph3", "ζ")
+        let .Some(f7) = font_by_name(programs, "SyntheticNamedByProgram") else { assert false; return }
+        let names7: Vec<str> = ["g1", "g2", "g3", "gamma"]
+        let map7 = resolve_numbered_glyph_names(f7, names7)
+        assert map_str_opt_eq(map7, "g1", "ζ")
+        assert map_str_opt_eq(map7, "g2", "ε")
+        assert map_str_opt_eq(map7, "g3", "ζ")
+        assert map_str_opt_none(map7, "gamma")
+        let .Some(f1) = font_by_name(programs, "SyntheticSymbolic") else { assert false; return }
+        let names1: Vec<str> = ["g1", "g2", "g3", "g4", "space", "g99"]
+        let map1 = resolve_numbered_glyph_names(f1, names1)
+        assert map_str_opt_eq(map1, "g1", "α")
+        assert map_str_opt_eq(map1, "g2", "β")
+        assert map_str_opt_eq(map1, "g3", "γ")
+        assert map_str_opt_eq(map1, "g4", "ω")
+        assert map_str_opt_eq(map1, "space", " ")
+        assert map_str_opt_none(map1, "g99")
+    }
+}
+
+test "fixture: post names and glyph lookup" {
+    provide { std.sys.SystemFs } {
+        let programs = fixture_font_programs()?
+        let .Some(f1) = font_by_name(programs, "SyntheticSymbolic") else { assert false; return }
+        assert opt_str_eq(ttf_glyph_name(f1, 0u16), ".notdef")
+        assert opt_str_eq(ttf_glyph_name(f1, 1u16), "uni03B1")
+        assert opt_str_eq(ttf_glyph_name(f1, 2u16), "uni03B2")
+        assert opt_str_eq(ttf_glyph_name(f1, 3u16), "uni03B3")
+        assert opt_str_eq(ttf_glyph_name(f1, 4u16), "omega")
+        assert opt_str_eq(ttf_glyph_name(f1, 5u16), "space")
+        assert ttf_glyph_by_name(f1, "omega") == .Some(4u16)
+        assert ttf_glyph_by_name(f1, "space") == .Some(5u16)
+        assert ttf_glyph_by_name(f1, "uni03B1") == .Some(1u16)
+        assert ttf_glyph_by_name(f1, "nope") is .None
+        let .Some(f4) = font_by_name(programs, "SyntheticIndexed") else { assert false; return }
+        assert ttf_glyph_name(f4, 1u16) is .None
+        assert ttf_glyph_by_name(f4, "g1") is .None
+        let .Some(f7) = font_by_name(programs, "SyntheticNamedByProgram") else { assert false; return }
+        assert opt_str_eq(ttf_glyph_name(f7, 1u16), "uni03B4")
+        assert opt_str_eq(ttf_glyph_name(f7, 2u16), "uni03B5")
+        assert opt_str_eq(ttf_glyph_name(f7, 3u16), "g1")
+        assert ttf_glyph_by_name(f7, "g1") == .Some(3u16)
+        assert ttf_glyph_by_name(f7, "uni03B4") == .Some(1u16)
+        assert ttf_glyph_by_name(f7, "g2") is .None
+    }
+}
+
+test "fixture: table directory and cmap lookup" {
+    provide { std.sys.SystemFs } {
+        let programs = fixture_font_programs()?
+        let .Some(f1) = font_by_name(programs, "SyntheticSymbolic") else { assert false; return }
+        assert ttf_font_count(f1) == 1u64
+        assert ttf_face_offset(f1, 0u64) == .Some(0u64)
+        assert ttf_face_offset(f1, 1u64) is .None
+        assert ttf_num_glyphs(f1) == 6u16
+        assert ttf_table(f1, "head") is .Some(_)
+        assert ttf_table(f1, "cmap") is .Some(_)
+        assert ttf_table(f1, "nope") is .None
+        assert ttf_cmap_lookup(f1, 0xF041u32) is .None
+        let subs = ttf_cmap_subtables(f1)
+        assert subs.len() == 1u64
+        assert subs[0].platform_id == 3u16
+        assert subs[0].encoding_id == 0u16
+        assert subs[0].format == 4u16
+        assert ttf_cmap_lookup_subtable(f1, subs[0], 0xF041u32) == .Some(1u16)
+        let .Some(f4) = font_by_name(programs, "SyntheticIndexed") else { assert false; return }
+        assert ttf_cmap_lookup(f4, 0x03B4u32) == .Some(1u16)
+        assert ttf_cmap_lookup(f4, 0x03B5u32) == .Some(2u16)
+        assert ttf_cmap_lookup(f4, 0x03B6u32) == .Some(3u16)
+        assert ttf_cmap_lookup(f4, 0x0041u32) is .None
+    }
+}
+
+test "fixture: blank glyph codes and outlines" {
+    provide { std.sys.SystemFs } {
+        let programs = fixture_font_programs()?
+        let .Some(f1) = font_by_name(programs, "SyntheticSymbolic") else { assert false; return }
+        assert !ttf_glyph_has_outline(f1, 0u16)
+        assert ttf_glyph_has_outline(f1, 1u16)
+        assert ttf_glyph_has_outline(f1, 4u16)
+        assert !ttf_glyph_has_outline(f1, 5u16)
+        assert ttf_glyph_advance(f1, 0u16) == .Some(500u16)
+        assert ttf_glyph_advance(f1, 1u16) == .Some(600u16)
+        assert ttf_glyph_advance(f1, 5u16) == .Some(300u16)
+        let blank1 = ttf_blank_glyph_codes(f1)
+        assert blank1.len() == 1u64
+        assert blank1.contains(0x20u8)
+        assert !blank1.contains(0x41u8)
+        let .Some(f4) = font_by_name(programs, "SyntheticIndexed") else { assert false; return }
+        assert !ttf_glyph_has_outline(f4, 0u16)
+        assert ttf_glyph_has_outline(f4, 1u16)
+        assert ttf_blank_glyph_codes(f4).len() == 0u64
+        let .Some(f7) = font_by_name(programs, "SyntheticNamedByProgram") else { assert false; return }
+        assert ttf_blank_glyph_codes(f7).len() == 0u64
+    }
+}
+
+test "property: ttf parser never traps on arbitrary bytes" {
+    verify.property(seed: 202, trials: 80) { mut t =>
+        let n: u64 = t.uint_span(0u64, 400u64)
+        let raw: Vec<u8> = t.bytes(n)
+        let _count = ttf_font_count(raw)
+        let _face = ttf_face_offset(raw, 0u64)
+        let _glyphs = ttf_num_glyphs(raw)
+        let _chars = cmap_glyph_chars(raw)
+        let _map = build_gid_to_unicode(raw)
+        let _blank = ttf_blank_glyph_codes(raw)
+        let _name = ttf_glyph_name(raw, 0u16)
+        let _by_name = ttf_glyph_by_name(raw, "A")
+        let _adv = ttf_glyph_advance(raw, 0u16)
+        let _outline = ttf_glyph_has_outline(raw, 0u16)
+        let names: Vec<str> = ["g1", "A", "space"]
+        let _resolved = resolve_numbered_glyph_names(raw, names)
+        true
+    }
+}
+
+test "property: glyph_name_to_string never traps on arbitrary names" {
+    verify.property(seed: 203, trials: 80) { mut t =>
+        let n: u64 = t.uint_span(0u64, 24u64)
+        let s: str = ""
+        for _ in 0..n {
+            let pick: u64 = t.uint_span(0u64, 9u64)
+            if pick == 0u64 { s.push("uni") }
+            else if pick == 1u64 { s.push("u") }
+            else if pick == 2u64 { s.push("_") }
+            else if pick == 3u64 { s.push(".") }
+            else if pick == 4u64 { s.push("F0") }
+            else if pick == 5u64 { s.push("41") }
+            else if pick == 6u64 { s.push("a") }
+            else if pick == 7u64 { s.push("g") }
+            else if pick == 8u64 { s.push("12") }
+            else { s.push("é") }
+        }
+        let _a = glyph_name_to_string(s)
+        let _b = glyph_to_char(s)
+        let _c = numbered_glyph_name(s)
+        true
+    }
+}
+
+priv fn build_font(tables: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = tables.len()
+    out.push_u32_be(0x00010000u32)
+    out.push_u16_be(n.to_u16())
+    out.push_u16_be(0u16)
+    out.push_u16_be(0u16)
+    out.push_u16_be(0u16)
+    let offset: u64 = 12u64 + 16u64 * n
+    let cur = offset
+    for i in 0..n {
+        let tag = tables[i].0
+        let data = tables[i].1
+        out.push_str(tag)
+        out.push_u32_be(0u32)
+        out.push_u32_be(cur.to_u32())
+        out.push_u32_be(data.len().to_u32())
+        let pad = (4u64 - (data.len() % 4u64)) % 4u64
+        cur += data.len() + pad
+    }
+    for i in 0..n {
+        let data = tables[i].1
+        out.push_bytes(data)
+        let pad = (4u64 - (data.len() % 4u64)) % 4u64
+        for _ in 0..pad { out.push_byte(0u8) }
+    }
+    out
+}
+
+priv fn build_ttc(faces: Vec<Vec<(str, Vec<u8>)>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str("ttcf")
+    out.push_u32_be(0x00010000u32)
+    out.push_u32_be(faces.len().to_u32())
+    for _ in 0..faces.len() { out.push_u32_be(0u32) }
+    for fi in 0..faces.len() {
+        let face_off = out.len()
+        out.put_u32_be(12u64 + fi * 4u64, face_off.to_u32())
+        let tables = faces[fi]
+        let n = tables.len()
+        out.push_u32_be(0x00010000u32)
+        out.push_u16_be(n.to_u16())
+        out.push_u16_be(0u16)
+        out.push_u16_be(0u16)
+        out.push_u16_be(0u16)
+        let data_off = face_off + 12u64 + 16u64 * n
+        for ti in 0..n {
+            let tag = tables[ti].0
+            let data = tables[ti].1
+            out.push_str(tag)
+            out.push_u32_be(0u32)
+            out.push_u32_be(data_off.to_u32())
+            out.push_u32_be(data.len().to_u32())
+            let pad = (4u64 - (data.len() % 4u64)) % 4u64
+            data_off += data.len() + pad
+        }
+        for ti in 0..n {
+            let data = tables[ti].1
+            out.push_bytes(data)
+            let pad = (4u64 - (data.len() % 4u64)) % 4u64
+            for _ in 0..pad { out.push_byte(0u8) }
+        }
+    }
+    out
+}
+
+priv fn cmap_table(platform_id: u16, encoding_id: u16, subtable: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_be(0u16)
+    out.push_u16_be(1u16)
+    out.push_u16_be(platform_id)
+    out.push_u16_be(encoding_id)
+    out.push_u32_be(12u32)
+    out.push_bytes(subtable)
+    out
+}
+
+priv fn cmap_format0(glyph_ids: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_be(0u16)
+    out.push_u16_be(262u16)
+    out.push_u16_be(0u16)
+    for i in 0..256u64 {
+        if i < glyph_ids.len() { out.push_byte(glyph_ids[i]) } else { out.push_byte(0u8) }
+    }
+    out
+}
+
+priv fn cmap_format4_range(start: u16, gids: Vec<u16>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let seg_count: u16 = 2u16
+    let length = 16u64 + 8u64 * seg_count.to_u64() + gids.len() * 2u64
+    out.push_u16_be(4u16)
+    out.push_u16_be(length.to_u16())
+    out.push_u16_be(0u16)
+    out.push_u16_be(seg_count * 2u16)
+    out.push_u16_be(0u16)
+    out.push_u16_be(0u16)
+    out.push_u16_be(0u16)
+    let end = start + (gids.len() - 1u64).to_u16()
+    out.push_u16_be(end)
+    out.push_u16_be(0xFFFFu16)
+    out.push_u16_be(0u16)
+    out.push_u16_be(start)
+    out.push_u16_be(0xFFFFu16)
+    out.push_u16_be(0u16)
+    out.push_u16_be(1u16)
+    out.push_u16_be(4u16)
+    out.push_u16_be(0u16)
+    for i in 0..gids.len() { out.push_u16_be(gids[i]) }
+    out
+}
+
+priv fn cmap_format6(first: u16, glyph_ids: Vec<u16>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_be(6u16)
+    out.push_u16_be((10u64 + glyph_ids.len() * 2u64).to_u16())
+    out.push_u16_be(0u16)
+    out.push_u16_be(first)
+    out.push_u16_be(glyph_ids.len().to_u16())
+    for i in 0..glyph_ids.len() { out.push_u16_be(glyph_ids[i]) }
+    out
+}
+
+priv fn cmap_format12(groups: Vec<(u32, u32, u32)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_be(12u16)
+    out.push_u16_be(0u16)
+    out.push_u32_be((16u64 + groups.len() * 12u64).to_u32())
+    out.push_u32_be(0u32)
+    out.push_u32_be(groups.len().to_u32())
+    for i in 0..groups.len() {
+        out.push_u32_be(groups[i].0)
+        out.push_u32_be(groups[i].1)
+        out.push_u32_be(groups[i].2)
+    }
+    out
+}
+
+priv fn post_format2(glyph_indexes: Vec<u16>, custom_names: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_be(0x00020000u32)
+    for _ in 0..7u64 { out.push_u32_be(0u32) }
+    out.push_u16_be(glyph_indexes.len().to_u16())
+    for i in 0..glyph_indexes.len() { out.push_u16_be(glyph_indexes[i]) }
+    for i in 0..custom_names.len() {
+        let name = custom_names[i]
+        out.push_byte(name.len().to_u8())
+        out.push_str(name)
+    }
+    out
+}
+
+priv fn square_glyph() -> Vec<u8> {
+    let g: Vec<u8> = []
+    g.push_u16_be(1u16)
+    g.push_u16_be(0u16)
+    g.push_u16_be(0u16)
+    g.push_u16_be(500u16)
+    g.push_u16_be(700u16)
+    g.push_u16_be(2u16)
+    g.push_u16_be(0u16)
+    g.push_byte(1u8)
+    g.push_byte(1u8)
+    g.push_byte(1u8)
+    g.push_u16_be(0u16)
+    g.push_u16_be(500u16)
+    g.push_u16_be(0u16)
+    g.push_u16_be(0u16)
+    g.push_u16_be(0u16)
+    g.push_u16_be(700u16)
+    g
+}
+
+priv fn point_glyph() -> Vec<u8> {
+    let g: Vec<u8> = []
+    g.push_u16_be(1u16)
+    g.push_u16_be(0u16)
+    g.push_u16_be(0u16)
+    g.push_u16_be(0u16)
+    g.push_u16_be(0u16)
+    g.push_u16_be(0u16)
+    g.push_u16_be(0u16)
+    g.push_byte(1u8)
+    g.push_u16_be(0u16)
+    g.push_u16_be(0u16)
+    g.push_byte(0u8)
+    g.push_byte(0u8)
+    g.push_byte(0u8)
+    g
+}
+
+priv fn build_truetype(glyph_records: Vec<Vec<u8>>, advances: Vec<u16>, cmap_bytes: Vec<u8>) -> Vec<u8> {
+    let num_glyphs = glyph_records.len()
+    let glyf: Vec<u8> = []
+    let loca: Vec<u8> = []
+    loca.push_u32_be(0u32)
+    for i in 0..num_glyphs {
+        let rec = glyph_records[i]
+        glyf.push_bytes(rec)
+        loca.push_u32_be(glyf.len().to_u32())
+    }
+    let head: Vec<u8> = []
+    for _ in 0..54u64 { head.push_byte(0u8) }
+    head.put_u32_be(0u64, 0x00010000u32)
+    head.put_u32_be(12u64, 0x5F0F3CF5u32)
+    head.put_u16_be(18u64, 1000u16)
+    head.put_u16_be(50u64, 1u16)
+    let hhea: Vec<u8> = []
+    for _ in 0..36u64 { hhea.push_byte(0u8) }
+    hhea.put_u32_be(0u64, 0x00010000u32)
+    hhea.put_u16_be(34u64, num_glyphs.to_u16())
+    let maxp: Vec<u8> = []
+    for _ in 0..32u64 { maxp.push_byte(0u8) }
+    maxp.put_u32_be(0u64, 0x00010000u32)
+    maxp.put_u16_be(4u64, num_glyphs.to_u16())
+    let hmtx: Vec<u8> = []
+    for i in 0..num_glyphs {
+        let adv = if i < advances.len() { advances[i] } else { 0u16 }
+        hmtx.push_u16_be(adv)
+        hmtx.push_u16_be(0u16)
+    }
+    let tables: Vec<(str, Vec<u8>)> = []
+    tables.push(("cmap", cmap_bytes.clone()))
+    tables.push(("glyf", glyf))
+    tables.push(("head", head))
+    tables.push(("hhea", hhea))
+    tables.push(("hmtx", hmtx))
+    tables.push(("loca", loca))
+    tables.push(("maxp", maxp))
+    build_font(tables)
+}
+
+test "synthetic: cmap format 0 maps bytes" {
+    let ids: Vec<u8> = []
+    for i in 0..256u64 {
+        if i == 0x41u64 { ids.push_byte(1u8) }
+        else if i == 0x42u64 { ids.push_byte(2u8) }
+        else { ids.push_byte(0u8) }
+    }
+    let cmap = cmap_table(0u16, 0u16, cmap_format0(ids))
+    let tables: Vec<(str, Vec<u8>)> = []
+    tables.push(("cmap", cmap))
+    let font = build_font(tables)
+    assert ttf_cmap_lookup(font, 0x41u32) == .Some(1u16)
+    assert ttf_cmap_lookup(font, 0x42u32) == .Some(2u16)
+    assert ttf_cmap_lookup(font, 0x43u32) is .None
+    let chars = cmap_glyph_chars(font)
+    assert chars.len() == 2u64
+    assert chars.lookup(1u16) == .Some(0x41u32)
+    assert chars.lookup(2u16) == .Some(0x42u32)
+}
+
+test "synthetic: cmap format 4 with glyph array" {
+    let cmap = cmap_table(3u16, 1u16, cmap_format4_range(0x41u16, [5u16, 6u16, 7u16]))
+    let tables: Vec<(str, Vec<u8>)> = []
+    tables.push(("cmap", cmap))
+    let font = build_font(tables)
+    assert ttf_cmap_lookup(font, 0x41u32) == .Some(5u16)
+    assert ttf_cmap_lookup(font, 0x42u32) == .Some(6u16)
+    assert ttf_cmap_lookup(font, 0x43u32) == .Some(7u16)
+    assert ttf_cmap_lookup(font, 0x44u32) is .None
+    let chars = cmap_glyph_chars(font)
+    assert chars.len() == 3u64
+    assert chars.lookup(5u16) == .Some(0x41u32)
+    assert chars.lookup(6u16) == .Some(0x42u32)
+    assert chars.lookup(7u16) == .Some(0x43u32)
+}
+
+test "synthetic: cmap format 6 maps trimmed range" {
+    let cmap = cmap_table(3u16, 1u16, cmap_format6(0x41u16, [1u16, 2u16, 3u16]))
+    let tables: Vec<(str, Vec<u8>)> = []
+    tables.push(("cmap", cmap))
+    let font = build_font(tables)
+    assert ttf_cmap_lookup(font, 0x41u32) == .Some(1u16)
+    assert ttf_cmap_lookup(font, 0x42u32) == .Some(2u16)
+    assert ttf_cmap_lookup(font, 0x43u32) == .Some(3u16)
+    assert ttf_cmap_lookup(font, 0x44u32) is .None
+    let chars = cmap_glyph_chars(font)
+    assert chars.len() == 3u64
+    assert chars.lookup(1u16) == .Some(0x41u32)
+    assert chars.lookup(2u16) == .Some(0x42u32)
+    assert chars.lookup(3u16) == .Some(0x43u32)
+}
+
+test "synthetic: cmap format 12 maps supplementary ranges" {
+    let groups: Vec<(u32, u32, u32)> = [(0x41u32, 0x43u32, 10u32), (0x1F600u32, 0x1F600u32, 20u32)]
+    let cmap = cmap_table(3u16, 10u16, cmap_format12(groups))
+    let tables: Vec<(str, Vec<u8>)> = []
+    tables.push(("cmap", cmap))
+    let font = build_font(tables)
+    assert ttf_cmap_lookup(font, 0x41u32) == .Some(10u16)
+    assert ttf_cmap_lookup(font, 0x42u32) == .Some(11u16)
+    assert ttf_cmap_lookup(font, 0x43u32) == .Some(12u16)
+    assert ttf_cmap_lookup(font, 0x44u32) is .None
+    assert ttf_cmap_lookup(font, 0x1F600u32) == .Some(20u16)
+    let chars = cmap_glyph_chars(font)
+    assert chars.len() == 4u64
+    assert chars.lookup(10u16) == .Some(0x41u32)
+    assert chars.lookup(11u16) == .Some(0x42u32)
+    assert chars.lookup(12u16) == .Some(0x43u32)
+    assert chars.lookup(20u16) == .Some(0x1F600u32)
+}
+
+test "synthetic: post format 2 standard and custom names" {
+    let post = post_format2([0u16, 36u16, 68u16, 258u16, 259u16], ["alpha", "beta"])
+    let tables: Vec<(str, Vec<u8>)> = []
+    tables.push(("post", post))
+    let font = build_font(tables)
+    assert opt_str_eq(ttf_glyph_name(font, 0u16), ".notdef")
+    assert opt_str_eq(ttf_glyph_name(font, 1u16), "A")
+    assert opt_str_eq(ttf_glyph_name(font, 2u16), "a")
+    assert opt_str_eq(ttf_glyph_name(font, 3u16), "alpha")
+    assert opt_str_eq(ttf_glyph_name(font, 4u16), "beta")
+    assert ttf_glyph_name(font, 5u16) is .None
+    assert ttf_glyph_by_name(font, "A") == .Some(1u16)
+    assert ttf_glyph_by_name(font, "a") == .Some(2u16)
+    assert ttf_glyph_by_name(font, "alpha") == .Some(3u16)
+    assert ttf_glyph_by_name(font, "beta") == .Some(4u16)
+    assert ttf_glyph_by_name(font, "space") is .None
+}
+
+test "synthetic: post format 1 and 3 expose no names" {
+    let post1: Vec<u8> = []
+    post1.push_u32_be(0x00010000u32)
+    for _ in 0..7u64 { post1.push_u32_be(0u32) }
+    let tables1: Vec<(str, Vec<u8>)> = []
+    tables1.push(("post", post1))
+    let font1 = build_font(tables1)
+    assert ttf_post_table(font1) is .None
+    let post3: Vec<u8> = []
+    post3.push_u32_be(0x00030000u32)
+    for _ in 0..7u64 { post3.push_u32_be(0u32) }
+    let tables3: Vec<(str, Vec<u8>)> = []
+    tables3.push(("post", post3))
+    let font3 = build_font(tables3)
+    assert ttf_post_table(font3) is .None
+}
+
+test "synthetic: blank glyph codes with format 0 cmap" {
+    let ids: Vec<u8> = []
+    for i in 0..256u64 {
+        if i == 0x21u64 { ids.push_byte(1u8) }
+        else if i == 0x22u64 { ids.push_byte(3u8) }
+        else if i == 0x24u64 { ids.push_byte(2u8) }
+        else { ids.push_byte(0u8) }
+    }
+    let cmap = cmap_table(1u16, 0u16, cmap_format0(ids))
+    let records: Vec<Vec<u8>> = [square_glyph(), square_glyph(), [], square_glyph()]
+    let advances: Vec<u16> = [500u16, 500u16, 226u16, 500u16]
+    let font = build_truetype(records, advances, cmap)
+    assert ttf_glyph_has_outline(font, 0u16)
+    assert ttf_glyph_has_outline(font, 1u16)
+    assert !ttf_glyph_has_outline(font, 2u16)
+    assert ttf_glyph_has_outline(font, 3u16)
+    assert ttf_glyph_advance(font, 2u16) == .Some(226u16)
+    let blank = ttf_blank_glyph_codes(font)
+    assert blank.len() == 1u64
+    assert blank.contains(0x24u8)
+    assert !blank.contains(0x21u8)
+}
+
+test "synthetic: blank glyph without advance is not a space" {
+    let ids: Vec<u8> = []
+    for i in 0..256u64 {
+        if i == 0x21u64 { ids.push_byte(1u8) }
+        else if i == 0x22u64 { ids.push_byte(3u8) }
+        else if i == 0x24u64 { ids.push_byte(2u8) }
+        else { ids.push_byte(0u8) }
+    }
+    let cmap = cmap_table(1u16, 0u16, cmap_format0(ids))
+    let records: Vec<Vec<u8>> = [square_glyph(), square_glyph(), [], square_glyph()]
+    let advances: Vec<u16> = [500u16, 500u16, 0u16, 500u16]
+    let font = build_truetype(records, advances, cmap)
+    assert ttf_blank_glyph_codes(font).len() == 0u64
+}
+
+test "synthetic: all-blank mapped font is an invisible layer" {
+    let ids: Vec<u8> = []
+    for i in 0..256u64 {
+        if i == 0x21u64 { ids.push_byte(1u8) }
+        else if i == 0x22u64 { ids.push_byte(2u8) }
+        else if i == 0x24u64 { ids.push_byte(3u8) }
+        else { ids.push_byte(0u8) }
+    }
+    let cmap = cmap_table(1u16, 0u16, cmap_format0(ids))
+    let records: Vec<Vec<u8>> = [square_glyph(), [], [], []]
+    let advances: Vec<u16> = [500u16, 300u16, 300u16, 300u16]
+    let font = build_truetype(records, advances, cmap)
+    assert ttf_blank_glyph_codes(font).len() == 0u64
+}
+
+test "synthetic: single-point outline record is blank" {
+    let ids: Vec<u8> = []
+    for i in 0..256u64 {
+        if i == 0x21u64 { ids.push_byte(1u8) }
+        else if i == 0x22u64 { ids.push_byte(2u8) }
+        else { ids.push_byte(0u8) }
+    }
+    let cmap = cmap_table(1u16, 0u16, cmap_format0(ids))
+    let records: Vec<Vec<u8>> = [square_glyph(), point_glyph(), square_glyph()]
+    let advances: Vec<u16> = [500u16, 300u16, 500u16]
+    let font = build_truetype(records, advances, cmap)
+    assert !ttf_glyph_has_outline(font, 1u16)
+    let blank = ttf_blank_glyph_codes(font)
+    assert blank.len() == 1u64
+    assert blank.contains(0x21u8)
+}
+
+test "synthetic: TTC faces resolve independently" {
+    let face0: Vec<(str, Vec<u8>)> = []
+    face0.push(("post", post_format2([0u16, 258u16], ["uni03B1"])))
+    let face1: Vec<(str, Vec<u8>)> = []
+    face1.push(("post", post_format2([0u16, 258u16], ["uni03B2"])))
+    let faces: Vec<Vec<(str, Vec<u8>)>> = [face0, face1]
+    let ttc = build_ttc(faces)
+    assert ttf_font_count(ttc) == 2u64
+    assert ttf_face_offset(ttc, 0u64) is .Some(_)
+    assert ttf_face_offset(ttc, 1u64) is .Some(_)
+    assert ttf_face_offset(ttc, 2u64) is .None
+    let names: Vec<str> = ["uni03B1", "uni03B2", "g1"]
+    let map = resolve_numbered_glyph_names(ttc, names)
+    assert map_str_opt_eq(map, "uni03B1", "α")
+    assert map_str_opt_eq(map, "uni03B2", "β")
+    assert map_str_opt_eq(map, "g1", "α")
+}
+
+test "fixture: symbolic cmap decodes F1 text" {
+    provide { std.sys.SystemFs } {
+        let programs = fixture_font_programs()?
+        let .Some(f1) = font_by_name(programs, "SyntheticSymbolic") else { assert false; return }
+        assert ttf_symbol_glyph_for_code(f1, 0x41u8) == .Some(1u16)
+        assert ttf_symbol_glyph_for_code(f1, 0x44u8) == .Some(4u16)
+        assert ttf_symbol_glyph_for_code(f1, 0x20u8) == .Some(5u16)
+        assert ttf_symbol_glyph_for_code(f1, 0x99u8) is .None
+        let chars = cmap_glyph_chars(f1)
+        let out: str = ""
+        let codes: [u8; 4] = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
+        for i in 0..4u64 {
+            let .Some(gid) = ttf_symbol_glyph_for_code(f1, codes[i]) else { assert false; return }
+            let .Some(text) = glyph_text(f1, chars, gid) else { assert false; return }
+            out.push(text)
+        }
+        assert out == "αβγω"
+    }
+}
