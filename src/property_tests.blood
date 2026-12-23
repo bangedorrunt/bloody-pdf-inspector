@@ -1,0 +1,87 @@
+namespace pdf_inspector
+
+test "property: tokenizer never traps on arbitrary bytes" {
+    verify.property(seed: 101, trials: 80) { mut t =>
+        let n: u64 = t.uint_span(0u64, 200u64)
+        let raw: Vec<u8> = t.bytes(n)
+        let ops = tokenize(raw)
+        let ok: bool = ops.len() <= raw.len() + 1u64
+        for i in 0..ops.len() {
+            if ops[i].operator.len() == 0u64 { ok = false }
+        }
+        ok
+    }
+}
+
+test "property: expand_ligatures is idempotent and strips controls" {
+    verify.property(seed: 102, trials: 80) { mut t =>
+        let n: u64 = t.uint_span(0u64, 60u64)
+        let s: str = ""
+        for _ in 0..n {
+            let pick: u64 = t.uint_span(0u64, 9u64)
+            if pick == 0u64 { s.push("ﬁ") }
+            else if pick == 1u64 { s.push("ﬂ") }
+            else if pick == 2u64 { s.push("ﬀ") }
+            else if pick == 3u64 { s.push("ﬃ") }
+            else if pick == 4u64 { s.push("A") }
+            else if pick == 5u64 { s.push("é") }
+            else if pick == 6u64 { s.push(" ") }
+            else if pick == 7u64 { s.push("\u{0007}") }
+            else if pick == 8u64 { s.push("\n") }
+            else { s.push("α") }
+        }
+        let once = expand_ligatures(s)
+        let twice = expand_ligatures(once)
+        let ok: bool = once == twice
+        for c in once.chars() {
+            if c < 0x20u32 && c != 10u32 && c != 13u32 && c != 9u32 { ok = false }
+        }
+        ok
+    }
+}
+
+test "property: decode_pdf_text_string never traps on arbitrary bytes" {
+    verify.property(seed: 103, trials: 80) { mut t =>
+        let n: u64 = t.uint_span(0u64, 80u64)
+        let raw: Vec<u8> = t.bytes(n)
+        let s = decode_pdf_text_string(raw)
+        s.len() >= 0u64
+    }
+}
+
+test "property: detector classification invariants over random page profiles" {
+    verify.property(seed: 104, trials: 120) { mut t =>
+        let pages: u64 = t.uint_span(1u64, 2u64)
+        let p1: u64 = t.uint_span(0u64, 5u64)
+        let p2: u64 = t.uint_span(0u64, 5u64)
+        let min_ops: u64 = t.uint_span(1u64, 3u64)
+        let thresholds: [u32] = [50u32, 60u32, 70u32]
+        let threshold: u32 = thresholds[t.uint_span(0u64, 2u64)]
+        let analyses: Vec<PageAnalysis> = []
+        analyses.push(pdf_inspector.verify.detector_model.analysis_for_kind(p1.to_u8()))
+        if pages == 2u64 { analyses.push(pdf_inspector.verify.detector_model.analysis_for_kind(p2.to_u8())) }
+        let cfg = DetectionConfig {
+            strategy: .Full,
+            min_text_ops_per_page: min_ops.to_u32(),
+            text_page_ratio_threshold: threshold.to_f32() / 100.0,
+        }
+        let (pt, conf, pno, reasons, _rec) = classify_page_analyses(analyses, cfg)
+        let ok: bool = conf >= 0.0 && conf <= 1.0
+        if pt is .Scanned || pt is .ImageBased {
+            if pno.len() != pages { ok = false }
+        }
+        if pt is .TextBased {
+            for i in 0..pno.len() {
+                let p = pno[i]
+                let kind = if p == 1u32 { p1 } else { p2 }
+                if kind != 5u64 { ok = false }
+            }
+        }
+        if pno.len() != reasons.len() { ok = false }
+        for i in 0..pno.len() {
+            if reasons[i].page != pno[i] { ok = false }
+            if reasons[i].reasons.len() == 0u64 { ok = false }
+        }
+        ok
+    }
+}

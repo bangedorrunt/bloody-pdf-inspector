@@ -1,0 +1,9 @@
+Package {
+    name: "pdf_inspector_cli"
+    version: "0.1.0"
+    src: "src"
+    entry: "pdf_inspector.main"
+    deps: [
+        Dep { name: "pdf_inspector", source: .Path { path: ".." }, caps: [.Env, .Fs, .Stdio] }
+    ]
+}

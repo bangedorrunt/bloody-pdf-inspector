@@ -1,0 +1,1143 @@
+namespace pdf_inspector
+
+// ---------------------------------------------------------------------------
+// Content stream tokenizer
+// ---------------------------------------------------------------------------
+
+pub enum Operand {
+    Num(f64),
+    Str(Vec<u8>),
+    Name(str),
+    Array(Vec<Operand>),
+    Bool(bool),
+    Null,
+}
+
+pub struct Op {
+    pub operator: str
+    pub operands: Vec<Operand>,
+}
+
+pub fn is_pdf_ws(b: u8) -> bool {
+    b == 0u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8 || b == 32u8
+}
+
+pub fn is_pdf_delim(b: u8) -> bool {
+    b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']' || b == '{' || b == '}'
+        || b == '/' || b == '%'
+}
+
+priv fn skip_ws_comments(data: [u8], pos: u64) -> u64 {
+    let p = pos
+    while p < data.len() {
+        let b = data[p]
+        if is_pdf_ws(b) {
+            p += 1
+        } else if b == '%' {
+            while p < data.len() && data[p] != '\n' && data[p] != '\r' { p += 1 }
+        } else {
+            break
+        }
+    }
+    p
+}
+
+priv fn parse_literal_string(data: [u8], start: u64) -> (Vec<u8>, u64) {
+    let out: Vec<u8> = []
+    let i = start + 1
+    let depth: u64 = 1
+    while i < data.len() {
+        let b = data[i]
+        if b == '\\' {
+            i += 1
+            if i >= data.len() { break }
+            let e = data[i]
+            i += 1
+            if e == 'n' { out.push(10u8) }
+            else if e == 'r' { out.push(13u8) }
+            else if e == 't' { out.push(9u8) }
+            else if e == 'b' { out.push(8u8) }
+            else if e == 'f' { out.push(12u8) }
+            else if e == '(' { out.push(40u8) }
+            else if e == ')' { out.push(41u8) }
+            else if e == '\\' { out.push(92u8) }
+            else if e == '\r' {
+                if i < data.len() && data[i] == '\n' { i += 1 }
+            } else if e == '\n' {
+            } else if e >= '0' && e <= '7' {
+                let v: u32 = (e - '0').to_u32()
+                let k: u64 = 0
+                while k < 2 && i < data.len() && data[i] >= '0' && data[i] <= '7' {
+                    v = v * 8u32 + (data[i] - '0').to_u32()
+                    i += 1
+                    k += 1
+                }
+                out.push((v & 0xFFu32).to_u8())
+            } else {
+                out.push(e)
+            }
+        } else if b == '(' {
+            depth += 1
+            out.push(b)
+            i += 1
+        } else if b == ')' {
+            depth -= 1
+            if depth == 0 { i += 1; break }
+            out.push(b)
+            i += 1
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    (out, i)
+}
+
+priv fn parse_hex_string(data: [u8], start: u64) -> (Vec<u8>, u64) {
+    let out: Vec<u8> = []
+    let i = start + 1
+    let hi: Option<u8> = .None
+    while i < data.len() {
+        let b = data[i]
+        if b == '>' { return (out, i + 1) }
+        if is_pdf_ws(b) { i += 1; continue }
+        let .Some(v) = hex_value(b) else { i += 1; continue }
+        if hi is .Some(h) {
+            out.push(h * 16u8 + v.to_u8())
+            hi = .None
+        } else {
+            hi = .Some(v.to_u8())
+        }
+        i += 1
+    }
+    if hi is .Some(h) { out.push(h * 16u8) }
+    (out, i)
+}
+
+priv fn parse_name(data: [u8], start: u64) -> (str, u64) {
+    let out: str = ""
+    let i = start + 1
+    while i < data.len() {
+        let b = data[i]
+        if is_pdf_ws(b) || is_pdf_delim(b) { break }
+        if b == '#' && i + 2 < data.len() {
+            let .Some(h) = hex_value(data[i + 1]) else { out.push(std.text.from_scalar(b.to_u32())); i += 1; continue }
+            let .Some(l) = hex_value(data[i + 2]) else { out.push(std.text.from_scalar(b.to_u32())); i += 1; continue }
+            std.text.push_scalar(mut out, h * 16u32 + l)
+            i += 3
+        } else {
+            std.text.push_scalar(mut out, b.to_u32())
+            i += 1
+        }
+    }
+    (out, i)
+}
+
+priv fn parse_number_token(data: [u8], start: u64) -> (f64, u64) {
+    let i = start
+    while i < data.len() {
+        let b = data[i]
+        if (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' { i += 1 } else { break }
+    }
+    let s = std.text.from_utf8_lossy(data[start..i])
+    let v = std.num.parse_f64(s) catch { std.Malformed { .. } => 0.0 }
+    (v, i)
+}
+
+priv fn parse_keyword(data: [u8], start: u64) -> (str, u64) {
+    let i = start
+    while i < data.len() {
+        let b = data[i]
+        if is_pdf_ws(b) || is_pdf_delim(b) { break }
+        i += 1
+    }
+    (std.text.from_utf8_lossy(data[start..i]), i)
+}
+
+priv fn skip_dict(data: [u8], start: u64) -> u64 {
+    // start points at '<<'
+    let i = start + 2
+    let depth: u64 = 1
+    while i < data.len() && depth > 0 {
+        let b = data[i]
+        if b == '<' && i + 1 < data.len() && data[i + 1] == '<' {
+            depth += 1
+            i += 2
+        } else if b == '>' && i + 1 < data.len() && data[i + 1] == '>' {
+            depth -= 1
+            i += 2
+        } else if b == '(' {
+            let (_, ni) = parse_literal_string(data, i)
+            i = ni
+        } else if b == '<' {
+            let (_, ni) = parse_hex_string(data, i)
+            i = ni
+        } else {
+            i += 1
+        }
+    }
+    i
+}
+
+priv fn skip_inline_image(data: [u8], start: u64) -> u64 {
+    // start points after "BI"; find "ID" then binary until whitespace + "EI".
+    let i = start
+    while i + 2 <= data.len() {
+        if data[i] == 'I' && data[i + 1] == 'D' && (i == 0 || is_pdf_ws(data[i - 1])) {
+            i += 2
+            break
+        }
+        i += 1
+    }
+    while i + 2 <= data.len() {
+        if data[i] == 'E' && data[i + 1] == 'I' && is_pdf_ws(data[i - 1])
+            && (i + 2 >= data.len() || is_pdf_ws(data[i + 2]) || is_pdf_delim(data[i + 2]))
+        {
+            return i + 2
+        }
+        i += 1
+    }
+    data.len()
+}
+
+priv fn parse_operand(data: [u8], pos: u64) -> Option<(Operand, u64)> {
+    let p = skip_ws_comments(data, pos)
+    if p >= data.len() { return .None }
+    let b = data[p]
+    if b == '(' {
+        let (bytes, ni) = parse_literal_string(data, p)
+        return .Some((.Str(bytes), ni))
+    }
+    if b == '<' {
+        if p + 1 < data.len() && data[p + 1] == '<' {
+            return .None
+        }
+        let (bytes, ni) = parse_hex_string(data, p)
+        return .Some((.Str(bytes), ni))
+    }
+    if b == '/' {
+        let (name, ni) = parse_name(data, p)
+        return .Some((.Name(name), ni))
+    }
+    if b == '[' {
+        let items: Vec<Operand> = []
+        let i = p + 1
+        while i < data.len() {
+            let q = skip_ws_comments(data, i)
+            if q >= data.len() { break }
+            if data[q] == ']' { return .Some((.Array(items), q + 1)) }
+            let .Some((op, ni)) = parse_operand(data, q) else { i = q + 1; continue }
+            items.push(op)
+            i = ni
+        }
+        return .Some((.Array(items), i))
+    }
+    if (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' {
+        let (v, ni) = parse_number_token(data, p)
+        return .Some((.Num(v), ni))
+    }
+    .None
+}
+
+/// Tokenize a content stream into operator/operand records.
+pub fn tokenize(data: [u8]) -> Vec<Op> {
+    let ops: Vec<Op> = []
+    let operands: Vec<Operand> = []
+    let i: u64 = 0
+    while i < data.len() {
+        let p = skip_ws_comments(data, i)
+        if p >= data.len() { break }
+        let b = data[p]
+        if b == '<' && p + 1 < data.len() && data[p + 1] == '<' {
+            i = skip_dict(data, p)
+            continue
+        }
+        if b == ']' || b == '>' || b == ')' || b == '}' {
+            i = p + 1
+            continue
+        }
+        if b == '(' || b == '<' || b == '/' || b == '[' || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' {
+            let .Some((op, ni)) = parse_operand(data, p) else { i = p + 1; continue }
+            operands.push(op)
+            i = ni
+            continue
+        }
+        let (kw, ni) = parse_keyword(data, p)
+        i = ni
+        if kw.len() == 0 { i = p + 1; continue }
+        if kw == "BI" {
+            i = skip_inline_image(data, i)
+            continue
+        }
+        if kw == "true" { operands.push(.Bool(true)); continue }
+        if kw == "false" { operands.push(.Bool(false)); continue }
+        if kw == "null" { operands.push(.Null); continue }
+        ops.push(Op { operator: kw, operands: std.mem.replace<Vec<Operand>>(mut operands, []) })
+    }
+    ops
+}
+
+// ---------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------
+
+pub fn multiply_matrices(m1: [f32; 6], m2: [f32; 6]) -> [f32; 6] {
+    [
+        m1[0] * m2[0] + m1[1] * m2[2],
+        m1[0] * m2[1] + m1[1] * m2[3],
+        m1[2] * m2[0] + m1[3] * m2[2],
+        m1[2] * m2[1] + m1[3] * m2[3],
+        m1[4] * m2[0] + m1[5] * m2[2] + m2[4],
+        m1[4] * m2[1] + m1[5] * m2[3] + m2[5],
+    ]
+}
+
+pub fn rise_adjusted(tm: [f32; 6], rise: f32) -> [f32; 6] {
+    if rise == 0.0 { return tm }
+    [tm[0], tm[1], tm[2], tm[3], tm[4] + rise * tm[2], tm[5] + rise * tm[3]]
+}
+
+pub fn normalize_degrees(degrees: f32) -> f32 {
+    let wrapped = std.f32.rem_euclid(degrees, 360.0)
+    if wrapped >= 360.0 || wrapped == 0.0 { 0.0 } else { wrapped }
+}
+
+pub fn baseline_rotation(a: f32, b: f32) -> f32 {
+    if a == 0.0 && b == 0.0 { return 0.0 }
+    let deg = normalize_degrees(std.f32.atan2(b, a) * (180.0 / std.f32.PI))
+    let whole = std.f32.round(deg)
+    if std.f32.abs(deg - whole) < 0.01 { normalize_degrees(whole) } else { deg }
+}
+
+pub fn effective_font_size(base_size: f32, tm: [f32; 6]) -> f32 {
+    let sx = std.f32.hypot(tm[0], tm[1])
+    let sy = std.f32.hypot(tm[2], tm[3])
+    let scale = std.f32.max(sx, sy)
+    std.f32.abs(base_size) * scale
+}
+
+pub struct RunGeometry {
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+    pub rotation: f32
+    pub advance_known: bool
+}
+
+pub fn run_geometry(combined: [f32; 6], advance_ts: Option<f32>, fallback_advance_ts: f32, em: f32) -> RunGeometry {
+    let x0 = combined[4]
+    let y0 = combined[5]
+    let advance: f32 = 0.0
+    let advance_known: bool = false
+    if advance_ts is .Some(a) {
+        advance = a
+        advance_known = true
+    } else {
+        advance = fallback_advance_ts
+        advance_known = false
+    }
+    let reversed = em < 0.0
+    let em_abs = std.f32.abs(em)
+    let ax = advance * combined[0]
+    let ay = advance * combined[1]
+    let axis_len = std.f32.hypot(combined[0], combined[1])
+    let ux: f32 = 0.0
+    let uy: f32 = 0.0
+    if axis_len > std.f32.EPSILON {
+        let px = -combined[1] / axis_len
+        let py = combined[0] / axis_len
+        let y_axis_perp = combined[2] * px + combined[3] * py
+        let max_scale = std.f32.max(axis_len, std.f32.hypot(combined[2], combined[3]))
+        let em_perp = if std.f32.abs(y_axis_perp) > std.f32.EPSILON && max_scale > std.f32.EPSILON {
+            em_abs * std.f32.abs(y_axis_perp) / max_scale
+        } else {
+            em_abs
+        }
+        let y_axis_side = if y_axis_perp < 0.0 { -1.0 } else { 1.0 }
+        let side = if reversed { -y_axis_side } else { y_axis_side }
+        ux = px * em_perp * side
+        uy = py * em_perp * side
+    } else {
+        ux = 0.0
+        uy = if reversed { -em_abs } else { em_abs }
+    }
+    let dir_x = if reversed { -combined[0] } else { combined[0] }
+    let dir_y = if reversed { -combined[1] } else { combined[1] }
+    let det = combined[0] * combined[3] - combined[1] * combined[2]
+    let rotation: f32 = if det < 0.0 {
+        let up_sign = if reversed { -1.0 } else { 1.0 }
+        baseline_rotation(combined[3] * up_sign, -(combined[2] * up_sign))
+    } else {
+        baseline_rotation(dir_x, dir_y)
+    }
+    let xs: [f32; 4] = [x0, x0 + ax, x0 + ux, x0 + ax + ux]
+    let ys: [f32; 4] = [y0, y0 + ay, y0 + uy, y0 + ay + uy]
+    let x_min = std.f32.min(std.f32.min(xs[0], xs[1]), std.f32.min(xs[2], xs[3]))
+    let x_max = std.f32.max(std.f32.max(xs[0], xs[1]), std.f32.max(xs[2], xs[3]))
+    let y_min = std.f32.min(std.f32.min(ys[0], ys[1]), std.f32.min(ys[2], ys[3]))
+    let y_max = std.f32.max(std.f32.max(ys[0], ys[1]), std.f32.max(ys[2], ys[3]))
+    RunGeometry { x: x_min, y: y_min, width: x_max - x_min, height: y_max - y_min, rotation, advance_known }
+}
+
+// ---------------------------------------------------------------------------
+// Page content stream assembly
+// ---------------------------------------------------------------------------
+
+pub fn page_content_bytes(mut d: PdfDoc, page: pdf.PageInfo) -> Vec<u8> {
+    let pid = pdf.get_obj(d.data, mut d.doc, page.obj_num) catch { e => { let _ = pdf.format_pdf_error(e); return [] } }
+    let .Some(cid) = dict_get(mut d, pid, "Contents") else { return [] }
+    let rid = pdf.resolve_obj(d.data, mut d.doc, cid) ?? cid
+    let out: Vec<u8> = []
+    match pdf.arena_get(d.doc.arena, rid) {
+        .Stream { .. } => {
+            if stream_bytes(mut d, rid) is .Ok(bytes) { out = bytes }
+        },
+        .Array { .. } => {
+            if obj_array_items(mut d, rid) is .Some(items) {
+                for i in 0..items.len() {
+                    let sid = pdf.resolve_obj(d.data, mut d.doc, items[i]) ?? items[i]
+                    if pdf.arena_get(d.doc.arena, sid) is .Stream { .. } {
+                        if stream_bytes(mut d, sid) is .Ok(bytes) {
+                            if out.len() > 0 { out.push(10u8) }
+                            out.push_bytes(bytes)
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Interpreter
+// ---------------------------------------------------------------------------
+
+pub struct PageExtraction {
+    pub items: Vec<TextItem>
+    pub rects: Vec<PdfRect>
+    pub lines: Vec<PdfLine>
+    pub cmap_stats: Vec<(str, CidDecodeStats)>
+}
+
+pub struct SavedState {
+    pub ctm: [f32; 6]
+    pub text_rendering_mode: i32
+    pub line_width: f32
+    pub fill_is_white: bool
+    pub char_spacing: f32
+    pub word_spacing: f32
+    pub horizontal_scale: f32
+    pub text_rise: f32
+    pub text_leading: f32
+    pub current_font: str
+    pub current_font_size: f32
+}
+
+pub struct InterpState {
+    pub ctm: [f32; 6]
+    pub text_rendering_mode: i32
+    pub line_width: f32
+    pub fill_is_white: bool
+    pub char_spacing: f32
+    pub word_spacing: f32
+    pub horizontal_scale: f32
+    pub text_rise: f32
+    pub text_leading: f32
+    pub current_font: str
+    pub current_font_size: f32
+    pub text_matrix: [f32; 6]
+    pub line_matrix: [f32; 6]
+    pub in_text_block: bool
+    pub stack: Vec<SavedState>
+    pub mcid_stack: Vec<Option<i64>>
+    pub actual_stack: Vec<Option<str>>
+    pub actual_tm: Option<[f32; 6]>
+    pub actual_font: str
+    pub actual_font_size: f32
+    pub actual_rise: f32
+    pub actual_scale: f32
+    pub path_start: Option<(f32, f32)>
+    pub path_current: Option<(f32, f32)>
+    pub pending_lines: Vec<(f32, f32, f32, f32)>
+    pub pending_rects: Vec<PdfRect>
+}
+
+pub fn InterpState.default() -> InterpState {
+    InterpState {
+        ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        text_rendering_mode: 0,
+        line_width: 1.0,
+        fill_is_white: false,
+        char_spacing: 0.0,
+        word_spacing: 0.0,
+        horizontal_scale: 1.0,
+        text_rise: 0.0,
+        text_leading: 0.0,
+        current_font: "",
+        current_font_size: 12.0,
+        text_matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        line_matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        in_text_block: false,
+        stack: [],
+        mcid_stack: [],
+        actual_stack: [],
+        actual_tm: .None,
+        actual_font: "",
+        actual_font_size: 12.0,
+        actual_rise: 0.0,
+        actual_scale: 1.0,
+        path_start: .None,
+        path_current: .None,
+        pending_lines: [],
+        pending_rects: [],
+    }
+}
+
+priv fn operand_num(op: Operand) -> Option<f32> {
+    match op {
+        .Num(v) => .Some(v.to_f32()),
+        _ => .None,
+    }
+}
+
+priv fn operand_bytes(op: Operand) -> Option<Vec<u8>> {
+    match op {
+        .Str(b) => .Some(b.clone()),
+        _ => .None,
+    }
+}
+
+priv fn operand_name(op: Operand) -> Option<str> {
+    match op {
+        .Name(n) => .Some(n.clone()),
+        _ => .None,
+    }
+}
+
+priv fn current_mcid(s: InterpState) -> Option<i64> {
+    let i = s.mcid_stack.len()
+    while i > 0 {
+        i -= 1
+        if s.mcid_stack[i] is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+priv fn current_actual(s: InterpState) -> Option<str> {
+    let i = s.actual_stack.len()
+    while i > 0 {
+        i -= 1
+        if s.actual_stack[i] is .Some(v) { return .Some(v.clone()) }
+    }
+    .None
+}
+
+priv fn add_cmap_stat(mut stats: Vec<(str, CidDecodeStats)>, font: str, st: CidDecodeStats) {
+    for i in 0..stats.len() {
+        if stats[i].0 == font {
+            let cur = stats[i].1
+            stats[i].1 = CidDecodeStats {
+                codes: cur.codes + st.codes,
+                interpolated: cur.interpolated + st.interpolated,
+                unmapped: cur.unmapped + st.unmapped,
+            }
+            return
+        }
+    }
+    stats.push((font.clone(), st))
+}
+
+pub fn extract_page(
+    mut d: PdfDoc,
+    page: pdf.PageInfo,
+    page_num: u32,
+    include_invisible: bool,
+) -> PageExtraction {
+    let fonts = build_page_fonts(mut d, page)
+    let content = page_content_bytes(mut d, page)
+    let ops = tokenize(content)
+    let st = InterpState.default()
+    let items: Vec<TextItem> = []
+    let rects: Vec<PdfRect> = []
+    let lines: Vec<PdfLine> = []
+    let cmap_stats: Vec<(str, CidDecodeStats)> = []
+    let xobjects: Vec<(str, pdf.ObjId)> = []
+    if page.inh_resources is .Some(res_id) {
+        if dict_get_dict(mut d, res_id, "XObject") is .Some(xd) {
+            let rid = pdf.resolve_obj(d.data, mut d.doc, xd) ?? xd
+            match pdf.arena_get(d.doc.arena, rid) {
+                .Dict { start, len } => {
+                    let ents: Vec<(str, pdf.ObjId)> = []
+                    {
+                        let view = d.doc.arena.entries.view_of()
+                        let s = start.to_u64()
+                        let n = len.to_u64()
+                        if s <= view.len() && n <= view.len() - s {
+                            for i in 0..n {
+                                let e = view[s + i]
+                                let key = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), e.key)
+                                ents.push((key, e.val))
+                            }
+                        }
+                    }
+                    for i in 0..ents.len() { xobjects.push(ents[i].clone()) }
+                },
+                _ => {},
+            }
+        }
+    }
+    interpret_ops(mut d, ops, fonts, xobjects, page_num, include_invisible, 0, mut st, mut items, mut rects, mut lines, mut cmap_stats)
+    PageExtraction { items, rects, lines, cmap_stats }
+}
+
+priv fn interpret_ops(
+    mut d: PdfDoc,
+    ops: Vec<Op>,
+    fonts: Vec<FontInfo>,
+    xobjects: Vec<(str, pdf.ObjId)>,
+    page_num: u32,
+    include_invisible: bool,
+    depth: u64,
+    mut st: InterpState,
+    mut items: Vec<TextItem>,
+    mut rects: Vec<PdfRect>,
+    mut lines: Vec<PdfLine>,
+    mut cmap_stats: Vec<(str, CidDecodeStats)>,
+) {
+    if depth > 8 { return }
+    for oi in 0..ops.len() {
+        let op = ops[oi]
+        let name = op.operator
+        let operands = op.operands
+        match name {
+            "q" => {
+                st.stack.push(SavedState {
+                    ctm: st.ctm,
+                    text_rendering_mode: st.text_rendering_mode,
+                    line_width: st.line_width,
+                    fill_is_white: st.fill_is_white,
+                    char_spacing: st.char_spacing,
+                    word_spacing: st.word_spacing,
+                    horizontal_scale: st.horizontal_scale,
+                    text_rise: st.text_rise,
+                    text_leading: st.text_leading,
+                    current_font: st.current_font.clone(),
+                    current_font_size: st.current_font_size,
+                })
+            },
+            "Q" => {
+                if st.stack.len() > 0 {
+                    let s = st.stack.pop() ?? SavedState {
+                        ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], text_rendering_mode: 0, line_width: 1.0,
+                        fill_is_white: false, char_spacing: 0.0, word_spacing: 0.0, horizontal_scale: 1.0,
+                        text_rise: 0.0, text_leading: 0.0, current_font: "", current_font_size: 12.0,
+                    }
+                    st.ctm = s.ctm
+                    st.text_rendering_mode = s.text_rendering_mode
+                    st.line_width = s.line_width
+                    st.fill_is_white = s.fill_is_white
+                    st.char_spacing = s.char_spacing
+                    st.word_spacing = s.word_spacing
+                    st.horizontal_scale = s.horizontal_scale
+                    st.text_rise = s.text_rise
+                    st.text_leading = s.text_leading
+                    st.current_font = s.current_font
+                    st.current_font_size = s.current_font_size
+                }
+            },
+            "cm" => {
+                if operands.len() >= 6 {
+                    let m: [f32; 6] = [
+                        operand_num(operands[0]) ?? 1.0, operand_num(operands[1]) ?? 0.0,
+                        operand_num(operands[2]) ?? 0.0, operand_num(operands[3]) ?? 1.0,
+                        operand_num(operands[4]) ?? 0.0, operand_num(operands[5]) ?? 0.0,
+                    ]
+                    st.ctm = multiply_matrices(m, st.ctm)
+                }
+            },
+            "w" => {
+                if operands.len() >= 1 {
+                    if operand_num(operands[0]) is .Some(w) { st.line_width = w }
+                }
+            },
+            "g" => {
+                if operands.len() >= 1 {
+                    if operand_num(operands[0]) is .Some(g) { st.fill_is_white = g > 0.95 }
+                }
+            },
+            "rg" => {
+                if operands.len() >= 3 {
+                    let r = operand_num(operands[0]) ?? 0.0
+                    let g = operand_num(operands[1]) ?? 0.0
+                    let b = operand_num(operands[2]) ?? 0.0
+                    st.fill_is_white = r > 0.95 && g > 0.95 && b > 0.95
+                }
+            },
+            "k" => {
+                if operands.len() >= 4 {
+                    let c = operand_num(operands[0]) ?? 1.0
+                    let m = operand_num(operands[1]) ?? 1.0
+                    let y = operand_num(operands[2]) ?? 1.0
+                    let k = operand_num(operands[3]) ?? 1.0
+                    st.fill_is_white = c < 0.05 && m < 0.05 && y < 0.05 && k < 0.05
+                }
+            },
+            "sc" | "scn" => {
+                let nums: Vec<f32> = []
+                for k in 0..operands.len() {
+                    if operand_num(operands[k]) is .Some(v) { nums.push(v) }
+                }
+                if nums.len() == 3 {
+                    st.fill_is_white = nums[0] > 0.95 && nums[1] > 0.95 && nums[2] > 0.95
+                } else if nums.len() == 4 {
+                    st.fill_is_white = nums[0] < 0.05 && nums[1] < 0.05 && nums[2] < 0.05 && nums[3] < 0.05
+                } else {
+                    st.fill_is_white = false
+                }
+            },
+            "BT" => {
+                st.in_text_block = true
+                st.text_matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+                st.line_matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+                st.text_rendering_mode = 0
+            },
+            "ET" => { st.in_text_block = false },
+            "Tf" => {
+                if operands.len() >= 2 {
+                    if operand_name(operands[0]) is .Some(n) { st.current_font = n }
+                    if operand_num(operands[1]) is .Some(sz) { st.current_font_size = sz }
+                }
+            },
+            "TL" => {
+                if operands.len() >= 1 {
+                    if operand_num(operands[0]) is .Some(v) { st.text_leading = v }
+                }
+            },
+            "Tr" => {
+                if operands.len() >= 1 {
+                    if operand_num(operands[0]) is .Some(v) { st.text_rendering_mode = v.to_i32() }
+                }
+            },
+            "Tc" => {
+                if operands.len() >= 1 {
+                    if operand_num(operands[0]) is .Some(v) { st.char_spacing = v }
+                }
+            },
+            "Tw" => {
+                if operands.len() >= 1 {
+                    if operand_num(operands[0]) is .Some(v) { st.word_spacing = v }
+                }
+            },
+            "Tz" => {
+                if operands.len() >= 1 {
+                    if operand_num(operands[0]) is .Some(v) {
+                        if std.f32.is_finite(v) { st.horizontal_scale = v / 100.0 }
+                    }
+                }
+            },
+            "Ts" => {
+                if operands.len() >= 1 {
+                    if operand_num(operands[0]) is .Some(v) { st.text_rise = v }
+                }
+            },
+            "Td" | "TD" => {
+                if operands.len() >= 2 {
+                    let tx = operand_num(operands[0]) ?? 0.0
+                    let ty = operand_num(operands[1]) ?? 0.0
+                    st.line_matrix[4] += tx * st.line_matrix[0] + ty * st.line_matrix[2]
+                    st.line_matrix[5] += tx * st.line_matrix[1] + ty * st.line_matrix[3]
+                    st.text_matrix = st.line_matrix
+                    if name == "TD" { st.text_leading = -ty }
+                }
+            },
+            "Tm" => {
+                if operands.len() >= 6 {
+                    let m: [f32; 6] = [
+                        operand_num(operands[0]) ?? 1.0, operand_num(operands[1]) ?? 0.0,
+                        operand_num(operands[2]) ?? 0.0, operand_num(operands[3]) ?? 1.0,
+                        operand_num(operands[4]) ?? 0.0, operand_num(operands[5]) ?? 0.0,
+                    ]
+                    st.text_matrix = m
+                    st.line_matrix = m
+                }
+            },
+            "T*" => {
+                let tl = if st.text_leading != 0.0 { st.text_leading } else { st.current_font_size * 1.2 }
+                st.line_matrix[4] += (-tl) * st.line_matrix[2]
+                st.line_matrix[5] += (-tl) * st.line_matrix[3]
+                st.text_matrix = st.line_matrix
+            },
+            "Tj" => {
+                if st.in_text_block && operands.len() >= 1 {
+                    if operand_bytes(operands[0]) is .Some(raw) {
+                        show_string(mut st, fonts, raw, page_num, include_invisible, mut items, mut cmap_stats)
+                    }
+                }
+            },
+            "TJ" => {
+                if st.in_text_block && operands.len() >= 1 {
+                    match operands[0] {
+                        .Array(arr) => {
+                            show_array(mut st, fonts, arr, page_num, include_invisible, mut items, mut cmap_stats)
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            "'" => {
+                if st.in_text_block {
+                    let tl = if st.text_leading != 0.0 { st.text_leading } else { st.current_font_size * 1.2 }
+                    st.line_matrix[4] += (-tl) * st.line_matrix[2]
+                    st.line_matrix[5] += (-tl) * st.line_matrix[3]
+                    st.text_matrix = st.line_matrix
+                    if operands.len() >= 1 {
+                        if operand_bytes(operands[0]) is .Some(raw) {
+                            show_string(mut st, fonts, raw, page_num, include_invisible, mut items, mut cmap_stats)
+                        }
+                    }
+                }
+            },
+            "\"" => {
+                if st.in_text_block {
+                    if operands.len() >= 3 {
+                        if operand_num(operands[0]) is .Some(v) { st.word_spacing = v }
+                        if operand_num(operands[1]) is .Some(v) { st.char_spacing = v }
+                    }
+                    let tl = if st.text_leading != 0.0 { st.text_leading } else { st.current_font_size * 1.2 }
+                    st.line_matrix[4] += (-tl) * st.line_matrix[2]
+                    st.line_matrix[5] += (-tl) * st.line_matrix[3]
+                    st.text_matrix = st.line_matrix
+                    if operands.len() >= 3 {
+                        if operand_bytes(operands[2]) is .Some(raw) {
+                            show_string(mut st, fonts, raw, page_num, include_invisible, mut items, mut cmap_stats)
+                        }
+                    }
+                }
+            },
+            "Do" => {
+                if operands.len() >= 1 {
+                    if operand_name(operands[0]) is .Some(xname) {
+                        for xi in 0..xobjects.len() {
+                            if xobjects[xi].0 == xname {
+                                let xid = pdf.resolve_obj(d.data, mut d.doc, xobjects[xi].1) ?? xobjects[xi].1
+                                if pdf.arena_get(d.doc.arena, xid) is .Stream { .. } {
+                                    let subtype = dict_get_name(mut d, xid, "Subtype") ?? ""
+                                    if subtype == "Form" {
+                                        if stream_bytes(mut d, xid) is .Ok(bytes) {
+                                            let form_ops = tokenize(bytes)
+                                            let form_fonts = if dict_get_dict(mut d, xid, "Resources") is .Some(fr) {
+                                                build_fonts_from_resources(mut d, fr)
+                                            } else {
+                                                fonts.clone()
+                                            }
+                                            let saved = InterpState {
+                                                ctm: st.ctm, text_rendering_mode: st.text_rendering_mode,
+                                                line_width: st.line_width, fill_is_white: st.fill_is_white,
+                                                char_spacing: st.char_spacing, word_spacing: st.word_spacing,
+                                                horizontal_scale: st.horizontal_scale, text_rise: st.text_rise,
+                                                text_leading: st.text_leading, current_font: st.current_font.clone(),
+                                                current_font_size: st.current_font_size,
+                                                text_matrix: st.text_matrix, line_matrix: st.line_matrix,
+                                                in_text_block: st.in_text_block, stack: [],
+                                                mcid_stack: st.mcid_stack.clone(), actual_stack: st.actual_stack.clone(),
+                                                actual_tm: st.actual_tm, actual_font: st.actual_font.clone(),
+                                                actual_font_size: st.actual_font_size, actual_rise: st.actual_rise,
+                                                actual_scale: st.actual_scale, path_start: .None, path_current: .None,
+                                                pending_lines: [], pending_rects: [],
+                                            }
+                                            if dict_get_array(mut d, xid, "Matrix") is .Some(mx) && mx.len() >= 6 {
+                                                let m: [f32; 6] = [
+                                                    obj_f32(mut d, mx[0]) ?? 1.0, obj_f32(mut d, mx[1]) ?? 0.0,
+                                                    obj_f32(mut d, mx[2]) ?? 0.0, obj_f32(mut d, mx[3]) ?? 1.0,
+                                                    obj_f32(mut d, mx[4]) ?? 0.0, obj_f32(mut d, mx[5]) ?? 0.0,
+                                                ]
+                                                st.ctm = multiply_matrices(m, st.ctm)
+                                            }
+                                            interpret_ops(mut d, form_ops, form_fonts, xobjects.clone(), page_num, include_invisible, depth + 1, mut st, mut items, mut rects, mut lines, mut cmap_stats)
+                                            st.ctm = saved.ctm
+                                            st.text_rendering_mode = saved.text_rendering_mode
+                                            st.fill_is_white = saved.fill_is_white
+                                            st.current_font = saved.current_font
+                                            st.current_font_size = saved.current_font_size
+                                            st.text_matrix = saved.text_matrix
+                                            st.line_matrix = saved.line_matrix
+                                            st.in_text_block = saved.in_text_block
+                                        }
+                                    } else if subtype == "Image" {
+                                        // Image placeholder bbox from CTM unit square.
+                                        let x0 = st.ctm[4]
+                                        let y0 = st.ctm[5]
+                                        let x1 = st.ctm[0] + st.ctm[4]
+                                        let y1 = st.ctm[1] + st.ctm[5]
+                                        let x2 = st.ctm[2] + st.ctm[4]
+                                        let y2 = st.ctm[3] + st.ctm[5]
+                                        let x3 = st.ctm[0] + st.ctm[2] + st.ctm[4]
+                                        let y3 = st.ctm[1] + st.ctm[3] + st.ctm[5]
+                                        let xmin = std.f32.min(std.f32.min(x0, x1), std.f32.min(x2, x3))
+                                        let xmax = std.f32.max(std.f32.max(x0, x1), std.f32.max(x2, x3))
+                                        let ymin = std.f32.min(std.f32.min(y0, y1), std.f32.min(y2, y3))
+                                        let ymax = std.f32.max(std.f32.max(y0, y1), std.f32.max(y2, y3))
+                                        items.push(TextItem {
+                                            text: "", x: xmin, y: ymin, width: xmax - xmin, height: ymax - ymin,
+                                            rotation: 0.0, advance_known: true, font: "", font_tag: "",
+                                            legacy_symbol_rewrite: false, font_size: 0.0, page: page_num,
+                                            is_bold: false, is_italic: false, font_weight: .None, bold_source: .None,
+                                            fixed_pitch: .None, fill_color: .None, stroke_color: .None,
+                                            render_mode: .None, is_underline: false, is_strikeout: false,
+                                            layout_strikeout: false, item_type: .Image, mcid: current_mcid(st),
+                                            baseline_shift: 0.0,
+                                        })
+                                    }
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
+            },
+            "re" => {
+                if operands.len() >= 4 {
+                    let x = operand_num(operands[0]) ?? 0.0
+                    let y = operand_num(operands[1]) ?? 0.0
+                    let w = operand_num(operands[2]) ?? 0.0
+                    let h = operand_num(operands[3]) ?? 0.0
+                    let p0 = transform_point(x, y, st.ctm)
+                    let p1 = transform_point(x + w, y + h, st.ctm)
+                    let rx = std.f32.min(p0.0, p1.0)
+                    let ry = std.f32.min(p0.1, p1.1)
+                    let rw = std.f32.abs(p1.0 - p0.0)
+                    let rh = std.f32.abs(p1.1 - p0.1)
+                    st.pending_rects.push(PdfRect { x: rx, y: ry, width: rw, height: rh, page: page_num })
+                }
+            },
+            "m" => {
+                if operands.len() >= 2 {
+                    let x = operand_num(operands[0]) ?? 0.0
+                    let y = operand_num(operands[1]) ?? 0.0
+                    st.path_start = .Some((x, y))
+                    st.path_current = .Some((x, y))
+                }
+            },
+            "l" => {
+                if operands.len() >= 2 {
+                    let x = operand_num(operands[0]) ?? 0.0
+                    let y = operand_num(operands[1]) ?? 0.0
+                    if st.path_current is .Some(cur) {
+                        st.pending_lines.push((cur.0, cur.1, x, y))
+                    }
+                    st.path_current = .Some((x, y))
+                }
+            },
+            "h" => {
+                if st.path_current is .Some(cur) && st.path_start is .Some(s0) {
+                    st.pending_lines.push((cur.0, cur.1, s0.0, s0.1))
+                    st.path_current = .Some(s0)
+                }
+            },
+            "S" | "s" => {
+                if name == "s" && st.path_current is .Some(cur) && st.path_start is .Some(s0) {
+                    st.pending_lines.push((cur.0, cur.1, s0.0, s0.1))
+                }
+                for i in 0..st.pending_lines.len() {
+                    let l = st.pending_lines[i]
+                    let p0 = transform_point(l.0, l.1, st.ctm)
+                    let p1 = transform_point(l.2, l.3, st.ctm)
+                    lines.push(PdfLine { x1: p0.0, y1: p0.1, x2: p1.0, y2: p1.1, page: page_num })
+                }
+                st.pending_lines.clear()
+                st.path_start = .None
+                st.path_current = .None
+            },
+            "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" => {
+                for i in 0..st.pending_rects.len() { rects.push(st.pending_rects[i].clone()) }
+                st.pending_rects.clear()
+                st.pending_lines.clear()
+                st.path_start = .None
+                st.path_current = .None
+            },
+            "n" => {
+                st.pending_rects.clear()
+                st.pending_lines.clear()
+                st.path_start = .None
+                st.path_current = .None
+            },
+            "BDC" => {
+                let mcid: Option<i64> = .None
+                let actual: Option<str> = .None
+                if operands.len() >= 2 {
+                    if operand_name(operands[0]) is .Some(tag) {
+                        if tag == "Span" {
+                            if operand_name(operands[1]) is .Some(pname) {
+                                if pname == "ActualText" { actual = .Some("") }
+                            }
+                        }
+                    }
+                    // Properties dict was skipped by the tokenizer; MCID is not
+                    // read in Phase 0 (structure tree is a later phase).
+                }
+                st.mcid_stack.push(mcid)
+                st.actual_stack.push(actual)
+            },
+            "BMC" => {
+                st.mcid_stack.push(.None)
+                st.actual_stack.push(.None)
+            },
+            "EMC" => {
+                if st.mcid_stack.len() > 0 { let _ = st.mcid_stack.pop() ?? .None }
+                if st.actual_stack.len() > 0 { let _ = st.actual_stack.pop() ?? .None }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn transform_point(x: f32, y: f32, ctm: [f32; 6]) -> (f32, f32) {
+    (x * ctm[0] + y * ctm[2] + ctm[4], x * ctm[1] + y * ctm[3] + ctm[5])
+}
+
+priv fn build_fonts_from_resources(mut d: PdfDoc, res_id: pdf.ObjId) -> Vec<FontInfo> {
+    let out: Vec<FontInfo> = []
+    let .Some(font_dict) = dict_get_dict(mut d, res_id, "Font") else { return out }
+    let entries: Vec<(str, pdf.ObjId)> = []
+    {
+        let rid = pdf.resolve_obj(d.data, mut d.doc, font_dict) ?? font_dict
+        match pdf.arena_get(d.doc.arena, rid) {
+            .Dict { start, len } => {
+                let ents = d.doc.arena.entries.view_of()
+                let s = start.to_u64()
+                let n = len.to_u64()
+                if s <= ents.len() && n <= ents.len() - s {
+                    for i in 0..n {
+                        let e = ents[s + i]
+                        let key = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), e.key)
+                        entries.push((key, e.val))
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    for i in 0..entries.len() {
+        let (name, val) = entries[i]
+        let fid = pdf.resolve_obj(d.data, mut d.doc, val) ?? val
+        if pdf.arena_get(d.doc.arena, fid) is .Dict { .. } {
+            out.push(parse_font(mut d, name, fid))
+        }
+    }
+    out
+}
+
+priv fn show_string(
+    mut st: InterpState,
+    fonts: Vec<FontInfo>,
+    raw: Vec<u8>,
+    page_num: u32,
+    include_invisible: bool,
+    mut items: Vec<TextItem>,
+    mut cmap_stats: Vec<(str, CidDecodeStats)>,
+) {
+    let font = find_font(fonts, st.current_font) ?? FontInfo.default()
+    let (text, stats) = decode_operand_bytes(font, raw)
+    add_cmap_stat(mut cmap_stats, font.display_name(), stats)
+    let width_ts = string_width_ts(font, raw, st.current_font_size, st.char_spacing, st.word_spacing)
+    let combined = multiply_matrices(rise_adjusted(st.text_matrix, st.text_rise), st.ctm)
+    let rendered_size = effective_font_size(st.current_font_size, combined)
+    let geom = run_geometry(combined, .Some(width_ts * st.horizontal_scale), width_ts * st.horizontal_scale, rendered_size)
+    let cursor = width_ts * st.horizontal_scale
+    st.text_matrix[4] += cursor * st.text_matrix[0]
+    st.text_matrix[5] += cursor * st.text_matrix[1]
+    if st.text_rendering_mode == 3 && !include_invisible { return }
+    if text.trim().len() == 0 { return }
+    push_text_item(mut st, font, text, geom, rendered_size, page_num, mut items)
+}
+
+priv fn show_array(
+    mut st: InterpState,
+    fonts: Vec<FontInfo>,
+    arr: Vec<Operand>,
+    page_num: u32,
+    include_invisible: bool,
+    mut items: Vec<TextItem>,
+    mut cmap_stats: Vec<(str, CidDecodeStats)>,
+) {
+    let font = find_font(fonts, st.current_font) ?? FontInfo.default()
+    let start_tm = st.text_matrix
+    let run_text: str = ""
+    let run_width_ts: f32 = 0.0
+    let space_threshold = std.f32.max(font.space_width.to_f32() * font.units_scale * 1000.0 * 0.4, 80.0)
+    for i in 0..arr.len() {
+        match arr[i] {
+            .Num(n) => {
+                let nf = n.to_f32()
+                let disp = -nf / 1000.0 * st.current_font_size
+                if disp < 0.0 && (-disp / st.current_font_size * 1000.0) > space_threshold && run_text.len() > 0 {
+                    if !run_text.ends_with(" ") { run_text.push(" ") }
+                }
+                let cursor = disp * st.horizontal_scale
+                st.text_matrix[4] += cursor * st.text_matrix[0]
+                st.text_matrix[5] += cursor * st.text_matrix[1]
+                run_width_ts += disp
+            },
+            .Str(raw) => {
+                let (text, stats) = decode_operand_bytes(font, raw)
+                add_cmap_stat(mut cmap_stats, font.display_name(), stats)
+                let w = string_width_ts(font, raw, st.current_font_size, st.char_spacing, st.word_spacing)
+                run_text.push(text)
+                let cursor = w * st.horizontal_scale
+                st.text_matrix[4] += cursor * st.text_matrix[0]
+                st.text_matrix[5] += cursor * st.text_matrix[1]
+                run_width_ts += w
+            },
+            _ => {},
+        }
+    }
+    if st.text_rendering_mode == 3 && !include_invisible { return }
+    if run_text.trim().len() == 0 { return }
+    let combined = multiply_matrices(rise_adjusted(start_tm, st.text_rise), st.ctm)
+    let rendered_size = effective_font_size(st.current_font_size, combined)
+    let geom = run_geometry(combined, .Some(run_width_ts * st.horizontal_scale), run_width_ts * st.horizontal_scale, rendered_size)
+    push_text_item(mut st, font, run_text, geom, rendered_size, page_num, mut items)
+}
+
+priv fn push_text_item(
+    mut st: InterpState,
+    font: FontInfo,
+    text: str,
+    geom: RunGeometry,
+    rendered_size: f32,
+    page_num: u32,
+    mut items: Vec<TextItem>,
+) {
+    let display = font.display_name()
+    items.push(TextItem {
+        text: expand_ligatures(text),
+        x: geom.x,
+        y: geom.y,
+        width: geom.width,
+        height: geom.height,
+        rotation: geom.rotation,
+        advance_known: geom.advance_known,
+        font: display,
+        font_tag: st.current_font.clone(),
+        legacy_symbol_rewrite: false,
+        font_size: rendered_size,
+        page: page_num,
+        is_bold: font.is_bold,
+        is_italic: font.is_italic,
+        font_weight: font.font_weight,
+        bold_source: if font.is_bold { .Some(.FontName) } else { .None },
+        fixed_pitch: font.fixed_pitch,
+        fill_color: .None,
+        stroke_color: .None,
+        render_mode: .Some(st.text_rendering_mode.to_u8()),
+        is_underline: false,
+        is_strikeout: false,
+        layout_strikeout: false,
+        item_type: .Text,
+        mcid: current_mcid(st),
+        baseline_shift: 0.0,
+    })
+}

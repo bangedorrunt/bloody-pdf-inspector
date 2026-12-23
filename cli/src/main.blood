@@ -1,0 +1,260 @@
+namespace pdf_inspector
+
+priv fn out(s: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ()
+}
+
+priv fn err(s: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_err_bytes(std.bytes.of_str(s)) ?? ()
+}
+
+priv fn usage() -> str {
+    "usage: pdf_inspector <command> [options] <file>\n\ncommands:\n  pdf2md <file> [--raw] [--json] [--detect-only]   convert a PDF to Markdown\n  detect <file> [--json]                            classify a PDF and report OCR routing\n\noptions:\n  --version, -V   print version\n  --help, -h      print this help\n"
+}
+
+priv fn type_name(t: PdfType) -> str {
+    match t {
+        .TextBased => "text_based",
+        .Scanned => "scanned",
+        .ImageBased => "image_based",
+        .Mixed => "mixed",
+    }
+}
+
+priv fn json_escape(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == 34u32 { out.push("\\\"") }
+        else if c == 92u32 { out.push("\\\\") }
+        else if c == 10u32 { out.push("\\n") }
+        else if c == 13u32 { out.push("\\r") }
+        else if c == 9u32 { out.push("\\t") }
+        else if c < 0x20u32 {
+            out.push("\\u00")
+            let hi = (c >> 4u32) & 15u32
+            let lo = c & 15u32
+            let hex = "0123456789abcdef"
+            out.push(hex[hi.to_u64()..(hi.to_u64() + 1u64)])
+            out.push(hex[lo.to_u64()..(lo.to_u64() + 1u64)])
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn json_opt(o: Option<str>) -> str {
+    match o {
+        .Some(s) => {
+            let out = "\""
+            out.push(json_escape(s))
+            out.push("\"")
+            out
+        },
+        .None => "null",
+    }
+}
+
+priv fn json_u32_list(v: Vec<u32>) -> str {
+    let out = "["
+    for i in 0..v.len() {
+        if i > 0 { out.push(",") }
+        std.text.push_u64(mut out, v[i].to_u64())
+    }
+    out.push("]")
+    out
+}
+
+priv fn json_reasons(v: Vec<PageOcrReasons>) -> str {
+    let out = "["
+    for i in 0..v.len() {
+        let pr = v[i]
+        if i > 0 { out.push(",") }
+        out.push("{\"page\":")
+        std.text.push_u64(mut out, pr.page.to_u64())
+        out.push(",\"reasons\":[")
+        for j in 0..pr.reasons.len() {
+            if j > 0 { out.push(",") }
+            out.push("\"")
+            out.push(json_escape(pr.reasons[j]))
+            out.push("\"")
+        }
+        out.push("]}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn read_input(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let res: Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(path)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(b) => .Ok(b),
+        .Err(_) => .Err("failed to read file: ${path}"),
+    }
+}
+
+priv fn cmd_pdf2md(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path: Option<str> = .None
+    let json = false
+    let detect_only = false
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "--json" { json = true }
+        else if a == "--raw" { }
+        else if a == "--detect-only" { detect_only = true }
+        else if a == "--help" || a == "-h" { out(usage()); return 0u8 }
+        else if a.starts_with("-") {
+            err("unknown option: ${a}\n")
+            return 2u8
+        } else {
+            if path is .Some(_) {
+                err("unexpected argument: ${a}\n")
+                return 2u8
+            }
+            path = .Some(a.clone())
+        }
+    }
+    let .Some(p) = path else {
+        err("missing PDF file\n")
+        return 2u8
+    }
+    let bytes = match read_input(p) {
+        .Ok(b) => b,
+        .Err(m) => { err("${m}\n"); return 1u8 },
+    }
+    let opts = if detect_only { PdfOptions.detect_only() } else { PdfOptions.new() }
+    let res = process_pdf_mem_with_options(bytes, opts)
+    match res {
+        .Err(e) => { err("${e.message()}\n"); 1u8 },
+        .Ok(r) => {
+            if json {
+                let s = "{\"pdf_type\":\""
+                s.push(type_name(r.pdf_type))
+                s.push("\",\"page_count\":")
+                std.text.push_u64(mut s, r.page_count.to_u64())
+                s.push(",\"confidence\":")
+                s.push("${r.confidence}")
+                s.push(",\"pages_needing_ocr\":")
+                s.push(json_u32_list(r.pages_needing_ocr))
+                s.push(",\"ocr_reasons_by_page\":")
+                s.push(json_reasons(r.ocr_reasons_by_page))
+                s.push(",\"has_encoding_issues\":")
+                s.push(if r.has_encoding_issues { "true" } else { "false" })
+                s.push(",\"title\":")
+                s.push(json_opt(r.title))
+                s.push(",\"author\":")
+                s.push(json_opt(r.author))
+                s.push(",\"subject\":")
+                s.push(json_opt(r.subject))
+                s.push(",\"keywords\":")
+                s.push(json_opt(r.keywords))
+                s.push(",\"creator\":")
+                s.push(json_opt(r.creator))
+                s.push(",\"producer\":")
+                s.push(json_opt(r.producer))
+                s.push(",\"creation_date\":")
+                s.push(json_opt(r.creation_date))
+                s.push(",\"mod_date\":")
+                s.push(json_opt(r.mod_date))
+                s.push(",\"markdown\":")
+                s.push(json_opt(r.markdown))
+                s.push("}\n")
+                out(s)
+            } else {
+                match r.markdown {
+                    .Some(md) => out(md),
+                    .None => { err("no markdown produced (${type_name(r.pdf_type)})\n"); return 1u8 },
+                }
+            }
+            0u8
+        },
+    }
+}
+
+priv fn cmd_detect(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path: Option<str> = .None
+    let json = false
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "--json" { json = true }
+        else if a == "--help" || a == "-h" { out(usage()); return 0u8 }
+        else if a.starts_with("-") {
+            err("unknown option: ${a}\n")
+            return 2u8
+        } else {
+            if path is .Some(_) {
+                err("unexpected argument: ${a}\n")
+                return 2u8
+            }
+            path = .Some(a.clone())
+        }
+    }
+    let .Some(p) = path else {
+        err("missing PDF file\n")
+        return 2u8
+    }
+    let bytes = match read_input(p) {
+        .Ok(b) => b,
+        .Err(m) => { err("${m}\n"); return 1u8 },
+    }
+    let res = detect_pdf_mem(bytes)
+    match res {
+        .Err(e) => { err("${e.message()}\n"); 1u8 },
+        .Ok(r) => {
+            if json {
+                let s = "{\"pdf_type\":\""
+                s.push(type_name(r.pdf_type))
+                s.push("\",\"page_count\":")
+                std.text.push_u64(mut s, r.page_count.to_u64())
+                s.push(",\"confidence\":")
+                s.push("${r.confidence}")
+                s.push(",\"pages_needing_ocr\":")
+                s.push(json_u32_list(r.pages_needing_ocr))
+                s.push(",\"ocr_reasons_by_page\":")
+                s.push(json_reasons(r.ocr_reasons_by_page))
+                s.push(",\"title\":")
+                s.push(json_opt(r.title))
+                s.push(",\"author\":")
+                s.push(json_opt(r.author))
+                s.push("}\n")
+                out(s)
+            } else {
+                let s = "type: "
+                s.push(type_name(r.pdf_type))
+                s.push("\npages: ")
+                std.text.push_u64(mut s, r.page_count.to_u64())
+                s.push("\npages_needing_ocr: ")
+                s.push(json_u32_list(r.pages_needing_ocr))
+                s.push("\n")
+                out(s)
+            }
+            0u8
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        if args.len() == 0 {
+            out(usage())
+            return 0u8
+        }
+        let first = args[0]
+        if first == "--version" || first == "-V" {
+            out("pdf_inspector ${pdf_inspector.VERSION}\n")
+            return 0u8
+        }
+        if first == "--help" || first == "-h" {
+            out(usage())
+            return 0u8
+        }
+        let rest: Vec<str> = []
+        for i in 1..args.len() { rest.push(args[i].clone()) }
+        if first == "pdf2md" { return cmd_pdf2md(rest) }
+        if first == "detect" { return cmd_detect(rest) }
+        err("unknown command: ${first}\n")
+        err(usage())
+        2u8
+    }
+}

@@ -1,0 +1,788 @@
+namespace pdf_inspector
+
+pub struct PageAnalysis {
+    pub text_operator_count: u32
+    pub executed_text_operator_count: u32
+    pub invisible_text_operator_count: u32
+    pub has_images: bool
+    pub image_count: u32
+    pub has_template_image: bool
+    pub has_covering_image: bool
+    pub has_invisible_text_layer: bool
+    pub total_image_area: u64
+    pub unique_text_chars: u32
+    pub unique_alphanum_chars: u32
+    pub path_op_count: u32
+    pub has_vector_text: bool
+    pub has_identity_h_no_tounicode: bool
+    pub has_only_type3_fonts: bool
+    pub font_change_count: u32
+    pub has_decodable_text_fonts: bool
+}
+
+pub fn PageAnalysis.default() -> PageAnalysis {
+    PageAnalysis {
+        text_operator_count: 0, executed_text_operator_count: 0, invisible_text_operator_count: 0,
+        has_images: false, image_count: 0, has_template_image: false, has_covering_image: false,
+        has_invisible_text_layer: false, total_image_area: 0, unique_text_chars: 0,
+        unique_alphanum_chars: 0, path_op_count: 0, has_vector_text: false,
+        has_identity_h_no_tounicode: false, has_only_type3_fonts: false, font_change_count: 0,
+        has_decodable_text_fonts: false,
+    }
+}
+
+pub struct PageOcrSignals {
+    pub template_image_needs_ocr: bool
+    pub has_vector_text: bool
+    pub has_invisible_text_layer: bool
+}
+
+pub fn PageOcrSignals.default() -> PageOcrSignals {
+    PageOcrSignals { template_image_needs_ocr: false, has_vector_text: false, has_invisible_text_layer: false }
+}
+
+pub fn page_box(mut d: PdfDoc, page: pdf.PageInfo) -> (f32, f32, f32, f32) {
+    let mb: (f32, f32, f32, f32) = (0.0, 0.0, 612.0, 792.0)
+    if page.inh_mediabox is .Some(id) {
+        if obj_array_items(mut d, id) is .Some(a) && a.len() >= 4 {
+            let x0 = obj_f32(mut d, a[0]) ?? 0.0
+            let y0 = obj_f32(mut d, a[1]) ?? 0.0
+            let x1 = obj_f32(mut d, a[2]) ?? 612.0
+            let y1 = obj_f32(mut d, a[3]) ?? 792.0
+            mb = (std.f32.min(x0, x1), std.f32.min(y0, y1), std.f32.max(x0, x1), std.f32.max(y0, y1))
+        }
+    }
+    if page.inh_cropbox is .Some(id) {
+        if obj_array_items(mut d, id) is .Some(a) && a.len() >= 4 {
+            let x0 = obj_f32(mut d, a[0]) ?? 0.0
+            let y0 = obj_f32(mut d, a[1]) ?? 0.0
+            let x1 = obj_f32(mut d, a[2]) ?? 612.0
+            let y1 = obj_f32(mut d, a[3]) ?? 792.0
+            let cx0 = std.f32.max(mb.0, std.f32.min(x0, x1))
+            let cy0 = std.f32.max(mb.1, std.f32.min(y0, y1))
+            let cx1 = std.f32.min(mb.2, std.f32.max(x0, x1))
+            let cy1 = std.f32.min(mb.3, std.f32.max(y0, y1))
+            if cx1 > cx0 && cy1 > cy0 { return (cx0, cy0, cx1, cy1) }
+        }
+    }
+    mb
+}
+
+priv fn collect_images_from_resources(mut d: PdfDoc, res_id: pdf.ObjId, depth: u64, mut visited: Vec<pdf.ObjId>, mut has_images: bool, mut total_area: u64, mut has_template: bool) -> (bool, u64, bool) {
+    if depth > 8 { return (has_images, total_area, has_template) }
+    let .Some(xd) = dict_get_dict(mut d, res_id, "XObject") else { return (has_images, total_area, has_template) }
+    let entries: Vec<pdf.ObjId> = []
+    {
+        let rid = pdf.resolve_obj(d.data, mut d.doc, xd) ?? xd
+        match pdf.arena_get(d.doc.arena, rid) {
+            .Dict { start, len } => {
+                let ents = d.doc.arena.entries.view_of()
+                let s = start.to_u64()
+                let n = len.to_u64()
+                if s <= ents.len() && n <= ents.len() - s {
+                    for i in 0..n { entries.push(ents[s + i].val) }
+                }
+            },
+            _ => {},
+        }
+    }
+    for i in 0..entries.len() {
+        let xid = pdf.resolve_obj(d.data, mut d.doc, entries[i]) ?? entries[i]
+        let seen = false
+        for k in 0..visited.len() { if visited[k] == xid { seen = true; break } }
+        if seen { continue }
+        visited.push(xid)
+        if !(pdf.arena_get(d.doc.arena, xid) is .Stream { .. }) { continue }
+        let subtype = dict_get_name(mut d, xid, "Subtype") ?? ""
+        if subtype == "Image" {
+            has_images = true
+            let w = dict_get_int(mut d, xid, "Width") ?? 0
+            let h = dict_get_int(mut d, xid, "Height") ?? 0
+            let area = if w > 0 && h > 0 { w.to_u64() * h.to_u64() } else { 0u64 }
+            total_area += area
+            if area >= 500_000u64 { has_template = true }
+        } else if subtype == "Form" {
+            if dict_get_dict(mut d, xid, "Resources") is .Some(fr) {
+                let (hi, ta, ht) = collect_images_from_resources(mut d, fr, depth + 1, mut visited, mut has_images, mut total_area, mut has_template)
+                has_images = hi
+                total_area = ta
+                has_template = ht
+            }
+        }
+    }
+    (has_images, total_area, has_template)
+}
+
+pub fn analyze_page_images(mut d: PdfDoc, page: pdf.PageInfo) -> (bool, u64, bool) {
+    let has_images = false
+    let total_area: u64 = 0
+    let has_template = false
+    let visited: Vec<pdf.ObjId> = []
+    if page.inh_resources is .Some(res_id) {
+        let (hi, ta, ht) = collect_images_from_resources(mut d, res_id, 0, mut visited, mut has_images, mut total_area, mut has_template)
+        has_images = hi
+        total_area = ta
+        has_template = ht
+    }
+    if !has_template && total_area >= 2_000_000u64 { has_template = true }
+    (has_images, total_area, has_template)
+}
+
+priv fn add_unique(mut chars: Vec<u8>, b: u8) {
+    for i in 0..chars.len() { if chars[i] == b { return } }
+    chars.push(b)
+}
+
+pub fn analyze_page(mut d: PdfDoc, page: pdf.PageInfo) -> PageAnalysis {
+    let a = PageAnalysis.default()
+    let fonts = build_page_fonts(mut d, page)
+    let entries = page_font_entries(mut d, page)
+    let content = page_content_bytes(mut d, page)
+    let ops = tokenize(content)
+    let box = page_box(mut d, page)
+    let page_area = std.f32.max(1.0, (box.2 - box.0) * (box.3 - box.1))
+    let unique: Vec<u8> = []
+    let used_font_names: Vec<str> = []
+    let ctm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    let ctm_stack: Vec<[f32; 6]> = []
+    let render_mode: i32 = 0
+    let mode_stack: Vec<i32> = []
+    let current_font: str = ""
+    let image_draw_area: f32 = 0.0
+    let image_draws: u32 = 0
+    let decoded_alnum: u64 = 0
+    let decoded_distinct: Vec<u8> = []
+    let through_cid_cmap = false
+
+    for oi in 0..ops.len() {
+        let op = ops[oi]
+        let name = op.operator
+        let operands = op.operands
+        match name {
+            "q" => { ctm_stack.push(ctm); mode_stack.push(render_mode) },
+            "Q" => {
+                if ctm_stack.len() > 0 { ctm = ctm_stack.pop() ?? ctm }
+                if mode_stack.len() > 0 { render_mode = mode_stack.pop() ?? 0 }
+            },
+            "cm" => {
+                if operands.len() >= 6 {
+                    let m: [f32; 6] = [
+                        operand_num(operands[0]) ?? 1.0, operand_num(operands[1]) ?? 0.0,
+                        operand_num(operands[2]) ?? 0.0, operand_num(operands[3]) ?? 1.0,
+                        operand_num(operands[4]) ?? 0.0, operand_num(operands[5]) ?? 0.0,
+                    ]
+                    ctm = multiply_matrices(m, ctm)
+                }
+            },
+            "BT" => { render_mode = 0 },
+            "Tr" => {
+                if operands.len() >= 1 {
+                    if operand_num(operands[0]) is .Some(v) { render_mode = v.to_i32() }
+                }
+            },
+            "Tf" => {
+                if operands.len() >= 2 {
+                    if operand_name(operands[0]) is .Some(n) {
+                        current_font = n.clone()
+                        let seen = false
+                        for k in 0..used_font_names.len() { if used_font_names[k] == n { seen = true; break } }
+                        if !seen { used_font_names.push(n) }
+                        a.font_change_count += 1
+                    }
+                }
+            },
+            "Tj" | "'" | "\"" => {
+                a.text_operator_count += 1
+                a.executed_text_operator_count += 1
+                if render_mode == 3 { a.invisible_text_operator_count += 1 }
+                let idx: i64 = if name == "Tj" { 0 } else if name == "'" { 0 } else { 2 }
+                if idx >= 0 && operands.len().to_i64() > idx {
+                    if operand_bytes(operands[idx.to_u64()]) is .Some(raw) {
+                        collect_show_bytes(raw, fonts, current_font, mut unique, mut decoded_alnum, mut decoded_distinct, mut through_cid_cmap)
+                    }
+                }
+            },
+            "TJ" => {
+                a.text_operator_count += 1
+                a.executed_text_operator_count += 1
+                if render_mode == 3 { a.invisible_text_operator_count += 1 }
+                if operands.len() >= 1 {
+                    match operands[0] {
+                        .Array(arr) => {
+                            for k in 0..arr.len() {
+                                match arr[k] {
+                                    .Str(raw) => collect_show_bytes(raw, fonts, current_font, mut unique, mut decoded_alnum, mut decoded_distinct, mut through_cid_cmap),
+                                    _ => {},
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            "Do" => {
+                if operands.len() >= 1 {
+                    if operand_name(operands[0]) is .Some(xname) {
+                        if page.inh_resources is .Some(res_id) {
+                            if dict_get_dict(mut d, res_id, "XObject") is .Some(xd) {
+                                if dict_get(mut d, xd, xname) is .Some(xid0) {
+                                    let xid = pdf.resolve_obj(d.data, mut d.doc, xid0) ?? xid0
+                                    if pdf.arena_get(d.doc.arena, xid) is .Stream { .. } {
+                                        let subtype = dict_get_name(mut d, xid, "Subtype") ?? ""
+                                        if subtype == "Image" {
+                                            a.image_count += 1
+                                            image_draws += 1
+                                            let x0 = ctm[4]
+                                            let y0 = ctm[5]
+                                            let x1 = ctm[0] + ctm[4]
+                                            let y1 = ctm[1] + ctm[5]
+                                            let x2 = ctm[2] + ctm[4]
+                                            let y2 = ctm[3] + ctm[5]
+                                            let x3 = ctm[0] + ctm[2] + ctm[4]
+                                            let y3 = ctm[1] + ctm[3] + ctm[5]
+                                            let xmin = std.f32.max(box.0, std.f32.min(std.f32.min(x0, x1), std.f32.min(x2, x3)))
+                                            let xmax = std.f32.min(box.2, std.f32.max(std.f32.max(x0, x1), std.f32.max(x2, x3)))
+                                            let ymin = std.f32.max(box.1, std.f32.min(std.f32.min(y0, y1), std.f32.min(y2, y3)))
+                                            let ymax = std.f32.min(box.3, std.f32.max(std.f32.max(y0, y1), std.f32.max(y2, y3)))
+                                            if xmax > xmin && ymax > ymin {
+                                                image_draw_area += (xmax - xmin) * (ymax - ymin)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "m" | "l" | "c" | "v" | "y" | "re" | "h" | "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n" => {
+                a.path_op_count += 1
+            },
+            _ => {},
+        }
+    }
+    let (found_images, total_area, has_template) = analyze_page_images(mut d, page)
+    a.has_images = a.image_count > 0 || found_images
+    a.total_image_area = total_area
+    a.has_template_image = has_template
+    a.has_covering_image = image_draw_area >= page_area * 0.5
+    a.has_invisible_text_layer = a.text_operator_count > 0
+        && a.invisible_text_operator_count == a.text_operator_count
+        && a.has_covering_image
+    a.unique_text_chars = unique.len().to_u32()
+    let alnum: u32 = 0
+    for i in 0..unique.len() {
+        let b = unique[i]
+        if (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') { alnum += 1 }
+    }
+    a.unique_alphanum_chars = alnum
+    a.has_vector_text = a.path_op_count >= 1000
+        && a.path_op_count.to_u64() > a.text_operator_count.to_u64() * 200u64
+        && alnum < 30u32
+    if a.has_vector_text && through_cid_cmap {
+        if decoded_distinct.len() >= 30 && decoded_alnum * 100u64 >= a.path_op_count.to_u64() {
+            a.has_vector_text = false
+        }
+    }
+    // Font-based signals.
+    let has_identity_h = false
+    let has_other_decodable = false
+    let has_type3 = false
+    let all_type3 = used_font_names.len() > 0
+    let any_decodable = false
+    for ui in 0..used_font_names.len() {
+        let fname = used_font_names[ui]
+        let .Some(fi) = find_font(fonts, fname) else { continue }
+        if fi.subtype == "Type0" {
+            let is_identity = false
+            if font_id_for(mut d, entries, fname) is .Some(fid) {
+                let enc = dict_get_name(mut d, fid, "Encoding") ?? ""
+                is_identity = enc == "Identity-H" || enc == "Identity-V"
+            }
+            if !is_identity {
+                has_other_decodable = true
+                any_decodable = true
+            } else if fi.to_unicode is .Some(_) {
+                has_other_decodable = true
+                any_decodable = true
+            } else {
+                has_identity_h = true
+            }
+            all_type3 = false
+        } else if fi.subtype == "Type3" {
+            if fi.to_unicode is .Some(_) { all_type3 = false; any_decodable = true } else { has_type3 = true }
+        } else {
+            has_other_decodable = true
+            any_decodable = true
+            all_type3 = false
+        }
+    }
+    a.has_identity_h_no_tounicode = a.text_operator_count > 0 && has_identity_h && !has_other_decodable
+    a.has_only_type3_fonts = a.text_operator_count > 0 && all_type3 && has_type3
+    a.has_decodable_text_fonts = a.text_operator_count > 0 && any_decodable
+    a
+}
+
+priv fn font_id_for(mut d: PdfDoc, entries: Vec<(str, pdf.ObjId)>, name: str) -> Option<pdf.ObjId> {
+    for i in 0..entries.len() {
+        if entries[i].0 == name {
+            let val = entries[i].1
+            return .Some(pdf.resolve_obj(d.data, mut d.doc, val) ?? val)
+        }
+    }
+    .None
+}
+
+priv fn collect_show_bytes(
+    raw: Vec<u8>,
+    fonts: Vec<FontInfo>,
+    current_font: str,
+    mut unique: Vec<u8>,
+    mut decoded_alnum: u64,
+    mut decoded_distinct: Vec<u8>,
+    mut through_cid_cmap: bool,
+) {
+    for i in 0..raw.len() { add_unique(mut unique, raw[i]) }
+    if find_font(fonts, current_font) is .Some(fi) {
+        if fi.is_cid && fi.to_unicode is .Some(cmap) {
+            through_cid_cmap = true
+            let (text, _) = cmap.decode(raw)
+            for c in text.chars() {
+                if is_alnum_cp(c) {
+                    decoded_alnum += 1
+                    let b = (c & 0xFFu32).to_u8()
+                    let seen = false
+                    for k in 0..decoded_distinct.len() { if decoded_distinct[k] == b { seen = true; break } }
+                    if !seen { decoded_distinct.push(b) }
+                }
+            }
+        }
+    }
+}
+
+pub fn page_ocr_reasons(a: PageAnalysis) -> Vec<str> {
+    let reasons: Vec<str> = []
+    if a.has_invisible_text_layer { reasons.push(OCR_REASON_INVISIBLE_TEXT_LAYER.clone()) }
+    if a.has_identity_h_no_tounicode || a.has_only_type3_fonts { reasons.push(OCR_REASON_SUSPECTED_GARBLED_TEXT.clone()) }
+    if a.has_vector_text { reasons.push(OCR_REASON_VECTOR_TEXT.clone()) }
+    if reasons.len() == 0 {
+        let has_extractable = a.text_operator_count > 0 && a.unique_text_chars > 0
+        if !has_extractable && !a.has_images && !a.has_template_image {
+            reasons.push(OCR_REASON_NO_TEXT.clone())
+        } else {
+            reasons.push(OCR_REASON_SCANNED.clone())
+        }
+    }
+    reasons
+}
+
+pub fn page_ocr_signals(mut d: PdfDoc, page: pdf.PageInfo) -> PageOcrSignals {
+    let a = analyze_page(mut d, page)
+    let needs_template = false
+    if a.has_template_image {
+        let alphanum_low = a.unique_alphanum_chars < 10 && !(a.has_decodable_text_fonts && a.text_operator_count >= 10)
+        let looks_like_scan = a.image_count <= 1 && a.text_operator_count < 50 && alphanum_low
+        let insufficient = a.text_operator_count < 10
+        needs_template = looks_like_scan || insufficient
+    }
+    PageOcrSignals {
+        template_image_needs_ocr: needs_template,
+        has_vector_text: a.has_vector_text,
+        has_invisible_text_layer: a.has_invisible_text_layer,
+    }
+}
+
+pub fn distribute_pages(n: u32, total: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if n == 0 { return out }
+    if n >= total {
+        for i in 1..=total { out.push(i) }
+        return out
+    }
+    out.push(1)
+    if n > 1 { out.push(total) }
+    let remaining = if n > 2 { n - 2 } else { 0 }
+    if remaining > 0 && total > 2 {
+        let step = (total - 2) / (remaining + 1)
+        for i in 1..=remaining {
+            let idx = 1 + step * i
+            if idx > 1 && idx < total {
+                let dup = false
+                for k in 0..out.len() { if out[k] == idx { dup = true; break } }
+                if !dup { out.push(idx) }
+            }
+        }
+    }
+    out.sort()
+    // dedup
+    let uniq: Vec<u32> = []
+    for i in 0..out.len() {
+        if i == 0 || out[i] != out[i - 1] { uniq.push(out[i]) }
+    }
+    uniq
+}
+
+pub struct DocumentInfo {
+    pub title: Option<str>
+    pub author: Option<str>
+    pub subject: Option<str>
+    pub keywords: Option<str>
+    pub creator: Option<str>
+    pub producer: Option<str>
+    pub creation_date: Option<str>
+    pub mod_date: Option<str>
+}
+
+pub fn DocumentInfo.default() -> DocumentInfo {
+    DocumentInfo { title: .None, author: .None, subject: .None, keywords: .None, creator: .None, producer: .None, creation_date: .None, mod_date: .None }
+}
+
+pub fn read_document_info(mut d: PdfDoc) -> DocumentInfo {
+    let info = DocumentInfo.default()
+    let .Some((num, gen)) = d.doc.info_ref else { return info }
+    let id = pdf.get_obj(d.data, mut d.doc, num) catch { e => { let _ = pdf.format_pdf_error(e); return info } }
+    let rid = pdf.resolve_obj(d.data, mut d.doc, id) ?? id
+    if !(pdf.arena_get(d.doc.arena, rid) is .Dict { .. }) { return info }
+    if dict_get_str_bytes(mut d, rid, "Title") is .Some(b) { info.title = .Some(decode_pdf_text_string(b)) }
+    if dict_get_str_bytes(mut d, rid, "Author") is .Some(b) { info.author = .Some(decode_pdf_text_string(b)) }
+    if dict_get_str_bytes(mut d, rid, "Subject") is .Some(b) { info.subject = .Some(decode_pdf_text_string(b)) }
+    if dict_get_str_bytes(mut d, rid, "Keywords") is .Some(b) { info.keywords = .Some(decode_pdf_text_string(b)) }
+    if dict_get_str_bytes(mut d, rid, "Creator") is .Some(b) { info.creator = .Some(decode_pdf_text_string(b)) }
+    if dict_get_str_bytes(mut d, rid, "Producer") is .Some(b) { info.producer = .Some(decode_pdf_text_string(b)) }
+    if dict_get_str_bytes(mut d, rid, "CreationDate") is .Some(b) { info.creation_date = .Some(decode_pdf_text_string(b)) }
+    if dict_get_str_bytes(mut d, rid, "ModDate") is .Some(b) { info.mod_date = .Some(decode_pdf_text_string(b)) }
+    info
+}
+
+pub fn count_text_pages(analyses: Vec<PageAnalysis>, config: DetectionConfig) -> u32 {
+    let pages_with_text: u32 = 0
+    for i in 0..analyses.len() {
+        let a = analyses[i]
+        let is_image_dominated = a.image_count > 10 && a.image_count > a.text_operator_count * 3
+        let effective_min_ops = if a.has_images || a.image_count > 0 { std.num.max<u32>(config.min_text_ops_per_page, 10) } else { config.min_text_ops_per_page }
+        if a.text_operator_count >= effective_min_ops && !is_image_dominated && a.unique_text_chars >= 5
+            && !a.has_vector_text && !a.has_only_type3_fonts && !a.has_invisible_text_layer
+        {
+            pages_with_text += 1
+        }
+    }
+    pages_with_text
+}
+
+/// Pure classification over analyzed pages (all pages, in order). Used by
+/// `detect_from_document` when every page was sampled and by the verify SUT.
+pub fn classify_page_analyses(analyses: Vec<PageAnalysis>, config: DetectionConfig) -> (PdfType, f32, Vec<u32>, Vec<PageOcrReasons>, bool) {
+    let pages_sampled = analyses.len().to_u32()
+    let total_pages = pages_sampled
+    let pages_with_text: u32 = 0
+    let pages_with_images: u32 = 0
+    let pages_with_template_images: u32 = 0
+    let pages_with_vector_text: u32 = 0
+    let total_text_ops: u32 = 0
+    for i in 0..analyses.len() {
+        let a = analyses[i]
+        let is_image_dominated = a.image_count > 10 && a.image_count > a.text_operator_count * 3
+        let effective_min_ops = if a.has_images || a.image_count > 0 { std.num.max<u32>(config.min_text_ops_per_page, 10) } else { config.min_text_ops_per_page }
+        if a.text_operator_count >= effective_min_ops && !is_image_dominated && a.unique_text_chars >= 5
+            && !a.has_vector_text && !a.has_only_type3_fonts && !a.has_invisible_text_layer
+        {
+            pages_with_text += 1
+        }
+        if a.has_images { pages_with_images += 1 }
+        let alphanum_ok = a.unique_alphanum_chars < 10 && !(a.has_decodable_text_fonts && a.text_operator_count >= 10)
+        if (a.has_template_image && a.image_count <= 1 && a.text_operator_count < 50 && alphanum_ok)
+            || a.has_invisible_text_layer
+        {
+            pages_with_template_images += 1
+        }
+        if a.has_vector_text { pages_with_vector_text += 1 }
+        total_text_ops += a.text_operator_count
+    }
+    let text_ratio: f32 = if pages_sampled > 0 { pages_with_text.to_f32() / pages_sampled.to_f32() } else { 0.0 }
+    let has_template_images = pages_with_template_images > 0
+    let template_ratio: f32 = if pages_sampled > 0 { pages_with_template_images.to_f32() / pages_sampled.to_f32() } else { 0.0 }
+    let ocr_recommended = false
+    let pdf_type = PdfType.TextBased
+    let confidence: f32 = 0.0
+    if has_template_images && pages_with_text > 0 {
+        ocr_recommended = true
+        pdf_type = .Mixed
+        confidence = 0.5 + (0.3 * (1.0 - template_ratio))
+    } else if text_ratio >= config.text_page_ratio_threshold {
+        ocr_recommended = false
+        pdf_type = .TextBased
+        confidence = text_ratio
+    } else if pages_with_text == 0 && (pages_with_images > 0 || pages_with_vector_text > 0) {
+        ocr_recommended = true
+        if total_text_ops == 0 && pages_with_vector_text == 0 {
+            pdf_type = .Scanned
+            confidence = 0.95
+        } else {
+            pdf_type = .ImageBased
+            confidence = 0.8
+        }
+    } else if pages_with_text > 0 && (pages_with_images > 0 || pages_with_vector_text > 0) {
+        ocr_recommended = true
+        pdf_type = .Mixed
+        confidence = 0.7
+    } else if total_text_ops == 0 {
+        ocr_recommended = true
+        pdf_type = .Scanned
+        confidence = 0.9
+    } else {
+        ocr_recommended = false
+        pdf_type = .TextBased
+        confidence = std.f32.max(text_ratio, 0.5)
+    }
+    if pdf_type is .TextBased && pages_sampled >= 3 {
+        let newspaper_pages: u32 = 0
+        for i in 0..analyses.len() {
+            let a = analyses[i]
+            let ratio = if a.text_operator_count > 0 { a.font_change_count.to_f32() / a.text_operator_count.to_f32() } else { 1.0 }
+            if a.text_operator_count >= 1500 && a.font_change_count >= 50 && ratio < 0.15 { newspaper_pages += 1 }
+        }
+        if newspaper_pages.to_f32() / pages_sampled.to_f32() >= 0.5 { ocr_recommended = true }
+    }
+    let pages_needing_ocr: Vec<u32> = []
+    match pdf_type {
+        .TextBased => {},
+        .Scanned | .ImageBased => { for i in 1..=total_pages { pages_needing_ocr.push(i) } },
+        .Mixed => {
+            for i in 0..analyses.len() {
+                let a = analyses[i]
+                let page_num = (i + 1).to_u32()
+                let alphanum_low = a.unique_alphanum_chars < 10 && !(a.has_decodable_text_fonts && a.text_operator_count >= 10)
+                let looks_like_scan = a.image_count <= 1 && a.text_operator_count < 50 && alphanum_low
+                let sparse_text_over_scan = a.has_template_image && a.text_operator_count < std.num.max<u32>(config.min_text_ops_per_page, 10)
+                if (a.has_template_image && looks_like_scan) || a.has_vector_text || a.has_invisible_text_layer
+                    || sparse_text_over_scan || (a.text_operator_count < config.min_text_ops_per_page && a.has_images)
+                {
+                    pages_needing_ocr.push(page_num)
+                }
+            }
+        },
+    }
+    for i in 0..analyses.len() {
+        let a = analyses[i]
+        let p = (i + 1).to_u32()
+        if (a.has_identity_h_no_tounicode || a.has_only_type3_fonts) && !contains_u32(pages_needing_ocr, p) {
+            pages_needing_ocr.push(p)
+        }
+    }
+    pages_needing_ocr.sort()
+    let uniq: Vec<u32> = []
+    for i in 0..pages_needing_ocr.len() {
+        if i == 0 || pages_needing_ocr[i] != pages_needing_ocr[i - 1] { uniq.push(pages_needing_ocr[i]) }
+    }
+    pages_needing_ocr = uniq
+    let reasons: Vec<PageOcrReasons> = []
+    for i in 0..pages_needing_ocr.len() {
+        let p = pages_needing_ocr[i]
+        let rs = page_ocr_reasons(analyses[(p - 1).to_u64()].clone())
+        reasons.push(PageOcrReasons { page: p, reasons: rs })
+    }
+    (pdf_type, confidence, pages_needing_ocr, reasons, ocr_recommended)
+}
+
+pub fn detect_from_document(mut d: PdfDoc, config: DetectionConfig) -> PdfTypeResult {
+    let total_pages = d.pages.len().to_u32()
+    let sample_indices: Vec<u32> = []
+    let allow_early_exit = false
+    match config.strategy {
+        .EarlyExit => { for i in 1..=total_pages { sample_indices.push(i) }; allow_early_exit = true },
+        .Full => { for i in 1..=total_pages { sample_indices.push(i) } },
+        .Sample { max_pages } => {
+            let n = std.num.min<u32>(max_pages, total_pages)
+            sample_indices = distribute_pages(n, total_pages)
+        },
+        .Pages { pages } => {
+            let valid: Vec<u32> = []
+            for i in 0..pages.len() {
+                let p = pages[i]
+                if p >= 1 && p <= total_pages {
+                    let dup = false
+                    for k in 0..valid.len() { if valid[k] == p { dup = true; break } }
+                    if !dup { valid.push(p) }
+                }
+            }
+            valid.sort()
+            sample_indices = valid
+        },
+    }
+    let pages_with_text: u32 = 0
+    let pages_with_images: u32 = 0
+    let pages_with_template_images: u32 = 0
+    let pages_with_vector_text: u32 = 0
+    let total_text_ops: u32 = 0
+    let pages_sampled: u32 = 0
+    let cached_pages: Vec<u32> = []
+    let cached_analysis: Vec<PageAnalysis> = []
+    for si in 0..sample_indices.len() {
+        let page_num = sample_indices[si]
+        if page_num < 1 || page_num > total_pages { continue }
+        let a = analyze_page(mut d, d.pages[(page_num - 1).to_u64()])
+        pages_sampled += 1
+        let is_image_dominated = a.image_count > 10 && a.image_count > a.text_operator_count * 3
+        let effective_min_ops = if a.has_images || a.image_count > 0 { std.num.max<u32>(config.min_text_ops_per_page, 10) } else { config.min_text_ops_per_page }
+        if a.text_operator_count >= effective_min_ops && !is_image_dominated && a.unique_text_chars >= 5
+            && !a.has_vector_text && !a.has_only_type3_fonts && !a.has_invisible_text_layer
+        {
+            pages_with_text += 1
+        }
+        if a.has_images { pages_with_images += 1 }
+        let alphanum_ok = a.unique_alphanum_chars < 10 && !(a.has_decodable_text_fonts && a.text_operator_count >= 10)
+        if (a.has_template_image && a.image_count <= 1 && a.text_operator_count < 50 && alphanum_ok)
+            || a.has_invisible_text_layer
+        {
+            pages_with_template_images += 1
+        }
+        if a.has_vector_text { pages_with_vector_text += 1 }
+        total_text_ops += a.text_operator_count
+        cached_pages.push(page_num)
+        cached_analysis.push(a.clone())
+        if allow_early_exit && (a.text_operator_count < config.min_text_ops_per_page || is_image_dominated
+            || a.unique_text_chars < 5 || a.has_invisible_text_layer) && (a.has_images || a.has_template_image)
+        {
+            break
+        }
+    }
+    if cached_pages.len() == total_pages.to_u64() && pages_sampled == total_pages {
+        let (pt, conf, pno, reasons, ocr_rec) = classify_page_analyses(cached_analysis, config)
+        let info = read_document_info(mut d)
+        return PdfTypeResult {
+            pdf_type: pt, page_count: total_pages, pages_sampled, pages_with_text: count_text_pages(cached_analysis, config),
+            confidence: conf, title: info.title, author: info.author, subject: info.subject, keywords: info.keywords,
+            creator: info.creator, producer: info.producer, creation_date: info.creation_date, mod_date: info.mod_date,
+            ocr_recommended: ocr_rec, pages_needing_ocr: pno, ocr_reasons_by_page: reasons,
+        }
+    }
+    let text_ratio: f32 = if pages_sampled > 0 { pages_with_text.to_f32() / pages_sampled.to_f32() } else { 0.0 }
+    let has_template_images = pages_with_template_images > 0
+    let template_ratio: f32 = if pages_sampled > 0 { pages_with_template_images.to_f32() / pages_sampled.to_f32() } else { 0.0 }
+    let ocr_recommended = false
+    let pdf_type = PdfType.TextBased
+    let confidence: f32 = 0.0
+    if has_template_images && pages_with_text > 0 {
+        ocr_recommended = true
+        pdf_type = .Mixed
+        confidence = 0.5 + (0.3 * (1.0 - template_ratio))
+    } else if text_ratio >= config.text_page_ratio_threshold {
+        ocr_recommended = false
+        pdf_type = .TextBased
+        confidence = text_ratio
+    } else if pages_with_text == 0 && (pages_with_images > 0 || pages_with_vector_text > 0) {
+        ocr_recommended = true
+        if total_text_ops == 0 && pages_with_vector_text == 0 {
+            pdf_type = .Scanned
+            confidence = 0.95
+        } else {
+            pdf_type = .ImageBased
+            confidence = 0.8
+        }
+    } else if pages_with_text > 0 && (pages_with_images > 0 || pages_with_vector_text > 0) {
+        ocr_recommended = true
+        pdf_type = .Mixed
+        confidence = 0.7
+    } else if total_text_ops == 0 {
+        ocr_recommended = true
+        pdf_type = .Scanned
+        confidence = 0.9
+    } else {
+        ocr_recommended = false
+        pdf_type = .TextBased
+        confidence = std.f32.max(text_ratio, 0.5)
+    }
+    // Newspaper layout detection.
+    if pdf_type is .TextBased && pages_sampled >= 3 {
+        let newspaper_pages: u32 = 0
+        for i in 0..cached_analysis.len() {
+            let a = cached_analysis[i]
+            let ratio = if a.text_operator_count > 0 { a.font_change_count.to_f32() / a.text_operator_count.to_f32() } else { 1.0 }
+            if a.text_operator_count >= 1500 && a.font_change_count >= 50 && ratio < 0.15 { newspaper_pages += 1 }
+        }
+        if newspaper_pages.to_f32() / pages_sampled.to_f32() >= 0.5 { ocr_recommended = true }
+    }
+    // Phase 2: pages needing OCR.
+    let pages_needing_ocr: Vec<u32> = []
+    match pdf_type {
+        .TextBased => {},
+        .Scanned | .ImageBased => { for i in 1..=total_pages { pages_needing_ocr.push(i) } },
+        .Mixed => {
+            for page_num in 1..=total_pages {
+                let a = cached_analysis_for(mut d, cached_pages, cached_analysis, page_num)
+                let alphanum_low = a.unique_alphanum_chars < 10 && !(a.has_decodable_text_fonts && a.text_operator_count >= 10)
+                let looks_like_scan = a.image_count <= 1 && a.text_operator_count < 50 && alphanum_low
+                let sparse_text_over_scan = a.has_template_image && a.text_operator_count < std.num.max<u32>(config.min_text_ops_per_page, 10)
+                if (a.has_template_image && looks_like_scan) || a.has_vector_text || a.has_invisible_text_layer
+                    || sparse_text_over_scan || (a.text_operator_count < config.min_text_ops_per_page && a.has_images)
+                {
+                    pages_needing_ocr.push(page_num)
+                }
+            }
+        },
+    }
+    // Phase 3: undecodable fonts.
+    for i in 0..cached_pages.len() {
+        let a = cached_analysis[i]
+        let p = cached_pages[i]
+        if (a.has_identity_h_no_tounicode || a.has_only_type3_fonts) && !contains_u32(pages_needing_ocr, p) {
+            pages_needing_ocr.push(p)
+        }
+    }
+    if pages_needing_ocr.len() < total_pages.to_u64() {
+        for page_num in 1..=total_pages {
+            if contains_u32(cached_pages, page_num) || contains_u32(pages_needing_ocr, page_num) { continue }
+            let a = analyze_page(mut d, d.pages[(page_num - 1).to_u64()])
+            if a.has_identity_h_no_tounicode || a.has_only_type3_fonts {
+                pages_needing_ocr.push(page_num)
+            }
+        }
+    }
+    pages_needing_ocr.sort()
+    let uniq: Vec<u32> = []
+    for i in 0..pages_needing_ocr.len() {
+        if i == 0 || pages_needing_ocr[i] != pages_needing_ocr[i - 1] { uniq.push(pages_needing_ocr[i]) }
+    }
+    pages_needing_ocr = uniq
+    let reasons: Vec<PageOcrReasons> = []
+    for i in 0..pages_needing_ocr.len() {
+        let p = pages_needing_ocr[i]
+        let rs: Vec<str> = []
+        if cached_analysis_for_opt(cached_pages, cached_analysis, p) is .Some(a) {
+            rs = page_ocr_reasons(a.clone())
+        } else if p >= 1 && p <= total_pages {
+            let a = analyze_page(mut d, d.pages[(p - 1).to_u64()])
+            rs = page_ocr_reasons(a.clone())
+        } else {
+            rs.push(OCR_REASON_SCANNED.clone())
+        }
+        reasons.push(PageOcrReasons { page: p, reasons: rs })
+    }
+    let info = read_document_info(mut d)
+    PdfTypeResult {
+        pdf_type, page_count: total_pages, pages_sampled, pages_with_text, confidence,
+        title: info.title, author: info.author, subject: info.subject, keywords: info.keywords,
+        creator: info.creator, producer: info.producer, creation_date: info.creation_date, mod_date: info.mod_date,
+        ocr_recommended, pages_needing_ocr, ocr_reasons_by_page: reasons,
+    }
+}
+
+priv fn contains_u32(v: Vec<u32>, x: u32) -> bool {
+    for i in 0..v.len() { if v[i] == x { return true } }
+    false
+}
+
+priv fn cached_analysis_for_opt(pages: Vec<u32>, analyses: Vec<PageAnalysis>, page: u32) -> Option<PageAnalysis> {
+    for i in 0..pages.len() {
+        if pages[i] == page { return .Some(analyses[i].clone()) }
+    }
+    .None
+}
+
+priv fn cached_analysis_for(mut d: PdfDoc, pages: Vec<u32>, analyses: Vec<PageAnalysis>, page: u32) -> PageAnalysis {
+    if cached_analysis_for_opt(pages, analyses, page) is .Some(a) { return a }
+    if page >= 1 && page <= d.pages.len().to_u32() {
+        return analyze_page(mut d, d.pages[(page - 1).to_u64()])
+    }
+    PageAnalysis.default()
+}

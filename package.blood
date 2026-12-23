@@ -1,0 +1,15 @@
+Package {
+    name: "pdf_inspector"
+    version: "0.1.0"
+    src: "src"
+    deps: [
+        Dep { name: "pdf", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+    batches: [
+        Batch { name: "pdf_inspector", include: ["src/"], exclude: ["src/*_tests.blood", "src/**/*_tests.blood", "src/verify/"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/"] }
+    ]
+}

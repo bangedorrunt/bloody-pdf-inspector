@@ -1,0 +1,344 @@
+namespace pdf_inspector
+
+// PDF Inspector — pure-Blood port of firecrawl/pdf-inspector (core library).
+//
+// Module map:
+// - `pdf_inspector.types`            public types, options, errors, constants
+// - `pdf_inspector.encoding_tables`  generated base encodings, glyph names, widths
+// - `pdf_inspector.encoding`         text decoding, font style heuristics, garbage checks
+// - `pdf_inspector.tounicode`        ToUnicode CMap parsing and decoding
+// - `pdf_inspector.pdf_doc`          PDF loading, xref repair, object/stream helpers
+// - `pdf_inspector.fonts`            font dictionaries, widths, simple/Type0 decoding
+// - `pdf_inspector.content_stream`   tokenizer, geometry, page content interpreter
+// - `pdf_inspector.extractor`        line grouping, document extraction, text quality
+// - `pdf_inspector.detector`         PDF type classification and OCR routing
+// - `pdf_inspector.markdown`         positioned items to Markdown
+// - `pdf_inspector.verify.*`         pkg/verify models over the pure code
+
+/// Library version.
+pub const VERSION: str = "0.1.0"
+
+/// Return the library version string.
+pub fn version() -> str { VERSION }
+
+// ---------------------------------------------------------------------------
+// Memory entry points
+// ---------------------------------------------------------------------------
+
+pub fn process_pdf_mem(buffer: [u8]) -> Result<PdfProcessResult, PdfError> {
+    process_pdf_mem_with_options(buffer, PdfOptions.new())
+}
+
+pub fn detect_pdf_mem(buffer: [u8]) -> Result<PdfProcessResult, PdfError> {
+    process_pdf_mem_with_options(buffer, PdfOptions.detect_only())
+}
+
+pub fn process_pdf_mem_with_options(buffer: [u8], options: PdfOptions) -> Result<PdfProcessResult, PdfError> {
+    let loaded: Result<PdfDoc, PdfError> = load_pdf_mem(buffer)
+    match loaded {
+        .Err(e) => .Err(e),
+        .Ok(doc) => process_document(mut doc, options),
+    }
+}
+
+pub fn process_pdf_mem_with_config(buffer: [u8], config: DetectionConfig, markdown_options: MarkdownOptions) -> Result<PdfProcessResult, PdfError> {
+    process_pdf_mem_with_options(buffer, PdfOptions.new().detection(config.clone()).markdown(markdown_options.clone()))
+}
+
+pub fn classify_pdf_mem(buffer: [u8]) -> Result<PdfClassification, PdfError> {
+    let loaded: Result<PdfDoc, PdfError> = load_pdf_mem(buffer)
+    match loaded {
+        .Err(e) => .Err(e),
+        .Ok(doc) => {
+            let detection = detect_from_document(mut doc, DetectionConfig.default())
+            let pages0: Vec<u32> = []
+            for i in 0..detection.pages_needing_ocr.len() {
+                let p = detection.pages_needing_ocr[i]
+                if p >= 1 { pages0.push(p - 1) }
+            }
+            .Ok(PdfClassification {
+                pdf_type: detection.pdf_type,
+                page_count: detection.page_count,
+                pages_needing_ocr: pages0,
+                confidence: detection.confidence,
+            })
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File entry points
+// ---------------------------------------------------------------------------
+
+priv fn read_file_bytes(path: str) -> Result<Vec<u8>, PdfError> needs { std.sys.Fs } {
+    let res: Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(path)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(b) => .Ok(b),
+        .Err(_) => .Err(.Io { message: "failed to read file" }),
+    }
+}
+
+pub fn process_pdf(path: str) -> Result<PdfProcessResult, PdfError> needs { std.sys.Fs } {
+    process_pdf_with_options(path, PdfOptions.new())
+}
+
+pub fn detect_pdf(path: str) -> Result<PdfProcessResult, PdfError> needs { std.sys.Fs } {
+    process_pdf_with_options(path, PdfOptions.detect_only())
+}
+
+pub fn process_pdf_with_options(path: str, options: PdfOptions) -> Result<PdfProcessResult, PdfError> needs { std.sys.Fs } {
+    let bytes = read_file_bytes(path)?
+    process_pdf_mem_with_options(bytes, options)
+}
+
+pub fn process_pdf_with_config(path: str, config: DetectionConfig, markdown_options: MarkdownOptions) -> Result<PdfProcessResult, PdfError> needs { std.sys.Fs } {
+    process_pdf_with_options(path, PdfOptions.new().detection(config.clone()).markdown(markdown_options.clone()))
+}
+
+pub fn process_pdf_with_config_pages(path: str, config: DetectionConfig, markdown_options: MarkdownOptions, page_filter: Option<Vec<u32>>) -> Result<PdfProcessResult, PdfError> needs { std.sys.Fs } {
+    let opts = PdfOptions.new().detection(config.clone()).markdown(markdown_options.clone())
+    opts.page_filter = page_filter.clone()
+    process_pdf_with_options(path, opts)
+}
+
+// ---------------------------------------------------------------------------
+// Core pipeline
+// ---------------------------------------------------------------------------
+
+priv fn empty_result(detection: PdfTypeResult, markdown: Option<str>, layout: LayoutComplexity, has_encoding_issues: bool, cmap_gaps: Vec<FontCMapGaps>) -> PdfProcessResult {
+    PdfProcessResult {
+        pdf_type: detection.pdf_type,
+        markdown: markdown.clone(),
+        page_count: detection.page_count,
+        processing_time_ms: 0,
+        pages_needing_ocr: detection.pages_needing_ocr.clone(),
+        ocr_reasons_by_page: detection.ocr_reasons_by_page.clone(),
+        title: detection.title.clone(),
+        author: detection.author.clone(),
+        subject: detection.subject.clone(),
+        keywords: detection.keywords.clone(),
+        creator: detection.creator.clone(),
+        producer: detection.producer.clone(),
+        creation_date: detection.creation_date.clone(),
+        mod_date: detection.mod_date.clone(),
+        confidence: detection.confidence,
+        layout: layout.clone(),
+        has_encoding_issues,
+        cmap_gaps: cmap_gaps.clone(),
+    }
+}
+
+priv fn page_selected(filter: Option<Vec<u32>>, page: u32) -> bool {
+    if filter is .Some(f) {
+        for i in 0..f.len() { if f[i] == page { return true } }
+        return false
+    }
+    true
+}
+
+priv fn sample_text(items: Vec<TextItem>, filter: Option<Vec<u32>>) -> str {
+    let out = ""
+    let taken: u64 = 0
+    for i in 0..items.len() {
+        if taken >= 200 { break }
+        let it = items[i]
+        if !page_selected(filter, it.page) { continue }
+        out.push(it.text)
+        taken += 1
+    }
+    out
+}
+
+priv fn merge_reasons(mut base: Vec<PageOcrReasons>, extra: Vec<PageOcrReasons>) {
+    for i in 0..extra.len() {
+        let pr = extra[i]
+        for k in 0..pr.reasons.len() {
+            add_reason(mut base, pr.page, pr.reasons[k])
+        }
+    }
+}
+
+priv fn contains_page(v: Vec<u32>, p: u32) -> bool {
+    for i in 0..v.len() { if v[i] == p { return true } }
+    false
+}
+
+priv fn process_document(mut d: PdfDoc, options: PdfOptions) -> Result<PdfProcessResult, PdfError> {
+    let detection = detect_from_document(mut d, options.detection)
+    let pdf_type = detection.pdf_type
+    let page_count = detection.page_count
+    let pages_needing_ocr = detection.pages_needing_ocr.clone()
+    let detection_reasons = detection.ocr_reasons_by_page.clone()
+
+    if options.mode is .DetectOnly {
+        return .Ok(empty_result(detection, .None, LayoutComplexity.default(), false, []))
+    }
+    if pdf_type is .Scanned || pdf_type is .ImageBased {
+        return .Ok(empty_result(detection, .None, LayoutComplexity.default(), false, []))
+    }
+
+    let ex = extract_document(mut d, options.page_filter)
+    if pdf_type is .Mixed {
+        let sample = sample_text(ex.items, options.page_filter)
+        if is_garbage_text(sample) || sample.trim().len() == 0 {
+            ex = extract_document_with_invisible(mut d, options.page_filter, true)
+        }
+    }
+
+    let quality = analyze_text_quality(ex.items)
+    let reasons = detection_reasons
+    merge_reasons(mut reasons, quality.reasons_by_page)
+
+    let cmap_gaps: Vec<FontCMapGaps> = []
+    let cmap_unmapped = false
+    for i in 0..ex.cmap_stats.len() {
+        let (font, st) = ex.cmap_stats[i]
+        if st.has_gaps() {
+            cmap_gaps.push(FontCMapGaps { font: font.clone(), codes: st.codes, interpolated: st.interpolated, unmapped: st.unmapped })
+        }
+        if st.unmapped > 0 { cmap_unmapped = true }
+    }
+
+    let markdown: Option<str> = .None
+    if !(options.mode is .Analyze) {
+        let md = to_markdown_from_items_with_rects_and_lines(ex.items, options.markdown, ex.rects, ex.lines, page_count)
+        markdown = .Some(md)
+    }
+
+    let has_encoding_issues = reasons.len() > 0 || quality.has_encoding_issues || cmap_unmapped
+    if markdown is .Some(m) {
+        if detect_encoding_issues(m) { has_encoding_issues = true }
+    }
+
+    // Mixed PDFs whose extracted text is predominantly garbage upgrade to Scanned.
+    let final_type = pdf_type
+    let final_confidence = detection.confidence
+    if pdf_type is .Mixed && markdown is .Some(m) && is_garbage_text(m) {
+        final_type = .Scanned
+        markdown = .None
+        final_confidence = 0.95
+    }
+
+    // TextBased PDFs whose markdown is garbage: drop markdown, flag all pages.
+    let force_ocr_all = false
+    if final_type is .TextBased && markdown is .Some(m) && is_garbage_text(m) {
+        markdown = .None
+        has_encoding_issues = true
+        force_ocr_all = true
+    }
+
+    if force_ocr_all {
+        let all: Vec<u32> = []
+        for p in 1..=page_count { all.push(p) }
+        pages_needing_ocr = all
+    }
+    for i in 0..quality.pages_needing_ocr.len() {
+        let p = quality.pages_needing_ocr[i]
+        if !contains_page(pages_needing_ocr, p) { pages_needing_ocr.push(p) }
+    }
+    pages_needing_ocr.sort()
+
+    // Sparse extraction: very few characters per page on a TextBased PDF.
+    if final_type is .TextBased && page_count > 0 && pages_needing_ocr.len() == 0 && markdown is .Some(m) {
+        let md_len = m.len()
+        let chars_per_page = md_len.to_f32() / page_count.to_f32()
+        if chars_per_page < 50.0 && md_len < 500 {
+            let all: Vec<u32> = []
+            for p in 1..=page_count { all.push(p) }
+            pages_needing_ocr = all
+        }
+    }
+
+    let out_reasons: Vec<PageOcrReasons> = []
+    for i in 0..reasons.len() {
+        let pr = reasons[i]
+        out_reasons.push(PageOcrReasons { page: pr.page, reasons: pr.reasons.clone() })
+    }
+
+    let result = empty_result(detection, markdown, LayoutComplexity.default(), has_encoding_issues, cmap_gaps)
+    result.pdf_type = final_type
+    result.confidence = final_confidence
+    result.pages_needing_ocr = pages_needing_ocr
+    result.ocr_reasons_by_page = out_reasons
+    .Ok(result)
+}
+
+// ---------------------------------------------------------------------------
+// Per-page markdown extraction
+// ---------------------------------------------------------------------------
+
+pub fn extract_pages_markdown_mem(buffer: [u8], pages: Option<Vec<u32>>) -> Result<PagesExtractionResult, PdfError> {
+    let loaded: Result<PdfDoc, PdfError> = load_pdf_mem(buffer)
+    match loaded {
+        .Err(e) => .Err(e),
+        .Ok(doc) => {
+            let detection = detect_from_document(mut doc, DetectionConfig.default())
+            let all = extract_document(mut doc, .None)
+            let quality = analyze_text_quality(all.items)
+            let reasons = detection.ocr_reasons_by_page.clone()
+            merge_reasons(mut reasons, quality.reasons_by_page)
+            let pages_needing_ocr = detection.pages_needing_ocr.clone()
+            for i in 0..quality.pages_needing_ocr.len() {
+                let p = quality.pages_needing_ocr[i]
+                if !contains_page(pages_needing_ocr, p) { pages_needing_ocr.push(p) }
+            }
+            pages_needing_ocr.sort()
+
+            let requested: Vec<u32> = []
+            if pages is .Some(list) {
+                for i in 0..list.len() { requested.push(list[i]) }
+            } else {
+                for p in 0..detection.page_count { requested.push(p) }
+            }
+
+            let page_results: Vec<PageMarkdown> = []
+            for ri in 0..requested.len() {
+                let p0 = requested[ri]
+                let p1 = p0 + 1
+                let page_items: Vec<TextItem> = []
+                let page_rects: Vec<PdfRect> = []
+                let page_lines: Vec<PdfLine> = []
+                for i in 0..all.items.len() {
+                    if all.items[i].page == p1 { page_items.push(all.items[i].clone()) }
+                }
+                for i in 0..all.rects.len() {
+                    if all.rects[i].page == p1 { page_rects.push(all.rects[i].clone()) }
+                }
+                for i in 0..all.lines.len() {
+                    if all.lines[i].page == p1 { page_lines.push(all.lines[i].clone()) }
+                }
+                let md = if page_items.len() > 0 {
+                    to_markdown_from_items_with_rects_and_lines(page_items, MarkdownOptions.default(), page_rects, page_lines, 1)
+                } else { "" }
+                let needs_ocr = contains_page(pages_needing_ocr, p1)
+                let reason: Option<str> = .None
+                for k in 0..reasons.len() {
+                    if reasons[k].page == p1 && reasons[k].reasons.len() > 0 {
+                        reason = .Some(reasons[k].reasons[0].clone())
+                        break
+                    }
+                }
+                if md.trim().len() == 0 && !needs_ocr && detection.pdf_type is .TextBased {
+                    needs_ocr = true
+                }
+                if needs_ocr && reason is .None {
+                    reason = .Some(OCR_REASON_SUSPECTED_GARBLED_TEXT.clone())
+                }
+                page_results.push(PageMarkdown { page: p0, markdown: md, needs_ocr, ocr_reason: reason })
+            }
+            .Ok(PagesExtractionResult {
+                pages: page_results,
+                pages_with_tables: [],
+                pages_with_columns: [],
+                pages_needing_ocr,
+                ocr_reasons_by_page: reasons,
+                is_complex: false,
+            })
+        },
+    }
+}
+
+pub fn extract_pages_markdown(path: str, pages: Option<Vec<u32>>) -> Result<PagesExtractionResult, PdfError> needs { std.sys.Fs } {
+    let bytes = read_file_bytes(path)?
+    extract_pages_markdown_mem(bytes, pages)
+}

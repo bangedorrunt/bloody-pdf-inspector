@@ -1,0 +1,26 @@
+namespace pdf_inspector
+
+test "content_stream: tokenizes basic operators" {
+    let data: Vec<u8> = std.bytes.of_str("BT /F1 12 Tf 72 700 Td (Hello) Tj ET")
+    let ops = tokenize(data)
+    assert ops.len() == 5
+    assert ops[0].operator == "BT"
+    assert ops[1].operator == "Tf"
+    assert ops[3].operator == "Tj"
+    assert ops[4].operator == "ET"
+}
+
+test "content_stream: extracts text from base_encoding fixture" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/base_encoding_without_differences.pdf")?
+        let d = load_pdf_mem(data)?
+        let ex = extract_page(mut d, d.pages[0], 1, false)
+        let all: str = ""
+        for i in 0..ex.items.len() {
+            all.push(ex.items[i].text)
+            all.push("|")
+        }
+        dbg(all)
+        assert ex.items.len() == 4
+    }
+}

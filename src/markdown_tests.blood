@@ -1,0 +1,57 @@
+namespace pdf_inspector
+
+test "markdown: list item detection" {
+    assert is_list_item("- item")
+    assert is_list_item("• item")
+    assert is_list_item("1. item")
+    assert is_list_item("a) item")
+    assert !is_list_item("regular text")
+    assert !is_list_item("2024 report")
+}
+
+test "markdown: list item formatting converts bullets" {
+    assert format_list_item("• item") == "- item"
+    assert format_list_item("1. item") == "1. item"
+}
+
+test "markdown: caption detection" {
+    assert is_caption_line("Figure 1: chart")
+    assert is_caption_line("Table 2. data")
+    assert is_caption_line("Source: annual report")
+    assert !is_caption_line("Table of Contents")
+    assert !is_caption_line("Figure drawing")
+}
+
+test "markdown: dot leaders" {
+    assert has_dot_leaders("Section .... 42")
+    assert has_dot_leaders(". . . . 42")
+    assert !has_dot_leaders("A normal sentence.")
+}
+
+test "markdown: code-like detection" {
+    assert is_code_like("const x = 5;")
+    assert is_code_like("fn main() {")
+    assert !is_code_like("This is regular text.")
+}
+
+test "markdown: header level by ratio without tiers" {
+    let tiers: Vec<f32> = []
+    assert detect_header_level(24.0, 12.0, tiers, false) == .Some(1u64)
+    assert detect_header_level(18.0, 12.0, tiers, false) == .Some(2u64)
+    assert detect_header_level(15.0, 12.0, tiers, false) == .Some(3u64)
+    assert detect_header_level(12.0, 12.0, tiers, false) == .None
+}
+
+test "markdown: clean_markdown trims and ends with newline" {
+    let opts = MarkdownOptions.default()
+    let out = clean_markdown("  hello   world  \n\n\n\nnext  ", opts)
+    assert out.ends_with("\n")
+    assert out.trim() == "hello world \n\nnext"
+}
+
+test "markdown: to_markdown fences code-like lines" {
+    let opts = MarkdownOptions.default()
+    let out = to_markdown("const x = 5;\nplain text", opts)
+    assert out.contains("```")
+    assert out.contains("plain text")
+}

@@ -1,0 +1,1030 @@
+namespace pdf_inspector
+
+pub const MAX_STREAM_BYTES: u64 = 67_108_864
+pub const MAX_PAGE_CONTENT_BYTES: u64 = 67_108_864
+
+/// A loaded PDF document: raw bytes (possibly xref-repaired), pkg/pdf state,
+/// and the page tree.
+pub struct PdfDoc {
+    pub data: Vec<u8>
+    pub doc: pdf.Doc
+    pub pages: Vec<pdf.PageInfo>
+    pub page_count: u32
+}
+
+pub fn map_pdf_error(e: pdf.Error) -> PdfError {
+    match e {
+        .InvalidHeader => .NotAPdf { hint: "invalid PDF file header" },
+        .MissingStartXref | .InvalidXref { .. } | .InvalidTrailer | .InvalidObject { .. }
+        | .InvalidStream { .. } | .ObjectNotFound { .. } | .CycleDetected { .. }
+        | .InvalidPageTree { .. } | .InvalidPageRange { .. } => .InvalidStructure,
+        _ => .Parse { message: pdf.format_pdf_error(e) },
+    }
+}
+
+/// Find the `%PDF-` header within the first 1024 bytes.
+pub fn pdf_header_offset(buffer: [u8]) -> Option<u64> {
+    let lim = std.num.min<u64>(buffer.len(), 1024)
+    let i: u64 = 0
+    while i + 5 <= lim {
+        if buffer[i] == '%' && buffer[i + 1] == 'P' && buffer[i + 2] == 'D'
+            && buffer[i + 3] == 'F' && buffer[i + 4] == '-'
+        {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn detect_file_type_hint(bytes: [u8]) -> str {
+    if bytes.len() == 0 { return "file is empty" }
+    let start: u64 = 0
+    if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { start = 3 }
+    while start < bytes.len() {
+        let b = bytes[start]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { start += 1 } else { break }
+    }
+    let trimmed = bytes[start..]
+    if starts_with_ci(trimmed, b"<!doctype html") || starts_with_ci(trimmed, b"<html")
+        || starts_with_ci(trimmed, b"<head") || starts_with_ci(trimmed, b"<body")
+    {
+        return "file appears to be HTML"
+    }
+    if starts_with_ci(trimmed, b"<?xml") { return "file appears to be XML" }
+    if trimmed.len() > 0 && trimmed[0] == '<' && !(trimmed.len() > 1 && trimmed[1] == '%') {
+        return "file appears to be XML"
+    }
+    if trimmed.len() > 0 && (trimmed[0] == '{' || trimmed[0] == '[') { return "file appears to be JSON" }
+    if bytes.len() >= 4 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 {
+        return "file appears to be a PNG image"
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return "file appears to be a JPEG image"
+    }
+    if bytes.len() >= 4 && bytes[0] == 0x50 && bytes[1] == 0x4B && bytes[2] == 0x03 && bytes[3] == 0x04 {
+        return "file appears to be a ZIP archive (possibly an Office document)"
+    }
+    let sample_len = std.num.min<u64>(bytes.len(), 512)
+    let printable: u64 = 0
+    for i in 0..sample_len {
+        let b = bytes[i]
+        if (b >= 0x20 && b < 0x7F) || b == '\n' || b == '\r' || b == '\t' || b == ' ' { printable += 1 }
+    }
+    if sample_len > 0 && printable * 4 > sample_len * 3 { return "file appears to be plain text" }
+    "file is not a PDF"
+}
+
+priv fn starts_with_ci(haystack: [u8], needle: [u8]) -> bool {
+    if haystack.len() < needle.len() { return false }
+    for i in 0..needle.len() {
+        let a = haystack[i]
+        let b = needle[i]
+        let al = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+        let bl = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if al != bl { return false }
+    }
+    true
+}
+
+pub fn validate_pdf_bytes(buffer: [u8]) -> Result<(), PdfError> {
+    if pdf_header_offset(buffer) is .Some(_) { return .Ok(()) }
+    .Err(.NotAPdf { hint: detect_file_type_hint(buffer) })
+}
+
+/// Scan for an `/Encrypt` entry in trailer or XRef stream dictionaries.
+pub fn has_encrypt_marker(data: [u8]) -> bool {
+    // Scan the last 256 KiB (trailer/xref live at the end).
+    let start = if data.len() > 262_144 { data.len() - 262_144 } else { 0 }
+    let i: u64 = start
+    while i + 8 <= data.len() {
+        if data[i] == '/' && data[i + 1] == 'E' && data[i + 2] == 'n' && data[i + 3] == 'c'
+            && data[i + 4] == 'r' && data[i + 5] == 'y' && data[i + 6] == 'p' && data[i + 7] == 't'
+        {
+            let j = i + 8
+            while j < data.len() && (data[j] == ' ' || data[j] == '\t' || data[j] == '\n' || data[j] == '\r') {
+                j += 1
+            }
+            if j < data.len() {
+                let b = data[j]
+                if (b >= '0' && b <= '9') || b == '/' { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn find_dict_int(chunk: [u8], key: [u8]) -> Option<i64> {
+    let i: u64 = 0
+    while i + 1 + key.len() <= chunk.len() {
+        if chunk[i] == '/' {
+            let ok = true
+            for j in 0..key.len() {
+                if chunk[i + 1 + j] != key[j] { ok = false; break }
+            }
+            if ok {
+                let p = i + 1 + key.len()
+                while p < chunk.len() && (chunk[p] == ' ' || chunk[p] == '\t' || chunk[p] == '\n' || chunk[p] == '\r') { p += 1 }
+                let neg = false
+                if p < chunk.len() && chunk[p] == '-' { neg = true; p += 1 }
+                let start = p
+                let acc: i64 = 0
+                while p < chunk.len() && chunk[p] >= '0' && chunk[p] <= '9' {
+                    acc = acc * 10i64 + (chunk[p] - '0').to_i64()
+                    p += 1
+                }
+                if p > start {
+                    if neg { return .Some(-acc) }
+                    return .Some(acc)
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn inflate_stream_bytes(raw: [u8], limit: u64) -> Option<Vec<u8>> {
+    let opts = std.compress.deflate.Options { max_out: limit, max_blocks: 1_000_000, size_hint: std.num.min<u64>(limit, std.num.max<u64>(raw.len() * 5, 256)) }
+    let zres: Result<Vec<u8>, std.compress.deflate.Error> = try { .Ok(std.compress.deflate.inflate_zlib(raw, opts)?) } catch { e => .Err(e) }
+    match zres {
+        .Ok(v) => .Some(v),
+        .Err(_) => {
+            if raw.len() > 2 && (raw[0] & 0x0Fu8) == 8u8 {
+                let rres: Result<Vec<u8>, std.compress.deflate.Error> = try { .Ok(std.compress.deflate.inflate_raw(raw[2..], limit)?) } catch { e => .Err(e) }
+                match rres {
+                    .Ok(v) => .Some(v),
+                    .Err(_) => .None,
+                }
+            } else { .None }
+        },
+    }
+}
+
+priv fn parse_u64_at(chunk: [u8], p0: u64) -> Option<(u64, u64)> {
+    let p = p0
+    while p < chunk.len() && (chunk[p] == ' ' || chunk[p] == '\t' || chunk[p] == '\n' || chunk[p] == '\r') { p += 1 }
+    let start = p
+    let acc: u64 = 0
+    while p < chunk.len() && chunk[p] >= '0' && chunk[p] <= '9' {
+        acc = acc * 10u64 + (chunk[p] - '0').to_u64()
+        p += 1
+    }
+    if p == start { return .None }
+    .Some((acc, p))
+}
+
+/// Rebuild a classic xref table by scanning for `N G obj` headers.
+pub fn repair_xref(data: [u8]) -> Option<Vec<u8>> {
+    let offsets: Map<u32, u64> = Map.new()
+    let max_num: u32 = 0
+    let root_num: u32 = 0
+    let root_gen: u16 = 0
+    let found_root = false
+    let i: u64 = 0
+    while i < data.len() {
+        // Look for "obj" preceded by "N G " at a token boundary.
+        if data[i] == 'o' && i + 3 <= data.len() && data[i + 1] == 'b' && data[i + 2] == 'j' {
+            // Walk backwards over whitespace, gen digits, whitespace, num digits.
+            let p = i
+            while p > 0 && (data[p - 1] == ' ' || data[p - 1] == '\t' || data[p - 1] == '\n' || data[p - 1] == '\r') { p -= 1 }
+            let gen_end = p
+            while p > 0 && data[p - 1] >= '0' && data[p - 1] <= '9' { p -= 1 }
+            let gen_start = p
+            if gen_start < gen_end {
+                while p > 0 && (data[p - 1] == ' ' || data[p - 1] == '\t' || data[p - 1] == '\n' || data[p - 1] == '\r') { p -= 1 }
+                let num_end = p
+                while p > 0 && data[p - 1] >= '0' && data[p - 1] <= '9' { p -= 1 }
+                let num_start = p
+                if num_start < num_end && (num_start == 0 || data[num_start - 1] == '\n' || data[num_start - 1] == '\r' || data[num_start - 1] == ' ' || data[num_start - 1] == '\t') {
+                    let num = parse_dec_u32(data[num_start..num_end]) ?? 0
+                    if num > 0 && num < 10_000_000u32 {
+                        offsets.insert(num, num_start)
+                        if num > max_num { max_num = num }
+                    }
+                }
+            }
+            i += 3
+            continue
+        }
+        i += 1
+    }
+    if offsets.len() == 0 { return .None }
+    // Expand object streams (compressed objects) into direct objects appended
+    // to the repaired file so a classic xref can address them.
+    let out = std.bytes.Bytes.with_capacity(data.len() + 65536)
+    out.push_bytes(data)
+    let objstm_offsets: Vec<(u32, u64)> = []
+    for num in offsets.keys_view() {
+        let off = offsets.get(num) ?? 0
+        let end = std.num.min<u64>(data.len(), off + 262144)
+        let chunk = data[off..end]
+        if contains_bytes(chunk, b"/ObjStm") {
+            objstm_offsets.push((num, off))
+        }
+    }
+    for oi in 0..objstm_offsets.len() {
+        let off = objstm_offsets[oi].1
+        let end = std.num.min<u64>(data.len(), off + 262144)
+        let chunk = data[off..end]
+        let .Some(n_objs) = find_dict_int(chunk, b"N") else { continue }
+        let .Some(first) = find_dict_int(chunk, b"First") else { continue }
+        let .Some(length) = find_dict_int(chunk, b"Length") else { continue }
+        if n_objs <= 0 || first < 0 || length <= 0 { continue }
+        // Find "stream" keyword after dict.
+        let sp: Option<u64> = .None
+        let k: u64 = 0
+        while k + 6 <= chunk.len() {
+            if chunk[k] == 's' && chunk[k + 1] == 't' && chunk[k + 2] == 'r' && chunk[k + 3] == 'e'
+                && chunk[k + 4] == 'a' && chunk[k + 5] == 'm'
+            {
+                sp = .Some(k + 6)
+                break
+            }
+            k += 1
+        }
+        let .Some(ds0) = sp else { continue }
+        let ds = ds0
+        if ds < chunk.len() && chunk[ds] == '\r' { ds += 1 }
+        if ds < chunk.len() && chunk[ds] == '\n' { ds += 1 }
+        let len_u = length.to_u64()
+        if ds + len_u > chunk.len() { continue }
+        let raw = chunk[ds..(ds + len_u)]
+        let .Some(decoded) = inflate_stream_bytes(raw, MAX_STREAM_BYTES) else { continue }
+        let first_u = first.to_u64()
+        if first_u > decoded.len() { continue }
+        // Parse N pairs (objnum, offset) from the header.
+        let nums: Vec<u64> = []
+        let p: u64 = 0
+        while p < first_u && nums.len() < n_objs.to_u64() * 2u64 {
+            let .Some((v, np)) = parse_u64_at(decoded, p) else { break }
+            nums.push(v)
+            p = np
+        }
+        let count = nums.len() / 2
+        for pi in 0..count {
+            let objnum = nums[pi * 2]
+            let rel = nums[pi * 2 + 1]
+            let body_start = first_u + rel
+            if body_start > decoded.len() { continue }
+            let body_end = decoded.len()
+            if pi + 1 < count {
+                let next_start = first_u + nums[(pi + 1) * 2 + 1]
+                if next_start < body_end && next_start >= body_start { body_end = next_start }
+            }
+            if objnum == 0 || objnum > 10_000_000u64 { continue }
+            let body = decoded[body_start..body_end]
+            let bs: u64 = 0
+            let be: u64 = body.len()
+            while bs < be && (body[bs] == ' ' || body[bs] == '\t' || body[bs] == '\n' || body[bs] == '\r') { bs += 1 }
+            while be > bs && (body[be - 1] == ' ' || body[be - 1] == '\t' || body[be - 1] == '\n' || body[be - 1] == '\r') { be -= 1 }
+            if be <= bs { continue }
+            let trimmed = body[bs..be]
+            let obj_off = out.len()
+            out.push_str("\n")
+            out.push_u64(objnum)
+            out.push_str(" 0 obj\n")
+            out.push_bytes(trimmed)
+            out.push_str("\nendobj\n")
+            offsets.insert(objnum.to_u32(), obj_off)
+            if objnum.to_u32() > max_num { max_num = objnum.to_u32() }
+        }
+    }
+    // Find /Root N G R in the trailer or anywhere.
+    let k: u64 = 0
+    while k + 6 <= data.len() {
+        if data[k] == '/' && data[k + 1] == 'R' && data[k + 2] == 'o' && data[k + 3] == 'o'
+            && data[k + 4] == 't'
+        {
+            let p = k + 5
+            while p < data.len() && (data[p] == ' ' || data[p] == '\t' || data[p] == '\n' || data[p] == '\r') { p += 1 }
+            let ns = p
+            while p < data.len() && data[p] >= '0' && data[p] <= '9' { p += 1 }
+            let ne = p
+            if ne > ns {
+                while p < data.len() && (data[p] == ' ' || data[p] == '\t' || data[p] == '\n' || data[p] == '\r') { p += 1 }
+                let gs = p
+                while p < data.len() && data[p] >= '0' && data[p] <= '9' { p += 1 }
+                let ge = p
+                while p < data.len() && (data[p] == ' ' || data[p] == '\t' || data[p] == '\n' || data[p] == '\r') { p += 1 }
+                if ge > gs && p < data.len() && data[p] == 'R' {
+                    root_num = parse_dec_u32(data[ns..ne]) ?? 0
+                    root_gen = (parse_dec_u32(data[gs..ge]) ?? 0).to_u16()
+                    if root_num > 0 { found_root = true; break }
+                }
+            }
+        }
+        k += 1
+    }
+    if !found_root {
+        // Fall back to a catalog object.
+        for num in offsets.keys_view() {
+            let off = offsets.get(num) ?? 0
+            let end = std.num.min<u64>(data.len(), off + 512)
+            let chunk = data[off..end]
+            if contains_bytes(chunk, b"/Catalog") {
+                root_num = num
+                root_gen = 0
+                found_root = true
+                break
+            }
+        }
+    }
+    if !found_root { return .None }
+    // Find /Info N G R in the trailer or anywhere.
+    let info_num: u32 = 0
+    let info_gen: u16 = 0
+    let found_info = false
+    let ki: u64 = 0
+    while ki + 6 <= data.len() {
+        if data[ki] == '/' && data[ki + 1] == 'I' && data[ki + 2] == 'n' && data[ki + 3] == 'f'
+            && data[ki + 4] == 'o'
+        {
+            let p = ki + 5
+            while p < data.len() && (data[p] == ' ' || data[p] == '\t' || data[p] == '\n' || data[p] == '\r') { p += 1 }
+            let ns = p
+            while p < data.len() && data[p] >= '0' && data[p] <= '9' { p += 1 }
+            let ne = p
+            if ne > ns {
+                while p < data.len() && (data[p] == ' ' || data[p] == '\t' || data[p] == '\n' || data[p] == '\r') { p += 1 }
+                let gs = p
+                while p < data.len() && data[p] >= '0' && data[p] <= '9' { p += 1 }
+                let ge = p
+                while p < data.len() && (data[p] == ' ' || data[p] == '\t' || data[p] == '\n' || data[p] == '\r') { p += 1 }
+                if ge > gs && p < data.len() && data[p] == 'R' {
+                    info_num = parse_dec_u32(data[ns..ne]) ?? 0
+                    info_gen = (parse_dec_u32(data[gs..ge]) ?? 0).to_u16()
+                    if info_num > 0 { found_info = true; break }
+                }
+            }
+        }
+        ki += 1
+    }
+    let size = max_num + 1
+    let xref_off = out.len() + 1
+    out.push_str("\nxref\n0 $size\n")
+    out.push_str("0000000000 65535 f \n")
+    for num in 1..size {
+        if offsets.lookup(num) is .Some(off) {
+            let line = format_offset(off)
+            out.push_str(line)
+            out.push_str(" 00000 n \n")
+        } else {
+            out.push_str("0000000000 65535 f \n")
+        }
+    }
+    if found_info {
+        out.push_str("trailer\n<< /Size $size /Root $root_num $root_gen R /Info $info_num $info_gen R >>\nstartxref\n$xref_off\n%%EOF\n")
+    } else {
+        out.push_str("trailer\n<< /Size $size /Root $root_num $root_gen R >>\nstartxref\n$xref_off\n%%EOF\n")
+    }
+    return .Some(out.into_vec())
+}
+
+priv fn parse_dec_u32(bytes: [u8]) -> Option<u32> {
+    if bytes.len() == 0 { return .None }
+    let acc: u32 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < '0' || b > '9' { return .None }
+        if acc > 400_000_000u32 { return .None }
+        acc = acc * 10u32 + (b - '0').to_u32()
+    }
+    .Some(acc)
+}
+
+priv fn format_offset(off: u64) -> str {
+    let s: str = ""
+    let v = off
+    let buf: Vec<u8> = Vec.filled(10, 48u8)
+    let i: u64 = 10
+    while i > 0 {
+        i -= 1
+        buf[i] = 48u8 + (v % 10u64).to_u8()
+        v = v / 10u64
+    }
+    for i in 0..10 { s.push(std.text.from_scalar(buf[i].to_u32())) }
+    s
+}
+
+pub fn contains_bytes(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 { return true }
+    if haystack.len() < needle.len() { return false }
+    let i: u64 = 0
+    while i + needle.len() <= haystack.len() {
+        let ok = true
+        for j in 0..needle.len() {
+            if haystack[i + j] != needle[j] { ok = false; break }
+        }
+        if ok { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn obj_ref_num_gen(d: PdfDoc, id: pdf.ObjId) -> Option<(u32, u16)> {
+    match pdf.arena_get(d.doc.arena, id) {
+        .Ref { num, gen } => .Some((num, gen)),
+        _ => .None,
+    }
+}
+
+priv fn obj_int_value(d: PdfDoc, id: pdf.ObjId) -> Option<i64> {
+    match pdf.arena_get(d.doc.arena, id) {
+        .Int(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+priv fn obj_name_value(d: PdfDoc, id: pdf.ObjId) -> Option<str> {
+    match pdf.arena_get(d.doc.arena, id) {
+        .Name(sp) => .Some(pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)),
+        _ => .None,
+    }
+}
+
+priv fn collect_pages_walk(
+    mut d: PdfDoc,
+    node_id: pdf.ObjId,
+    node_num: u32,
+    node_gen: u16,
+    inh_media: Option<pdf.ObjId>,
+    inh_crop: Option<pdf.ObjId>,
+    inh_res: Option<pdf.ObjId>,
+    inh_rot: Option<i64>,
+    depth: u64,
+    mut out: Vec<pdf.PageInfo>,
+) {
+    if depth > 64 { return }
+    let .Dict { .. } = pdf.arena_get(d.doc.arena, node_id) else { return }
+    let own_media = dict_get(mut d, node_id, "MediaBox")
+    let own_crop = dict_get(mut d, node_id, "CropBox")
+    let own_res = dict_get(mut d, node_id, "Resources")
+    let own_rot_id = dict_get(mut d, node_id, "Rotate")
+    let media: Option<pdf.ObjId> = if own_media is .Some(m) {
+        let r: pdf.ObjId = pdf.resolve_obj(d.data, mut d.doc, m) ?? m
+        .Some(r)
+    } else { inh_media }
+    let crop: Option<pdf.ObjId> = if own_crop is .Some(c) {
+        let r: pdf.ObjId = pdf.resolve_obj(d.data, mut d.doc, c) ?? c
+        .Some(r)
+    } else { inh_crop }
+    let res: Option<pdf.ObjId> = if own_res is .Some(r) {
+        let r2: pdf.ObjId = pdf.resolve_obj(d.data, mut d.doc, r) ?? r
+        .Some(r2)
+    } else { inh_res }
+    let rot = inh_rot
+    if own_rot_id is .Some(rid) {
+        let r2 = pdf.resolve_obj(d.data, mut d.doc, rid) ?? rid
+        if obj_int_value(d, r2) is .Some(v) { rot = .Some(v) }
+    }
+    let type_id = dict_get(mut d, node_id, "Type")
+    let is_pages = false
+    let is_page = false
+    if type_id is .Some(tid) {
+        let t2 = pdf.resolve_obj(d.data, mut d.doc, tid) ?? tid
+        if obj_name_value(d, t2) is .Some(name) {
+            if name == "Pages" { is_pages = true }
+            if name == "Page" { is_page = true }
+        }
+    }
+    if is_pages {
+        if dict_get_array(mut d, node_id, "Kids") is .Some(kids) {
+            for i in 0..kids.len() {
+                let kid = kids[i]
+                let .Some((num, gen)) = obj_ref_num_gen(d, kid) else { continue }
+                let child_res: Result<pdf.ObjId, pdf.Error> = try { .Ok(pdf.get_obj(d.data, mut d.doc, num)?) } catch { _ => .Err(.ObjectNotFound { obj_num: num.to_u64() }) }
+                match child_res {
+                    .Ok(child) => collect_pages_walk(mut d, child, num, gen, media, crop, res, rot, depth + 1, mut out),
+                    .Err(_) => {},
+                }
+            }
+        }
+    } else if is_page {
+        out.push(pdf.PageInfo {
+            obj_num: node_num,
+            gen: node_gen,
+            has_mediabox: own_media.is_some(),
+            has_cropbox: own_crop.is_some(),
+            has_resources: own_res.is_some(),
+            has_rotate: own_rot_id.is_some(),
+            inh_mediabox: media,
+            inh_cropbox: crop,
+            inh_resources: res,
+            inh_rotate: rot,
+        })
+    }
+}
+
+pub fn collect_pages_lenient(mut d: PdfDoc) -> Vec<pdf.PageInfo> {
+    let out: Vec<pdf.PageInfo> = []
+    let .Some((root_num, _root_gen)) = d.doc.root_ref else { return out }
+    let root_res: Result<pdf.ObjId, pdf.Error> = try { .Ok(pdf.get_obj(d.data, mut d.doc, root_num)?) } catch { _ => .Err(.ObjectNotFound { obj_num: root_num.to_u64() }) }
+    let .Ok(catalog) = root_res else { return out }
+    let .Some(pages_ref) = dict_get(mut d, catalog, "Pages") else { return out }
+    let pages_id = pdf.resolve_obj(d.data, mut d.doc, pages_ref) ?? pages_ref
+    collect_pages_walk(mut d, pages_id, 0u32, 0u16, .None, .None, .None, .None, 0, mut out)
+    out
+}
+
+/// Load a PDF from memory: validate, detect encryption, parse (with xref
+/// repair fallback), and collect pages.
+pub fn load_pdf_mem(buffer: [u8]) -> Result<PdfDoc, PdfError> {
+    validate_pdf_bytes(buffer)?
+    let off = pdf_header_offset(buffer) ?? 0
+    let data: Vec<u8> = if off > 0 { buffer[off..].to_vec() } else { buffer.to_vec() }
+    if has_encrypt_marker(data) {
+        return .Err(.Encrypted)
+    }
+    let parsed: Result<pdf.Doc, PdfError> = try { .Ok(pdf.parse_doc(data)?) } catch { e => .Err(map_pdf_error(e)) }
+    let doc: pdf.Doc = match parsed {
+        .Ok(d) => d,
+        .Err(e) => {
+            if e is .InvalidStructure {
+                let .Some(repaired) = repair_xref(data) else { return .Err(e) }
+                let d2 = pdf.parse_doc(repaired) catch { e2 => return .Err(map_pdf_error(e2)) }
+                let tmp = PdfDoc { data: repaired.clone(), doc: d2, pages: [], page_count: 0 }
+                let pages2 = collect_pages_lenient(mut tmp)
+                let d2 = tmp.doc
+                let pc = pages2.len().to_u32()
+                return .Ok(PdfDoc { data: repaired, doc: d2, pages: pages2, page_count: pc })
+            }
+            return .Err(e)
+        },
+    }
+    let tmp = PdfDoc { data: data.clone(), doc, pages: [], page_count: 0 }
+    let pages = collect_pages_lenient(mut tmp)
+    let doc = tmp.doc
+    let pc = pages.len().to_u32()
+    .Ok(PdfDoc { data, doc, pages, page_count: pc })
+}
+
+// ---------------------------------------------------------------------------
+// Object helpers
+// ---------------------------------------------------------------------------
+
+pub fn resolve_id(d: PdfDoc, id: pdf.ObjId) -> Result<pdf.ObjId, PdfError> {
+    // Caller passes a copy of the doc; resolution may populate caches, so
+    // this helper is only used where the caller already has a mutable doc.
+    return .Ok(id)
+}
+
+pub fn obj_is_null(d: PdfDoc, id: pdf.ObjId) -> bool {
+    pdf.arena_get(d.doc.arena, id) is .Null
+}
+
+pub fn obj_int(mut d: PdfDoc, id: pdf.ObjId) -> Option<i64> {
+    let rid = pdf.resolve_obj(d.data, mut d.doc, id) ?? id
+    match pdf.arena_get(d.doc.arena, rid) {
+        .Int(v) => .Some(v),
+        .Real(sp) => {
+            let s = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+            let f = std.num.parse_f64(s) catch { std.Malformed { .. } => return .None }
+            return .Some(f.to_i64())
+        },
+        _ => .None,
+    }
+}
+
+pub fn obj_f32(mut d: PdfDoc, id: pdf.ObjId) -> Option<f32> {
+    let rid = pdf.resolve_obj(d.data, mut d.doc, id) ?? id
+    match pdf.arena_get(d.doc.arena, rid) {
+        .Int(v) => .Some(v.to_f32()),
+        .Real(sp) => {
+            let s = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+            let f = std.num.parse_f64(s) catch { std.Malformed { .. } => return .None }
+            return .Some(f.to_f32())
+        },
+        _ => .None,
+    }
+}
+
+pub fn obj_name(mut d: PdfDoc, id: pdf.ObjId) -> Option<str> {
+    let rid = pdf.resolve_obj(d.data, mut d.doc, id) ?? id
+    match pdf.arena_get(d.doc.arena, rid) {
+        .Name(sp) => .Some(pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)),
+        _ => .None,
+    }
+}
+
+pub fn obj_str_bytes(mut d: PdfDoc, id: pdf.ObjId) -> Option<Vec<u8>> {
+    let rid = pdf.resolve_obj(d.data, mut d.doc, id) ?? id
+    match pdf.arena_get(d.doc.arena, rid) {
+        .Str(sp) => {
+            let out = std.bytes.Bytes.with_capacity(sp.len)
+            pdf.push_span(mut out, d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+            return .Some(out.into_vec())
+        },
+        _ => .None,
+    }
+}
+
+pub fn obj_array_items(mut d: PdfDoc, id: pdf.ObjId) -> Option<Vec<pdf.ObjId>> {
+    let rid = pdf.resolve_obj(d.data, mut d.doc, id) ?? id
+    match pdf.arena_get(d.doc.arena, rid) {
+        .Array { start, len } => {
+            let items = d.doc.arena.items.view_of()
+            let s = start.to_u64()
+            let n = len.to_u64()
+            if s > items.len() || n > items.len() - s { return .None }
+            let out: Vec<pdf.ObjId> = Vec.with_capacity(n)
+            for i in 0..n { out.push(items[s + i]) }
+            return .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+pub fn dict_get(mut d: PdfDoc, dict_id: pdf.ObjId, key: str) -> Option<pdf.ObjId> {
+    let rid = pdf.resolve_obj(d.data, mut d.doc, dict_id) ?? dict_id
+    pdf.dict_get(d.data, d.doc.arena, d.doc.objstm_pool.view_of(), rid, key)
+}
+
+pub fn dict_get_name(mut d: PdfDoc, dict_id: pdf.ObjId, key: str) -> Option<str> {
+    let .Some(id) = dict_get(mut d, dict_id, key) else { return .None }
+    obj_name(mut d, id)
+}
+
+pub fn dict_get_int(mut d: PdfDoc, dict_id: pdf.ObjId, key: str) -> Option<i64> {
+    let .Some(id) = dict_get(mut d, dict_id, key) else { return .None }
+    obj_int(mut d, id)
+}
+
+pub fn dict_get_f32(mut d: PdfDoc, dict_id: pdf.ObjId, key: str) -> Option<f32> {
+    let .Some(id) = dict_get(mut d, dict_id, key) else { return .None }
+    obj_f32(mut d, id)
+}
+
+pub fn dict_get_str_bytes(mut d: PdfDoc, dict_id: pdf.ObjId, key: str) -> Option<Vec<u8>> {
+    let .Some(id) = dict_get(mut d, dict_id, key) else { return .None }
+    obj_str_bytes(mut d, id)
+}
+
+pub fn dict_get_array(mut d: PdfDoc, dict_id: pdf.ObjId, key: str) -> Option<Vec<pdf.ObjId>> {
+    let .Some(id) = dict_get(mut d, dict_id, key) else { return .None }
+    obj_array_items(mut d, id)
+}
+
+pub fn dict_get_dict(mut d: PdfDoc, dict_id: pdf.ObjId, key: str) -> Option<pdf.ObjId> {
+    let .Some(id) = dict_get(mut d, dict_id, key) else { return .None }
+    let rid = pdf.resolve_obj(d.data, mut d.doc, id) ?? id
+    match pdf.arena_get(d.doc.arena, rid) {
+        .Dict { .. } => .Some(rid),
+        .Stream { dict, .. } => .Some(dict),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stream decoding (Flate, ASCIIHex, ASCII85, LZW, RunLength + predictors)
+// ---------------------------------------------------------------------------
+
+pub fn stream_bytes(mut d: PdfDoc, stream_id: pdf.ObjId) -> Result<Vec<u8>, PdfError> {
+    let rid = pdf.resolve_obj(d.data, mut d.doc, stream_id) ?? stream_id
+    match pdf.arena_get(d.doc.arena, rid) {
+        .Stream { dict, data_src, data_start, data_len } => {
+            if !(data_src is .Main) { return .Err(.InvalidStructure) }
+            if data_start > d.data.len() || data_len > d.data.len() - data_start {
+                return .Err(.InvalidStructure)
+            }
+            let raw = d.data[data_start..(data_start + data_len)]
+            let out = decode_stream_dict(mut d, dict, raw, MAX_STREAM_BYTES)?
+            return .Ok(out)
+        },
+        _ => .Err(.InvalidStructure),
+    }
+}
+
+pub fn decode_stream_dict(mut d: PdfDoc, dict_id: pdf.ObjId, raw: [u8], limit: u64) -> Result<Vec<u8>, PdfError> {
+    let .Some(fid) = dict_get(mut d, dict_id, "Filter") else {
+        if raw.len() > limit { return .Err(.Parse { message: "stream exceeds limit" }) }
+        return .Ok(raw.to_vec())
+    }
+    let filters: Vec<str> = []
+    let rid = pdf.resolve_obj(d.data, mut d.doc, fid) ?? fid
+    match pdf.arena_get(d.doc.arena, rid) {
+        .Name(sp) => {
+            filters.push(pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp))
+        },
+        .Array { start, len } => {
+            let items: Vec<pdf.ObjId> = Vec.with_capacity(len.to_u64())
+            {
+                let view = d.doc.arena.items.view_of()
+                for i in 0..len.to_u64() { items.push(view[start.to_u64() + i]) }
+            }
+            for i in 0..len.to_u64() {
+                let item = items[i]
+                let r2 = pdf.resolve_obj(d.data, mut d.doc, item) ?? item
+                if pdf.arena_get(d.doc.arena, r2) is .Name(sp) {
+                    filters.push(pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp))
+                }
+            }
+        },
+        _ => return .Err(.Parse { message: "invalid /Filter entry" }),
+    }
+    let parms_id: Option<pdf.ObjId> = dict_get(mut d, dict_id, "DecodeParms")
+    let cur: Vec<u8> = raw.to_vec()
+    for fi in 0..filters.len() {
+        let fname = filters[fi]
+        let parm = filter_parm(mut d, parms_id, fi)
+        cur = apply_filter(mut d, fname, parm, cur.view_of(), limit)?
+    }
+    return .Ok(cur)
+}
+
+priv fn filter_parm(mut d: PdfDoc, parms_id: Option<pdf.ObjId>, idx: u64) -> Option<pdf.ObjId> {
+    let .Some(pid) = parms_id else { return .None }
+    let rid = pdf.resolve_obj(d.data, mut d.doc, pid) ?? pid
+    match pdf.arena_get(d.doc.arena, rid) {
+        .Array { start, len } => {
+            if idx < len.to_u64() {
+                let item = d.doc.arena.items[start.to_u64() + idx]
+                let r2 = pdf.resolve_obj(d.data, mut d.doc, item) ?? item
+                if pdf.arena_get(d.doc.arena, r2) is .Dict { .. } { return .Some(r2) }
+            }
+            return .None
+        },
+        .Dict { .. } => if idx == 0 { .Some(rid) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn apply_filter(mut d: PdfDoc, name: str, parm: Option<pdf.ObjId>, raw: [u8], limit: u64) -> Result<Vec<u8>, PdfError> {
+    if name == "FlateDecode" || name == "Fl" {
+        let opts = std.compress.deflate.Options {
+            max_out: limit,
+            max_blocks: 1_000_000,
+            size_hint: std.num.min<u64>(limit, std.num.max<u64>(raw.len() * 5, 256)),
+        }
+        let zres: Result<Vec<u8>, std.compress.deflate.Error> = try { .Ok(std.compress.deflate.inflate_zlib(raw, opts)?) } catch { e => .Err(e) }
+        let inflated: Vec<u8> = match zres {
+            .Ok(v) => v,
+            .Err(_) => {
+                if raw.len() > 2 && (raw[0] & 0x0Fu8) == 8u8 {
+                    let rres: Result<Vec<u8>, std.compress.deflate.Error> = try { .Ok(std.compress.deflate.inflate_raw(raw[2..], limit)?) } catch { e => .Err(e) }
+                    match rres {
+                        .Ok(v) => v,
+                        .Err(e) => return .Err(.Parse { message: "FlateDecode: $e" }),
+                    }
+                } else {
+                    return .Err(.Parse { message: "FlateDecode: malformed stream" })
+                }
+            },
+        }
+        return apply_predictor(mut d, parm, move inflated, limit)
+    }
+    if name == "ASCIIHexDecode" || name == "AHx" {
+        let out: Vec<u8> = []
+        let i: u64 = 0
+        let hi: Option<u8> = .None
+        while i < raw.len() {
+            let b = raw[i]
+            if b == '>' { break }
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' { i += 1; continue }
+            let .Some(v) = hex_value(b) else { return .Err(.Parse { message: "invalid ASCIIHex" }) }
+            if hi is .Some(h) {
+                out.push(h * 16u8 + v.to_u8())
+                hi = .None
+            } else {
+                hi = .Some(v.to_u8())
+            }
+            i += 1
+        }
+        if hi is .Some(h) { out.push(h * 16u8) }
+        return .Ok(out)
+    }
+    if name == "ASCII85Decode" || name == "A85" {
+        return .Ok(decode_ascii85(raw, limit))
+    }
+    if name == "LZWDecode" || name == "LZW" {
+        let early = if parm is .Some(pid) { dict_get_int(mut d, pid, "EarlyChange") ?? 1 } else { 1 }
+        let out = decode_lzw(raw, early != 0, limit)
+        return apply_predictor(mut d, parm, move out, limit)
+    }
+    if name == "RunLengthDecode" || name == "RL" {
+        return .Ok(decode_run_length(raw, limit))
+    }
+    if name == "DCTDecode" || name == "DCT" || name == "JPXDecode" || name == "CCITTFaxDecode" || name == "JBIG2Decode" {
+        return .Ok(raw.to_vec())
+    }
+    return .Err(.Parse { message: "unsupported stream filter /$name" })
+}
+
+priv fn decode_ascii85(raw: [u8], limit: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let group: [u32; 5] = [0, 0, 0, 0, 0]
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        i += 1
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0C || b == 0 { continue }
+        if b == '~' { break }
+        if b == 'z' && n == 0 {
+            for _ in 0..4 { if out.len() < limit { out.push(0u8) } }
+            continue
+        }
+        if b < 33 || b > 117 { continue }
+        group[n] = (b - 33).to_u32()
+        n += 1
+        if n == 5 {
+            let v: u64 = 0
+            for k in 0..5 { v = v * 85u64 + group[k].to_u64() }
+            let bytes: [u8; 4] = [(v >> 24u64).to_u8(), (v >> 16u64).to_u8(), (v >> 8u64).to_u8(), v.to_u8()]
+            for k in 0..4 { if out.len() < limit { out.push(bytes[k]) } }
+            n = 0
+        }
+    }
+    if n > 1 {
+        let v: u64 = 0
+        for k in 0..5 {
+            let d = if k < n { group[k].to_u64() } else { 84u64 }
+            v = v * 85u64 + d
+        }
+        let bytes: [u8; 4] = [(v >> 24u64).to_u8(), (v >> 16u64).to_u8(), (v >> 8u64).to_u8(), v.to_u8()]
+        for k in 0..(n - 1) { if out.len() < limit { out.push(bytes[k]) } }
+    }
+    out
+}
+
+priv fn decode_run_length(raw: [u8], limit: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        let len = raw[i]
+        i += 1
+        if len == 128u8 { break }
+        if len < 128u8 {
+            let count = len.to_u64() + 1
+            for _ in 0..count {
+                if i < raw.len() && out.len() < limit { out.push(raw[i]); i += 1 } else { break }
+            }
+        } else {
+            if i < raw.len() {
+                let b = raw[i]
+                i += 1
+                let count = 257u64 - len.to_u64()
+                for _ in 0..count { if out.len() < limit { out.push(b) } }
+            }
+        }
+    }
+    out
+}
+
+priv fn decode_lzw(raw: [u8], early_change: bool, limit: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // Dictionary as prefix/suffix arrays.
+    let prefix: Vec<u16> = Vec.with_capacity(4096)
+    let suffix: Vec<u8> = Vec.with_capacity(4096)
+    let first: Vec<u8> = Vec.with_capacity(4096)
+    let lengths: Vec<u16> = Vec.with_capacity(4096)
+    for i in 0..256u16 {
+        prefix.push(0xFFFFu16)
+        suffix.push(i.to_u8())
+        first.push(i.to_u8())
+        lengths.push(1u16)
+    }
+    let next_code: u16 = 258
+    let code_size: u8 = 9
+    let bit_pos: u64 = 0
+    let prev_code: Option<u16> = .None
+    let stack: Vec<u8> = Vec.with_capacity(4096)
+    while bit_pos + code_size.to_u64() <= raw.len() * 8u64 {
+        let code: u32 = 0
+        for _ in 0..code_size {
+            let byte_idx = bit_pos / 8u64
+            let bit_idx = 7u64 - (bit_pos % 8u64)
+            let bit = (raw[byte_idx] >> bit_idx.to_u8()) & 1u8
+            code = (code << 1u32) | bit.to_u32()
+            bit_pos += 1
+        }
+        let c = code.to_u16()
+        if c == 256u16 {
+            next_code = 258
+            code_size = 9
+            prev_code = .None
+            continue
+        }
+        if c == 257u16 { break }
+        stack.clear()
+        if prev_code is .None {
+            if c.to_u64() >= 256u64 { break }
+            if out.len() < limit { out.push(c.to_u8()) }
+            prev_code = .Some(c)
+            continue
+        }
+        let prev = prev_code ?? 0
+        let cur_code = c
+        if cur_code.to_u64() >= next_code.to_u64() {
+            // KwKwK case
+            let p = prev
+            while prefix[p.to_u64()] != 0xFFFFu16 {
+                stack.push(suffix[p.to_u64()])
+                p = prefix[p.to_u64()]
+            }
+            stack.push(first[prev.to_u64()])
+            cur_code = prev
+        }
+        let p = cur_code
+        while prefix[p.to_u64()] != 0xFFFFu16 {
+            stack.push(suffix[p.to_u64()])
+            p = prefix[p.to_u64()]
+        }
+        stack.push(first[cur_code.to_u64()])
+        let first_char = first[cur_code.to_u64()]
+        let k = stack.len()
+        while k > 0 {
+            k -= 1
+            if out.len() < limit { out.push(stack[k]) }
+        }
+        if next_code.to_u64() < 4096u64 {
+            prefix.push(prev)
+            suffix.push(first_char)
+            first.push(first[prev.to_u64()])
+            lengths.push(lengths[prev.to_u64()] + 1u16)
+            next_code += 1
+            let threshold: u16 = if early_change { next_code + 1 } else { next_code }
+            if threshold == 512u16 { code_size = 10 }
+            else if threshold == 1024u16 { code_size = 11 }
+            else if threshold == 2048u16 { code_size = 12 }
+        }
+        prev_code = .Some(c)
+    }
+    out
+}
+
+priv fn apply_predictor(mut d: PdfDoc, parm: Option<pdf.ObjId>, move data: Vec<u8>, limit: u64) -> Result<Vec<u8>, PdfError> {
+    let .Some(pid) = parm else { return .Ok(data) }
+    let pred = dict_get_int(mut d, pid, "Predictor") ?? 1
+    if pred <= 1 { return .Ok(data) }
+    let colors = dict_get_int(mut d, pid, "Colors") ?? 1
+    let bpc = dict_get_int(mut d, pid, "BitsPerComponent") ?? 8
+    let columns = dict_get_int(mut d, pid, "Columns") ?? 1
+    if colors <= 0 || colors > 16 || columns <= 0 || columns > 1_000_000 {
+        return .Err(.Parse { message: "invalid predictor geometry" })
+    }
+    let bpp = ((colors * bpc + 7) / 8).to_u64()
+    let row_bytes = ((columns * colors * bpc + 7) / 8).to_u64()
+    if row_bytes == 0 || row_bytes > 16_777_216u64 {
+        return .Err(.Parse { message: "invalid predictor row width" })
+    }
+    if pred == 2 {
+        if bpc != 8 || data.len() % row_bytes != 0 {
+            return .Err(.Parse { message: "unsupported TIFF predictor layout" })
+        }
+        let rows = data.len() / row_bytes
+        let out: Vec<u8> = Vec.filled(data.len(), 0u8)
+        for r in 0..rows {
+            let base = r * row_bytes
+            for c in 0..row_bytes {
+                let src = data[base + c]
+                let left: u8 = if c >= bpp { out[base + c - bpp] } else { 0u8 }
+                out[base + c] = src + left
+            }
+        }
+        return .Ok(out)
+    }
+    if pred >= 10 && pred <= 15 {
+        let stride = row_bytes + 1
+        if data.len() % stride != 0 {
+            return .Err(.Parse { message: "truncated PNG predictor stream" })
+        }
+        let rows = data.len() / stride
+        let out: Vec<u8> = Vec.filled(rows * row_bytes, 0u8)
+        for r in 0..rows {
+            let sb = r * stride
+            let db = r * row_bytes
+            let filter = data[sb]
+            for c in 0..row_bytes {
+                let raw = data[sb + 1 + c]
+                let left: u8 = if c >= bpp { out[db + c - bpp] } else { 0u8 }
+                let up: u8 = if r > 0 { out[db - row_bytes + c] } else { 0u8 }
+                let up_left: u8 = if r > 0 && c >= bpp { out[db - row_bytes + c - bpp] } else { 0u8 }
+                let val: u8 = match filter {
+                    0u8 => raw,
+                    1u8 => raw + left,
+                    2u8 => raw + up,
+                    3u8 => raw + ((left.to_u32() + up.to_u32()) / 2u32).to_u8(),
+                    4u8 => raw + paeth(left, up, up_left),
+                    _ => raw,
+                }
+                out[db + c] = val
+            }
+        }
+        if out.len() > limit { return .Err(.Parse { message: "stream exceeds limit" }) }
+        return .Ok(out)
+    }
+    return .Err(.Parse { message: "unsupported predictor $pred" })
+}
+
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = (p - ai).abs()
+    let pb = (p - bi).abs()
+    let pc = (p - ci).abs()
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}

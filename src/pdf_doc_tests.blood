@@ -1,0 +1,32 @@
+namespace pdf_inspector
+
+test "pdf_doc: loads a simple fixture and counts pages" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/base_encoding_without_differences.pdf")?
+        let d = load_pdf_mem(data)?
+        assert d.page_count == 1
+        assert d.pages.len() == 1
+    }
+}
+
+test "pdf_doc: rejects non-PDF bytes" {
+    let data: Vec<u8> = std.bytes.of_str("hello world")
+    let r = load_pdf_mem(data)
+    assert r is .Err(.NotAPdf { .. })
+}
+
+test "pdf_doc: detects encrypted fixture" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/encrypted-secret123.pdf")?
+        let r = load_pdf_mem(data)
+        assert r is .Err(.Encrypted)
+    }
+}
+
+test "pdf_doc: repairs broken startxref fixture" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/broken_startxref_pointer.pdf")?
+        let d = load_pdf_mem(data)?
+        assert d.page_count == 1
+    }
+}
