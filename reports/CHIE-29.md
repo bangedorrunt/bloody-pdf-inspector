@@ -75,7 +75,7 @@ comparison only.
 ## PR
 
 No PR; pushed directly to `main` of `bangedorrunt/bloodypdfinspector` (new
-public repo). Commit: see `git log -1` / report commit in repo.
+public repo). Code commit: `55861a7` (`55861a7` on `main`).
 
 ## Needs
 
