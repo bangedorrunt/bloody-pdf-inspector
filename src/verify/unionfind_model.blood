@@ -1,0 +1,426 @@
+namespace pdf_inspector.verify.unionfind_model
+
+/// Abstract union-find over up to four elements, matching the real
+/// `pdf_inspector.UnionFind` union-by-rank and path-compression protocol.
+@derive(Eq, Ord, Hash, Copy, std.Show)
+pub struct UfState {
+    pub n: u8
+    pub parent: [u8; 4]
+    pub rank: [u8; 4]
+    pub size: [u8; 4]
+    pub last_arg: u8
+    pub last_other: u8
+    pub last_find: u8
+    pub last_size: u8
+    pub last_merged: bool
+    pub last_op: u8
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum UfAct {
+    New { n: u8 }
+    Union { a: u8, b: u8 }
+    Find { a: u8 }
+    Size { a: u8 }
+}
+
+/// `bug` 0 honest; 1 union is a no-op; 2 find returns the argument;
+/// 3 component_size always returns 1.
+@derive(Copy)
+pub struct UfModel {
+    pub bug: u8,
+}
+
+priv fn initial_state() -> UfState {
+    UfState {
+        n: 0u8, parent: [0u8, 0u8, 0u8, 0u8], rank: [0u8, 0u8, 0u8, 0u8],
+        size: [0u8, 0u8, 0u8, 0u8], last_arg: 0u8, last_other: 0u8, last_find: 0u8,
+        last_size: 0u8, last_merged: false, last_op: 0u8,
+    }
+}
+
+priv fn action_name(a: UfAct) -> str {
+    match a {
+        UfAct.New { n } => "new ${n}",
+        UfAct.Union { a, b } => "union ${a} ${b}",
+        UfAct.Find { a } => "find ${a}",
+        UfAct.Size { a } => "size ${a}",
+    }
+}
+
+impl verify.Named<UfAct> for UfModel {
+    fn action_name(_m: Self, a: UfAct) -> str { action_name(a) }
+}
+
+priv fn uf_find_state(mut s: UfState, x: u8) -> (UfState, u8) {
+    let root = x
+    while s.parent[root] != root { root = s.parent[root] }
+    let cur = x
+    while s.parent[cur] != cur {
+        let next = s.parent[cur]
+        s.parent[cur] = root
+        cur = next
+    }
+    (s, root)
+}
+
+priv fn model_step(m: UfModel, s: UfState, a: UfAct) -> Option<UfState> {
+    match a {
+        UfAct.New { n } => {
+            if n > 4u8 { return .None }
+            let out = s
+            out.n = n
+            for i in 0..4u8 {
+                if i < n {
+                    out.parent[i.to_u64()] = i
+                    out.rank[i.to_u64()] = 0u8
+                    out.size[i.to_u64()] = 1u8
+                } else {
+                    out.parent[i.to_u64()] = 0u8
+                    out.rank[i.to_u64()] = 0u8
+                    out.size[i.to_u64()] = 0u8
+                }
+            }
+            out.last_arg = 0u8
+            out.last_other = 0u8
+            out.last_find = 0u8
+            out.last_size = 0u8
+            out.last_merged = false
+            out.last_op = 0u8
+            .Some(out)
+        },
+        UfAct.Union { a, b } => {
+            if s.n == 0u8 || a >= s.n || b >= s.n { return .None }
+            let out = s
+            if m.bug == 1u8 {
+                out.last_arg = a
+                out.last_other = b
+                out.last_merged = true
+                out.last_op = 3u8
+                return .Some(out)
+            }
+            let (s1, ra) = uf_find_state(mut out, a)
+            let (s2, rb) = uf_find_state(mut s1, b)
+            s2.last_arg = a
+            s2.last_other = b
+            s2.last_merged = ra != rb
+            s2.last_op = 3u8
+            if ra == rb { return .Some(s2) }
+            let new_size = s2.size[ra.to_u64()] + s2.size[rb.to_u64()]
+            if s2.rank[ra.to_u64()] < s2.rank[rb.to_u64()] {
+                s2.parent[ra.to_u64()] = rb
+                s2.size[rb.to_u64()] = new_size
+            } else if s2.rank[ra.to_u64()] > s2.rank[rb.to_u64()] {
+                s2.parent[rb.to_u64()] = ra
+                s2.size[ra.to_u64()] = new_size
+            } else {
+                s2.parent[rb.to_u64()] = ra
+                s2.size[ra.to_u64()] = new_size
+                s2.rank[ra.to_u64()] = s2.rank[ra.to_u64()] + 1u8
+            }
+            .Some(s2)
+        },
+        UfAct.Find { a } => {
+            if s.n == 0u8 || a >= s.n { return .None }
+            let out = s
+            let (s1, root) = uf_find_state(mut out, a)
+            s1.last_arg = a
+            s1.last_find = if m.bug == 2u8 { a } else { root }
+            s1.last_op = 1u8
+            .Some(s1)
+        },
+        UfAct.Size { a } => {
+            if s.n == 0u8 || a >= s.n { return .None }
+            let out = s
+            let (s1, root) = uf_find_state(mut out, a)
+            s1.last_arg = a
+            s1.last_size = if m.bug == 3u8 { 1u8 } else { s1.size[root.to_u64()] }
+            s1.last_op = 2u8
+            .Some(s1)
+        },
+    }
+}
+
+priv fn root_of(s: UfState, x: u8) -> u8 {
+    let root = x
+    let steps: u64 = 0
+    while s.parent[root.to_u64()] != root && steps <= 4u64 {
+        root = s.parent[root.to_u64()]
+        steps += 1u64
+    }
+    root
+}
+
+priv fn model_check(s: UfState, mut broken: Vec<verify.FailureId>) {
+    if s.n > 4u8 {
+        broken.push(verify.FailureId.invariant("n-range", verify.FailureKind.Custom("bad-n")))
+    }
+    for i in 0..4u8 {
+        let idx = i.to_u64()
+        if i < s.n {
+            if s.parent[idx] >= s.n {
+                broken.push(verify.FailureId.invariant("parent-in-range", verify.FailureKind.Custom("bad-parent")))
+            }
+            if s.size[idx] == 0u8 {
+                broken.push(verify.FailureId.invariant("size-positive", verify.FailureKind.Custom("zero-size")))
+            }
+            let root = root_of(s, i)
+            if s.parent[root.to_u64()] != root {
+                broken.push(verify.FailureId.invariant("acyclic", verify.FailureKind.Custom("cycle")))
+            }
+            if s.rank[idx] > 3u8 {
+                broken.push(verify.FailureId.invariant("rank-bounded", verify.FailureKind.Custom("bad-rank")))
+            }
+        } else {
+            if s.parent[idx] != 0u8 || s.rank[idx] != 0u8 || s.size[idx] != 0u8 {
+                broken.push(verify.FailureId.invariant("inactive-clean", verify.FailureKind.Custom("stale-inactive")))
+            }
+        }
+    }
+    // Component sizes equal the number of elements whose root is that root.
+    for i in 0..s.n {
+        let root = root_of(s, i)
+        if root == i {
+            let count: u8 = 0u8
+            for j in 0..s.n {
+                if root_of(s, j) == i { count += 1u8 }
+            }
+            if s.size[i.to_u64()] != count {
+                broken.push(verify.FailureId.invariant("size-matches-component", verify.FailureKind.Custom("wrong-size")))
+            }
+        }
+    }
+    if s.last_op == 1u8 {
+        if s.last_arg >= s.n || s.last_find != root_of(s, s.last_arg) {
+            broken.push(verify.FailureId.invariant("find-returns-root", verify.FailureKind.Custom("wrong-find")))
+        }
+    }
+    if s.last_op == 2u8 {
+        if s.last_arg >= s.n {
+            broken.push(verify.FailureId.invariant("size-returns-component", verify.FailureKind.Custom("wrong-size")))
+        } else {
+            let root = root_of(s, s.last_arg)
+            if s.last_size != s.size[root.to_u64()] {
+                broken.push(verify.FailureId.invariant("size-returns-component", verify.FailureKind.Custom("wrong-size")))
+            }
+        }
+    }
+    if s.last_op == 3u8 {
+        if s.last_arg >= s.n || s.last_other >= s.n {
+            broken.push(verify.FailureId.invariant("union-merges-components", verify.FailureKind.Custom("wrong-union")))
+        } else if s.last_merged && root_of(s, s.last_arg) != root_of(s, s.last_other) {
+            broken.push(verify.FailureId.invariant("union-merges-components", verify.FailureKind.Custom("wrong-union")))
+        } else if !s.last_merged && root_of(s, s.last_arg) != root_of(s, s.last_other) {
+            broken.push(verify.FailureId.invariant("union-merges-components", verify.FailureKind.Custom("wrong-union")))
+        }
+    }
+}
+
+impl verify.Model<UfState, UfAct> for UfModel {
+    fn init(_m: Self, mut out: Vec<UfState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(_m: Self, s: UfState, mut out: Vec<UfAct>) {
+        if s.n == 0u8 {
+            for n in 1..=4u8 { out.push(UfAct.New { n }) }
+        } else {
+            for a in 0..s.n {
+                out.push(UfAct.Find { a })
+                out.push(UfAct.Size { a })
+                for b in 0..s.n {
+                    out.push(UfAct.Union { a, b })
+                }
+            }
+        }
+    }
+
+    fn step(m: Self, s: UfState, a: UfAct) -> Option<UfState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: UfState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conformance SUT over the real UnionFind
+// ---------------------------------------------------------------------------
+
+pub struct UfSut {
+    pub uf: pdf_inspector.UnionFind,
+    pub n: u8,
+    pub last_arg: u8,
+    pub last_other: u8,
+    pub last_find: u8,
+    pub last_size: u8,
+    pub last_merged: bool,
+    pub last_op: u8,
+}
+
+priv fn new_sut() -> UfSut {
+    UfSut {
+        uf: pdf_inspector.UnionFind.new(0u64),
+        n: 0u8, last_arg: 0u8, last_other: 0u8, last_find: 0u8, last_size: 0u8,
+        last_merged: false, last_op: 0u8,
+    }
+}
+
+impl verify.Sut<UfState, UfAct> for UfSut {
+    fn reset(mut sut: Self) {
+        sut.uf = pdf_inspector.UnionFind.new(0u64)
+        sut.n = 0u8
+        sut.last_arg = 0u8
+        sut.last_other = 0u8
+        sut.last_find = 0u8
+        sut.last_size = 0u8
+        sut.last_merged = false
+        sut.last_op = 0u8
+    }
+
+    fn apply(mut sut: Self, a: UfAct) fails { verify.Refused } {
+        match a {
+            UfAct.New { n } => {
+                if n > 4u8 { fail verify.Refused {} }
+                sut.uf = pdf_inspector.UnionFind.new(n.to_u64())
+                sut.n = n
+                sut.last_arg = 0u8
+                sut.last_other = 0u8
+                sut.last_find = 0u8
+                sut.last_size = 0u8
+                sut.last_merged = false
+                sut.last_op = 0u8
+            },
+            UfAct.Union { a, b } => {
+                if sut.n == 0u8 || a >= sut.n || b >= sut.n { fail verify.Refused {} }
+                let ra = sut.uf.find(a.to_u64())
+                let rb = sut.uf.find(b.to_u64())
+                sut.uf.union(a.to_u64(), b.to_u64())
+                sut.last_arg = a
+                sut.last_other = b
+                sut.last_merged = ra != rb
+                sut.last_op = 3u8
+            },
+            UfAct.Find { a } => {
+                if sut.n == 0u8 || a >= sut.n { fail verify.Refused {} }
+                sut.last_arg = a
+                sut.last_find = sut.uf.find(a.to_u64()).to_u8()
+                sut.last_op = 1u8
+            },
+            UfAct.Size { a } => {
+                if sut.n == 0u8 || a >= sut.n { fail verify.Refused {} }
+                sut.last_arg = a
+                sut.last_size = sut.uf.component_size(a.to_u64()).to_u8()
+                sut.last_op = 2u8
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> UfState {
+        let parent: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        let rank: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        let size: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        for i in 0..4u8 {
+            if i < sut.n {
+                let idx = i.to_u64()
+                parent[idx] = sut.uf.parent[idx].to_u8()
+                rank[idx] = sut.uf.rank[idx].to_u8()
+                size[idx] = sut.uf.size[idx].to_u8()
+            }
+        }
+        UfState {
+            n: sut.n, parent, rank, size,
+            last_arg: sut.last_arg, last_other: sut.last_other,
+            last_find: sut.last_find, last_size: sut.last_size,
+            last_merged: sut.last_merged, last_op: sut.last_op,
+        }
+    }
+}
+
+/// Deliberately broken SUT over the real UnionFind: `bug` 1 skips union,
+/// 2 reports the argument from find, 3 reports size 1.
+pub struct BrokenUfSut {
+    pub uf: pdf_inspector.UnionFind,
+    pub n: u8,
+    pub last_arg: u8,
+    pub last_other: u8,
+    pub last_find: u8,
+    pub last_size: u8,
+    pub last_merged: bool,
+    pub last_op: u8,
+    pub bug: u8,
+}
+
+impl verify.Sut<UfState, UfAct> for BrokenUfSut {
+    fn reset(mut sut: Self) {
+        sut.uf = pdf_inspector.UnionFind.new(0u64)
+        sut.n = 0u8
+        sut.last_arg = 0u8
+        sut.last_other = 0u8
+        sut.last_find = 0u8
+        sut.last_size = 0u8
+        sut.last_merged = false
+        sut.last_op = 0u8
+    }
+
+    fn apply(mut sut: Self, a: UfAct) fails { verify.Refused } {
+        match a {
+            UfAct.New { n } => {
+                if n > 4u8 { fail verify.Refused {} }
+                sut.uf = pdf_inspector.UnionFind.new(n.to_u64())
+                sut.n = n
+                sut.last_arg = 0u8
+                sut.last_other = 0u8
+                sut.last_find = 0u8
+                sut.last_size = 0u8
+                sut.last_merged = false
+                sut.last_op = 0u8
+            },
+            UfAct.Union { a, b } => {
+                if sut.n == 0u8 || a >= sut.n || b >= sut.n { fail verify.Refused {} }
+                let ra = sut.uf.find(a.to_u64())
+                let rb = sut.uf.find(b.to_u64())
+                if sut.bug != 1u8 { sut.uf.union(a.to_u64(), b.to_u64()) }
+                sut.last_arg = a
+                sut.last_other = b
+                sut.last_merged = ra != rb
+                sut.last_op = 3u8
+            },
+            UfAct.Find { a } => {
+                if sut.n == 0u8 || a >= sut.n { fail verify.Refused {} }
+                sut.last_arg = a
+                let root = sut.uf.find(a.to_u64()).to_u8()
+                sut.last_find = if sut.bug == 2u8 { a } else { root }
+                sut.last_op = 1u8
+            },
+            UfAct.Size { a } => {
+                if sut.n == 0u8 || a >= sut.n { fail verify.Refused {} }
+                sut.last_arg = a
+                let sz = sut.uf.component_size(a.to_u64()).to_u8()
+                sut.last_size = if sut.bug == 3u8 { 1u8 } else { sz }
+                sut.last_op = 2u8
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> UfState {
+        let parent: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        let rank: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        let size: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        for i in 0..4u8 {
+            if i < sut.n {
+                let idx = i.to_u64()
+                parent[idx] = sut.uf.parent[idx].to_u8()
+                rank[idx] = sut.uf.rank[idx].to_u8()
+                size[idx] = sut.uf.size[idx].to_u8()
+            }
+        }
+        UfState {
+            n: sut.n, parent, rank, size,
+            last_arg: sut.last_arg, last_other: sut.last_other,
+            last_find: sut.last_find, last_size: sut.last_size,
+            last_merged: sut.last_merged, last_op: sut.last_op,
+        }
+    }
+}

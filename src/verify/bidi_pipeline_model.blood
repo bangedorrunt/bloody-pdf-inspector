@@ -1,0 +1,330 @@
+namespace pdf_inspector.verify.bidi_pipeline_model
+
+/// Abstract bidi round-trip pipeline: load logical text, resolve it to
+/// visual order and back, then emit the resolved result.
+@derive(Eq, Ord, Hash, Copy, std.Show)
+pub struct BidiPipeState {
+    pub phase: u8
+    pub text_code: u8
+    pub rtl_base: bool
+    pub input_len: u8
+    pub output_len: u8
+    pub roundtrip_ok: bool
+    pub has_rtl: bool
+    pub has_ltr: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum BidiPipeAct {
+    LoadText { text_code: u8, rtl_base: bool }
+    Resolve
+    Emit
+}
+
+/// `bug` 0 honest; 1 resolve drops a character; 2 resolve duplicates a
+/// character; 3 resolve reports a broken round-trip.
+@derive(Copy)
+pub struct BidiPipeModel {
+    pub bug: u8,
+}
+
+priv fn initial_state() -> BidiPipeState {
+    BidiPipeState {
+        phase: 0u8, text_code: 0u8, rtl_base: false, input_len: 0u8,
+        output_len: 0u8, roundtrip_ok: false, has_rtl: false, has_ltr: false,
+    }
+}
+
+priv fn action_name(a: BidiPipeAct) -> str {
+    match a {
+        BidiPipeAct.LoadText { text_code, rtl_base } => "load-text ${text_code} ${rtl_base}",
+        BidiPipeAct.Resolve => "resolve",
+        BidiPipeAct.Emit => "emit",
+    }
+}
+
+impl verify.Named<BidiPipeAct> for BidiPipeModel {
+    fn action_name(_m: Self, a: BidiPipeAct) -> str { action_name(a) }
+}
+
+priv fn len_for_code(code: u8) -> u8 {
+    if code == 0u8 { 0u8 }
+    else if code == 1u8 { 3u8 }
+    else if code == 2u8 { 3u8 }
+    else { 3u8 }
+}
+
+priv fn has_rtl_for_code(code: u8) -> bool { code == 2u8 || code == 3u8 }
+priv fn has_ltr_for_code(code: u8) -> bool { code == 1u8 || code == 3u8 }
+
+priv fn model_step(m: BidiPipeModel, s: BidiPipeState, a: BidiPipeAct) -> Option<BidiPipeState> {
+    match a {
+        BidiPipeAct.LoadText { text_code, rtl_base } => {
+            if s.phase != 0u8 || text_code > 3u8 { return .None }
+            .Some(BidiPipeState {
+                phase: 1u8, text_code, rtl_base,
+                input_len: len_for_code(text_code), output_len: 0u8,
+                roundtrip_ok: false, has_rtl: has_rtl_for_code(text_code),
+                has_ltr: has_ltr_for_code(text_code),
+            })
+        },
+        BidiPipeAct.Resolve => {
+            if s.phase != 1u8 { return .None }
+            let out = BidiPipeState { phase: 2u8, ..s }
+            out.output_len = s.input_len
+            out.roundtrip_ok = true
+            if m.bug == 1u8 && s.input_len > 0u8 { out.output_len = s.input_len - 1u8 }
+            if m.bug == 2u8 { out.output_len = s.input_len + 1u8 }
+            if m.bug == 3u8 { out.roundtrip_ok = false }
+            .Some(out)
+        },
+        BidiPipeAct.Emit => {
+            if s.phase != 2u8 { return .None }
+            .Some(BidiPipeState { phase: 3u8, ..s })
+        },
+    }
+}
+
+priv fn model_check(s: BidiPipeState, mut broken: Vec<verify.FailureId>) {
+    if s.phase > 3u8 {
+        broken.push(verify.FailureId.invariant("phase-range", verify.FailureKind.Custom("bad-phase")))
+    }
+    if s.phase == 0u8 {
+        if s.input_len != 0u8 || s.output_len != 0u8 || s.roundtrip_ok || s.has_rtl || s.has_ltr {
+            broken.push(verify.FailureId.invariant("idle-clean", verify.FailureKind.Custom("idle-dirty")))
+        }
+        return
+    }
+    if s.text_code > 3u8 {
+        broken.push(verify.FailureId.invariant("text-code-range", verify.FailureKind.Custom("bad-code")))
+    }
+    if s.input_len != len_for_code(s.text_code) {
+        broken.push(verify.FailureId.invariant("input-length", verify.FailureKind.Custom("bad-input-len")))
+    }
+    if s.has_rtl != has_rtl_for_code(s.text_code) || s.has_ltr != has_ltr_for_code(s.text_code) {
+        broken.push(verify.FailureId.invariant("script-flags", verify.FailureKind.Custom("bad-flags")))
+    }
+    if s.phase < 2u8 {
+        if s.output_len != 0u8 || s.roundtrip_ok {
+            broken.push(verify.FailureId.invariant("resolved-only-after-resolve", verify.FailureKind.Custom("early-resolve")))
+        }
+        return
+    }
+    if s.output_len != s.input_len {
+        broken.push(verify.FailureId.invariant("length-preserved", verify.FailureKind.Custom("bad-length")))
+    }
+    if !s.roundtrip_ok {
+        broken.push(verify.FailureId.invariant("roundtrip-preserved", verify.FailureKind.Custom("roundtrip-broken")))
+    }
+}
+
+impl verify.Model<BidiPipeState, BidiPipeAct> for BidiPipeModel {
+    fn init(_m: Self, mut out: Vec<BidiPipeState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(_m: Self, s: BidiPipeState, mut out: Vec<BidiPipeAct>) {
+        if s.phase == 0u8 {
+            for text_code in 0..=3u8 {
+                for rtl_base in [false, true] {
+                    out.push(BidiPipeAct.LoadText { text_code, rtl_base })
+                }
+            }
+        } else if s.phase == 1u8 {
+            out.push(BidiPipeAct.Resolve)
+        } else if s.phase == 2u8 {
+            out.push(BidiPipeAct.Emit)
+        }
+    }
+
+    fn step(m: Self, s: BidiPipeState, a: BidiPipeAct) -> Option<BidiPipeState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: BidiPipeState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conformance SUT over real logical_to_visual / visual_to_logical
+// ---------------------------------------------------------------------------
+
+pub struct BidiPipeSut {
+    pub phase: u8
+    pub text_code: u8
+    pub rtl_base: bool
+    pub input_len: u8
+    pub output_len: u8
+    pub roundtrip_ok: bool
+    pub has_rtl: bool
+    pub has_ltr: bool
+    pub text: str,
+}
+
+priv fn text_for_code(code: u8) -> str {
+    if code == 0u8 { "" }
+    else if code == 1u8 { "abc" }
+    else if code == 2u8 { "אבג" }
+    else { "aאב" }
+}
+
+priv fn new_sut() -> BidiPipeSut {
+    BidiPipeSut {
+        phase: 0u8, text_code: 0u8, rtl_base: false, input_len: 0u8,
+        output_len: 0u8, roundtrip_ok: false, has_rtl: false, has_ltr: false, text: "",
+    }
+}
+
+priv fn bidi_char_u32(c: std.text.Char) -> u32 { c }
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _ in s.chars() { n += 1u64 }
+    n
+}
+
+impl verify.Sut<BidiPipeState, BidiPipeAct> for BidiPipeSut {
+    fn reset(mut sut: Self) {
+        sut.phase = 0u8
+        sut.text_code = 0u8
+        sut.rtl_base = false
+        sut.input_len = 0u8
+        sut.output_len = 0u8
+        sut.roundtrip_ok = false
+        sut.has_rtl = false
+        sut.has_ltr = false
+        sut.text = ""
+    }
+
+    fn apply(mut sut: Self, a: BidiPipeAct) fails { verify.Refused } {
+        match a {
+            BidiPipeAct.LoadText { text_code, rtl_base } => {
+                if sut.phase != 0u8 || text_code > 3u8 { fail verify.Refused {} }
+                sut.text_code = text_code
+                sut.rtl_base = rtl_base
+                sut.text = text_for_code(text_code)
+                sut.input_len = char_count(sut.text).to_u8()
+                let rtl = false
+                let ltr = false
+                for c in sut.text.chars() {
+                    let u = bidi_char_u32(c)
+                    if pdf_inspector.is_rtl_char(u) { rtl = true }
+                    else if pdf_inspector.is_alphabetic_cp(u) { ltr = true }
+                }
+                sut.has_rtl = rtl
+                sut.has_ltr = ltr
+                sut.phase = 1u8
+            },
+            BidiPipeAct.Resolve => {
+                if sut.phase != 1u8 { fail verify.Refused {} }
+                let visual = pdf_inspector.logical_to_visual(sut.text, sut.rtl_base)
+                let vchars: Vec<pdf_inspector.VisualChar> = []
+                for c in visual.chars() {
+                    vchars.push(pdf_inspector.VisualChar { ch: bidi_char_u32(c), item: -1i64 })
+                }
+                let logical = pdf_inspector.visual_to_logical(vchars, sut.rtl_base)
+                let back = ""
+                for i in 0..logical.len() {
+                    std.text.push_scalar(mut back, logical[i].ch)
+                }
+                sut.output_len = char_count(visual).to_u8()
+                sut.roundtrip_ok = back == sut.text
+                sut.phase = 2u8
+            },
+            BidiPipeAct.Emit => {
+                if sut.phase != 2u8 { fail verify.Refused {} }
+                sut.phase = 3u8
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> BidiPipeState {
+        BidiPipeState {
+            phase: sut.phase, text_code: sut.text_code, rtl_base: sut.rtl_base,
+            input_len: sut.input_len, output_len: sut.output_len,
+            roundtrip_ok: sut.roundtrip_ok, has_rtl: sut.has_rtl, has_ltr: sut.has_ltr,
+        }
+    }
+}
+
+/// Deliberately broken SUT over the real bidi round-trip: `bug` 1 drops a
+/// character, 2 duplicates a character, 3 reports a broken round-trip.
+pub struct BrokenBidiPipeSut {
+    pub phase: u8
+    pub text_code: u8
+    pub rtl_base: bool
+    pub input_len: u8
+    pub output_len: u8
+    pub roundtrip_ok: bool
+    pub has_rtl: bool
+    pub has_ltr: bool
+    pub text: str,
+    pub bug: u8,
+}
+
+impl verify.Sut<BidiPipeState, BidiPipeAct> for BrokenBidiPipeSut {
+    fn reset(mut sut: Self) {
+        sut.phase = 0u8
+        sut.text_code = 0u8
+        sut.rtl_base = false
+        sut.input_len = 0u8
+        sut.output_len = 0u8
+        sut.roundtrip_ok = false
+        sut.has_rtl = false
+        sut.has_ltr = false
+        sut.text = ""
+    }
+
+    fn apply(mut sut: Self, a: BidiPipeAct) fails { verify.Refused } {
+        match a {
+            BidiPipeAct.LoadText { text_code, rtl_base } => {
+                if sut.phase != 0u8 || text_code > 3u8 { fail verify.Refused {} }
+                sut.text_code = text_code
+                sut.rtl_base = rtl_base
+                sut.text = text_for_code(text_code)
+                sut.input_len = char_count(sut.text).to_u8()
+                let rtl = false
+                let ltr = false
+                for c in sut.text.chars() {
+                    let u = bidi_char_u32(c)
+                    if pdf_inspector.is_rtl_char(u) { rtl = true }
+                    else if pdf_inspector.is_alphabetic_cp(u) { ltr = true }
+                }
+                sut.has_rtl = rtl
+                sut.has_ltr = ltr
+                sut.phase = 1u8
+            },
+            BidiPipeAct.Resolve => {
+                if sut.phase != 1u8 { fail verify.Refused {} }
+                let visual = pdf_inspector.logical_to_visual(sut.text, sut.rtl_base)
+                let vchars: Vec<pdf_inspector.VisualChar> = []
+                for c in visual.chars() {
+                    vchars.push(pdf_inspector.VisualChar { ch: bidi_char_u32(c), item: -1i64 })
+                }
+                let logical = pdf_inspector.visual_to_logical(vchars, sut.rtl_base)
+                let back = ""
+                for i in 0..logical.len() {
+                    std.text.push_scalar(mut back, logical[i].ch)
+                }
+                let out_len = char_count(visual).to_u8()
+                sut.output_len = if sut.bug == 1u8 { if out_len > 0u8 { out_len - 1u8 } else { 0u8 } }
+                    else if sut.bug == 2u8 { out_len + 1u8 } else { out_len }
+                sut.roundtrip_ok = if sut.bug == 3u8 { false } else { back == sut.text }
+                sut.phase = 2u8
+            },
+            BidiPipeAct.Emit => {
+                if sut.phase != 2u8 { fail verify.Refused {} }
+                sut.phase = 3u8
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> BidiPipeState {
+        BidiPipeState {
+            phase: sut.phase, text_code: sut.text_code, rtl_base: sut.rtl_base,
+            input_len: sut.input_len, output_len: sut.output_len,
+            roundtrip_ok: sut.roundtrip_ok, has_rtl: sut.has_rtl, has_ltr: sut.has_ltr,
+        }
+    }
+}

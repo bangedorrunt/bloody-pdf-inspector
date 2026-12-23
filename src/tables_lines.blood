@@ -120,7 +120,7 @@ pub fn numbered_table_caption(text: str) -> bool {
         if c >= 48u32 && c <= 57u32 { digits.push_char(c) }
     }
     if digits.len() == 0 { return false }
-    let parsed: Option<u64> = try { .Some(std.num.parse_u64(digits)?) } catch { _ => .None }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(digits)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
     parsed is .Some(_)
 }
 
@@ -989,7 +989,7 @@ pub fn build_independent_segment_grid_tables(items: [TextItem], horizontals: [(f
             if h.0 >= y_bottom - RULE_Y_TOLERANCE && h.0 <= y_top + RULE_Y_TOLERANCE
                 && h.1 >= x_left - RULE_JOIN_GAP && h.2 <= x_right + RULE_JOIN_GAP
             {
-                scoped_lines.push(PdfLine { x1: h.1, y1: h.0, x2: h.2, y2: h.0, page })
+                scoped_lines.push(PdfLine { x1: h.1, y1: h.0, x2: h.2, y2: h.0, stroke_width: 1.0, page })
             }
         }
         let detected = if use_scoped_density {
@@ -1369,7 +1369,7 @@ pub fn detect_vector_grid_tables_from_lines(items: [TextItem], lines: [PdfLine],
 
 pub fn detect_tables_from_lines_inner(items: [TextItem], lines: [PdfLine], page: u32, allow_text_anchors: bool, allow_alternatives: bool) -> Vec<Table> {
     let page_lines: Vec<PdfLine> = []
-    for line in lines { if line.page == page { page_lines.push(line.clone()) } }
+    for line in lines { if line.page == page { page_lines.push(line) } }
     if page_lines.len() == 0 { return [] }
     let horizontals: Vec<(f32, f32, f32)> = []
     let verticals: Vec<(f32, f32, f32)> = []
@@ -1408,7 +1408,7 @@ pub fn detect_tables_from_lines_inner(items: [TextItem], lines: [PdfLine], page:
                 for t in text_anchor_tables {
                     if line_overlaps_text_anchor_band(line, t) { overlaps = true; break }
                 }
-                if !overlaps { remaining_lines.push(line.clone()) }
+                if !overlaps { remaining_lines.push(line) }
             }
             let anchor_tables: Vec<Table> = []
             for t in text_anchor_tables { anchor_tables.push(t.table.clone()) }
@@ -1471,7 +1471,7 @@ pub fn detect_tables_from_lines_inner(items: [TextItem], lines: [PdfLine], page:
         if w > table_width * 0.15 { partial_h += 1 }
     }
     if spanning_h < 3 && partial_h < 6 { return select_table_hypothesis([], alternatives, page) }
-    let spanning_v: u64 = if cols_from_segments { 0 } else {
+    if !cols_from_segments {
         let s: u64 = 0
         let p: u64 = 0
         for v in verticals {
@@ -1480,7 +1480,6 @@ pub fn detect_tables_from_lines_inner(items: [TextItem], lines: [PdfLine], page:
             if h > table_height * 0.10 { p += 1 }
         }
         if s < 2 && p < 4 { return select_table_hypothesis([], alternatives, page) }
-        s
     }
     let row_edges_desc = row_edges.clone()
     row_edges_desc.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }

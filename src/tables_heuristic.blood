@@ -720,7 +720,7 @@ pub fn page_item(items: [TextItem], row: [u64]) -> Option<u64> {
     let k = row.len()
     while k > 0 {
         let idx = k - 1
-        if !is_script_item(items[row[idx]]) { return .Some(row[idx]) }
+        if !is_script_item(items[row[idx]]) { return .Some(idx) }
         k -= 1
     }
     .None
@@ -813,9 +813,11 @@ pub fn detect_contents_list(items: [TextItem], indices: [u64]) -> Option<Table> 
                 }
                 let has_title = letters > digits
                 let breaks: Vec<u64> = []
-                for k in 0..(text_items.len() - 1) {
-                    let gap = items[text_items[k + 1]].x - (items[text_items[k]].x + items[text_items[k]].width)
-                    if gap > 20.0 { breaks.push(k) }
+                if text_items.len() >= 2 {
+                    for k in 0..(text_items.len() - 1) {
+                        let gap = items[text_items[k + 1]].x - (items[text_items[k]].x + items[text_items[k]].width)
+                        if gap > 20.0 { breaks.push(k) }
+                    }
                 }
                 let compact = breaks.len() == 0 || (breaks.len() == 1 && breaks[0] == 0 && std.text.char_count(items[text_items[0]].text.trim()) <= 6)
                 if has_title && compact { result = .Some(last.x + last.width) }
@@ -863,13 +865,17 @@ pub fn detect_contents_list(items: [TextItem], indices: [u64]) -> Option<Table> 
         if found is .Some(v) { interior_numbers.push(v) }
     }
     let chapter_labels = true
-    for i in 0..(interior_numbers.len() - 1) {
-        if interior_numbers[i + 1] != interior_numbers[i] + 1 { chapter_labels = false; break }
+    if interior_numbers.len() >= 2 {
+        for i in 0..(interior_numbers.len() - 1) {
+            if interior_numbers[i + 1] != interior_numbers[i] + 1 { chapter_labels = false; break }
+        }
     }
     if interior_numbers.len() >= 3 && !chapter_labels {
         let non_decreasing = true
-        for i in 0..(interior_numbers.len() - 1) {
-            if interior_numbers[i + 1] < interior_numbers[i] { non_decreasing = false; break }
+        if interior_numbers.len() >= 2 {
+            for i in 0..(interior_numbers.len() - 1) {
+                if interior_numbers[i + 1] < interior_numbers[i] { non_decreasing = false; break }
+            }
         }
         if non_decreasing { return .None }
     }
@@ -1239,7 +1245,7 @@ pub fn page_number_value(token: str) -> Option<u32> {
     let all_digits = true
     for c in t.chars() { if !(c >= 48u32 && c <= 57u32) { all_digits = false; break } }
     if all_digits && t.len() <= 4 {
-        let parsed: Option<u64> = try { .Some(std.num.parse_u64(t)?) } catch { _ => .None }
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(t)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
         if parsed is .Some(v) { return .Some(v.to_u32()) }
         return .None
     }
@@ -1532,7 +1538,7 @@ pub fn is_tabular_toc(cells: [Vec<str>]) -> bool {
             let t = c.trim()
             if t.len() > 0 { first = t; break }
         }
-        if first.len() > 0 && starts_with_section_number(first) { section_rows += 1 }
+        if first.len() > 0 && tables_starts_with_section_number(first) { section_rows += 1 }
     }
     let last_col = num_cols - 1
     let last_filled: u64 = 0
@@ -1565,7 +1571,7 @@ pub fn looks_like_section_page_id(s: str) -> bool {
     has_digit
 }
 
-pub fn starts_with_section_number(s: str) -> bool {
+pub fn tables_starts_with_section_number(s: str) -> bool {
     let words = s.split_whitespace()
     if words.len() == 0 { return false }
     let first = tables_trim_end_any_pub(words[0], [46u8])

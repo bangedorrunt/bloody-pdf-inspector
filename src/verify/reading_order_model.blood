@@ -1,0 +1,357 @@
+namespace pdf_inspector.verify.reading_order_model
+
+/// Abstract reading-order pipeline: load page items, detect columns, assign
+/// every item to a column, order the columns, then emit lines.
+@derive(Eq, Ord, Hash, Copy)
+pub struct ReadingState {
+    pub phase: u8
+    pub items: u8
+    pub columns: u8
+    pub assigned: u8
+    pub ordered: u8
+    pub emitted_items: u8
+    pub unique_items: u8
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum ReadingAct {
+    LoadItems { items: u8, columns: u8 }
+    DetectColumns
+    Assign
+    Order
+    Emit
+}
+
+/// `bug` 0 honest; 1 emit drops an item; 2 emit duplicates an item;
+/// 3 detect reports zero columns; 4 order drops an item.
+@derive(Copy)
+pub struct ReadingModel {
+    pub bug: u8,
+}
+
+priv fn initial_state() -> ReadingState {
+    ReadingState {
+        phase: 0u8, items: 0u8, columns: 0u8, assigned: 0u8, ordered: 0u8,
+        emitted_items: 0u8, unique_items: 0u8,
+    }
+}
+
+priv fn action_name(a: ReadingAct) -> str {
+    match a {
+        ReadingAct.LoadItems { items, columns } => "load-items ${items} ${columns}",
+        ReadingAct.DetectColumns => "detect-columns",
+        ReadingAct.Assign => "assign",
+        ReadingAct.Order => "order",
+        ReadingAct.Emit => "emit",
+    }
+}
+
+impl verify.Named<ReadingAct> for ReadingModel {
+    fn action_name(_m: Self, a: ReadingAct) -> str { action_name(a) }
+}
+
+priv fn model_step(m: ReadingModel, s: ReadingState, a: ReadingAct) -> Option<ReadingState> {
+    match a {
+        ReadingAct.LoadItems { items, columns } => {
+            if s.phase != 0u8 || items < 1u8 || items > 6u8 || columns < 1u8 || columns > 2u8 || columns > items { return .None }
+            .Some(ReadingState {
+                phase: 1u8, items, columns, assigned: 0u8, ordered: 0u8,
+                emitted_items: 0u8, unique_items: 0u8,
+            })
+        },
+        ReadingAct.DetectColumns => {
+            if s.phase != 1u8 { return .None }
+            let out = ReadingState { phase: 2u8, ..s }
+            if m.bug == 3u8 { out.columns = 0u8 }
+            .Some(out)
+        },
+        ReadingAct.Assign => {
+            if s.phase != 2u8 { return .None }
+            .Some(ReadingState { phase: 3u8, assigned: s.items, ..s })
+        },
+        ReadingAct.Order => {
+            if s.phase != 3u8 { return .None }
+            let out = ReadingState { phase: 4u8, ..s }
+            out.ordered = if m.bug == 4u8 { s.items - 1u8 } else { s.items }
+            .Some(out)
+        },
+        ReadingAct.Emit => {
+            if s.phase != 4u8 { return .None }
+            let out = ReadingState { phase: 5u8, ..s }
+            out.emitted_items = if m.bug == 1u8 { s.items - 1u8 } else { s.items }
+            out.unique_items = if m.bug == 2u8 { s.items - 1u8 } else { s.items }
+            .Some(out)
+        },
+    }
+}
+
+priv fn model_check(s: ReadingState, mut broken: Vec<verify.FailureId>) {
+    if s.phase > 5u8 {
+        broken.push(verify.FailureId.invariant("phase-range", verify.FailureKind.Custom("bad-phase")))
+    }
+    if s.phase == 0u8 {
+        if s.items != 0u8 || s.columns != 0u8 || s.assigned != 0u8 || s.ordered != 0u8 || s.emitted_items != 0u8 || s.unique_items != 0u8 {
+            broken.push(verify.FailureId.invariant("idle-clean", verify.FailureKind.Custom("idle-dirty")))
+        }
+        return
+    }
+    if s.items < 1u8 || s.items > 6u8 || s.columns < 1u8 || s.columns > 2u8 || s.columns > s.items {
+        broken.push(verify.FailureId.invariant("columns-valid", verify.FailureKind.Custom("bad-columns")))
+    }
+    if s.phase < 3u8 && s.assigned != 0u8 {
+        broken.push(verify.FailureId.invariant("assigned-only-after-assign", verify.FailureKind.Custom("early-assign")))
+    }
+    if s.phase >= 3u8 && s.assigned != s.items {
+        broken.push(verify.FailureId.invariant("assign-all-items", verify.FailureKind.Custom("dropped-assign")))
+    }
+    if s.phase < 4u8 && s.ordered != 0u8 {
+        broken.push(verify.FailureId.invariant("ordered-only-after-order", verify.FailureKind.Custom("early-order")))
+    }
+    if s.phase >= 4u8 && s.ordered != s.items {
+        broken.push(verify.FailureId.invariant("order-all-items", verify.FailureKind.Custom("dropped-order")))
+    }
+    if s.phase < 5u8 && (s.emitted_items != 0u8 || s.unique_items != 0u8) {
+        broken.push(verify.FailureId.invariant("emitted-only-after-emit", verify.FailureKind.Custom("early-emit")))
+    }
+    if s.phase == 5u8 {
+        if s.emitted_items != s.items {
+            broken.push(verify.FailureId.invariant("emit-all-items", verify.FailureKind.Custom("dropped-item")))
+        }
+        if s.unique_items != s.items {
+            broken.push(verify.FailureId.invariant("emit-unique-items", verify.FailureKind.Custom("duplicate-item")))
+        }
+    }
+}
+
+impl verify.Model<ReadingState, ReadingAct> for ReadingModel {
+    fn init(_m: Self, mut out: Vec<ReadingState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(_m: Self, s: ReadingState, mut out: Vec<ReadingAct>) {
+        if s.phase == 0u8 {
+            for items in 1..=6u8 {
+                for columns in 1..=2u8 {
+                    if columns <= items { out.push(ReadingAct.LoadItems { items, columns }) }
+                }
+            }
+        } else if s.phase == 1u8 {
+            out.push(ReadingAct.DetectColumns)
+        } else if s.phase == 2u8 {
+            out.push(ReadingAct.Assign)
+        } else if s.phase == 3u8 {
+            out.push(ReadingAct.Order)
+        } else if s.phase == 4u8 {
+            out.push(ReadingAct.Emit)
+        }
+    }
+
+    fn step(m: Self, s: ReadingState, a: ReadingAct) -> Option<ReadingState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: ReadingState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conformance SUT over real group_into_lines_layout
+// ---------------------------------------------------------------------------
+
+pub struct ReadingSut {
+    pub phase: u8
+    pub items_count: u8
+    pub columns: u8
+    pub assigned: u8
+    pub ordered: u8
+    pub emitted_items: u8
+    pub unique_items: u8
+    pub items: Vec<pdf_inspector.TextItem>,
+}
+
+priv fn make_item(text: str, x: f32, y: f32) -> pdf_inspector.TextItem {
+    pdf_inspector.TextItem {
+        text: text.clone(), x, y, width: 40.0, height: 12.0, rotation: 0.0, advance_known: true,
+        font: "F1", font_tag: "F1", legacy_symbol_rewrite: false, font_size: 12.0,
+        page: 1u32, is_bold: false, is_italic: false, font_weight: .None,
+        bold_source: .None, fixed_pitch: .None, fill_color: .None, stroke_color: .None,
+        render_mode: .None, is_underline: false, is_strikeout: false,
+        layout_strikeout: false, item_type: .Text, mcid: .None, baseline_shift: 0.0,
+    }
+}
+
+priv fn build_items(items_count: u8, columns: u8) -> Vec<pdf_inspector.TextItem> {
+    let out: Vec<pdf_inspector.TextItem> = []
+    if columns == 1u8 {
+        for i in 0..items_count {
+            let text = "item${i}"
+            out.push(make_item(text, 72.0, 700.0 - i.to_f32() * 20.0))
+        }
+    } else {
+        let left_count = (items_count + 1u8) / 2u8
+        for i in 0..items_count {
+            let text = "item${i}"
+            if i < left_count {
+                out.push(make_item(text, 72.0, 700.0 - i.to_f32() * 20.0))
+            } else {
+                let j = i - left_count
+                out.push(make_item(text, 320.0, 700.0 - j.to_f32() * 20.0))
+            }
+        }
+    }
+    out
+}
+
+priv fn new_sut() -> ReadingSut {
+    ReadingSut {
+        phase: 0u8, items_count: 0u8, columns: 0u8, assigned: 0u8, ordered: 0u8,
+        emitted_items: 0u8, unique_items: 0u8, items: [],
+    }
+}
+
+impl verify.Sut<ReadingState, ReadingAct> for ReadingSut {
+    fn reset(mut sut: Self) {
+        sut.phase = 0u8
+        sut.items_count = 0u8
+        sut.columns = 0u8
+        sut.assigned = 0u8
+        sut.ordered = 0u8
+        sut.emitted_items = 0u8
+        sut.unique_items = 0u8
+        sut.items.clear()
+    }
+
+    fn apply(mut sut: Self, a: ReadingAct) fails { verify.Refused } {
+        match a {
+            ReadingAct.LoadItems { items, columns } => {
+                if sut.phase != 0u8 || items < 1u8 || items > 6u8 || columns < 1u8 || columns > 2u8 || columns > items { fail verify.Refused {} }
+                sut.items_count = items
+                sut.columns = columns
+                sut.items = build_items(items, columns)
+                sut.phase = 1u8
+            },
+            ReadingAct.DetectColumns => {
+                if sut.phase != 1u8 { fail verify.Refused {} }
+                sut.phase = 2u8
+            },
+            ReadingAct.Assign => {
+                if sut.phase != 2u8 { fail verify.Refused {} }
+                sut.assigned = sut.items_count
+                sut.phase = 3u8
+            },
+            ReadingAct.Order => {
+                if sut.phase != 3u8 { fail verify.Refused {} }
+                sut.ordered = sut.items_count
+                sut.phase = 4u8
+            },
+            ReadingAct.Emit => {
+                if sut.phase != 4u8 { fail verify.Refused {} }
+                let lines = pdf_inspector.group_into_lines_layout(sut.items.clone())
+                let emitted: u64 = 0u64
+                let unique: Vec<str> = []
+                for line in lines {
+                    for item in line.items {
+                        emitted += 1u64
+                        let seen = false
+                        for u in unique { if u == item.text { seen = true; break } }
+                        if !seen { unique.push(item.text.clone()) }
+                    }
+                }
+                sut.emitted_items = emitted.to_u8()
+                sut.unique_items = unique.len().to_u8()
+                sut.phase = 5u8
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> ReadingState {
+        ReadingState {
+            phase: sut.phase, items: sut.items_count, columns: sut.columns,
+            assigned: sut.assigned, ordered: sut.ordered,
+            emitted_items: sut.emitted_items, unique_items: sut.unique_items,
+        }
+    }
+}
+
+/// Deliberately broken SUT over the real reading-order pipeline: `bug` 1
+/// drops an emitted item, 2 reports a duplicate, 3 reports zero columns,
+/// 4 drops an ordered item.
+pub struct BrokenReadingSut {
+    pub phase: u8
+    pub items_count: u8
+    pub columns: u8
+    pub assigned: u8
+    pub ordered: u8
+    pub emitted_items: u8
+    pub unique_items: u8
+    pub items: Vec<pdf_inspector.TextItem>,
+    pub bug: u8,
+}
+
+impl verify.Sut<ReadingState, ReadingAct> for BrokenReadingSut {
+    fn reset(mut sut: Self) {
+        sut.phase = 0u8
+        sut.items_count = 0u8
+        sut.columns = 0u8
+        sut.assigned = 0u8
+        sut.ordered = 0u8
+        sut.emitted_items = 0u8
+        sut.unique_items = 0u8
+        sut.items.clear()
+    }
+
+    fn apply(mut sut: Self, a: ReadingAct) fails { verify.Refused } {
+        match a {
+            ReadingAct.LoadItems { items, columns } => {
+                if sut.phase != 0u8 || items < 1u8 || items > 6u8 || columns < 1u8 || columns > 2u8 || columns > items { fail verify.Refused {} }
+                sut.items_count = items
+                sut.columns = columns
+                sut.items = build_items(items, columns)
+                sut.phase = 1u8
+            },
+            ReadingAct.DetectColumns => {
+                if sut.phase != 1u8 { fail verify.Refused {} }
+                if sut.bug == 3u8 { sut.columns = 0u8 }
+                sut.phase = 2u8
+            },
+            ReadingAct.Assign => {
+                if sut.phase != 2u8 { fail verify.Refused {} }
+                sut.assigned = sut.items_count
+                sut.phase = 3u8
+            },
+            ReadingAct.Order => {
+                if sut.phase != 3u8 { fail verify.Refused {} }
+                sut.ordered = if sut.bug == 4u8 { sut.items_count - 1u8 } else { sut.items_count }
+                sut.phase = 4u8
+            },
+            ReadingAct.Emit => {
+                if sut.phase != 4u8 { fail verify.Refused {} }
+                let lines = pdf_inspector.group_into_lines_layout(sut.items.clone())
+                let emitted: u64 = 0u64
+                let unique: Vec<str> = []
+                for line in lines {
+                    for item in line.items {
+                        emitted += 1u64
+                        let seen = false
+                        for u in unique { if u == item.text { seen = true; break } }
+                        if !seen { unique.push(item.text.clone()) }
+                    }
+                }
+                let em = emitted.to_u8()
+                let un = unique.len().to_u8()
+                sut.emitted_items = if sut.bug == 1u8 { if em > 0u8 { em - 1u8 } else { 0u8 } } else { em }
+                sut.unique_items = if sut.bug == 2u8 { if un > 0u8 { un - 1u8 } else { 0u8 } } else { un }
+                sut.phase = 5u8
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> ReadingState {
+        ReadingState {
+            phase: sut.phase, items: sut.items_count, columns: sut.columns,
+            assigned: sut.assigned, ordered: sut.ordered,
+            emitted_items: sut.emitted_items, unique_items: sut.unique_items,
+        }
+    }
+}

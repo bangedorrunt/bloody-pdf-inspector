@@ -1,5 +1,6 @@
 namespace pdf_inspector
 
+@derive(Copy)
 pub struct PageAnalysis {
     pub text_operator_count: u32
     pub executed_text_operator_count: u32
@@ -31,6 +32,7 @@ pub fn PageAnalysis.default() -> PageAnalysis {
     }
 }
 
+@derive(Copy)
 pub struct PageOcrSignals {
     pub template_image_needs_ocr: bool
     pub has_vector_text: bool
@@ -578,7 +580,7 @@ pub fn classify_page_analyses(analyses: Vec<PageAnalysis>, config: DetectionConf
     let reasons: Vec<PageOcrReasons> = []
     for i in 0..pages_needing_ocr.len() {
         let p = pages_needing_ocr[i]
-        let rs = page_ocr_reasons(analyses[(p - 1).to_u64()].clone())
+        let rs = page_ocr_reasons(analyses[(p - 1).to_u64()])
         reasons.push(PageOcrReasons { page: p, reasons: rs })
     }
     (pdf_type, confidence, pages_needing_ocr, reasons, ocr_recommended)
@@ -639,7 +641,7 @@ pub fn detect_from_document(mut d: PdfDoc, config: DetectionConfig) -> PdfTypeRe
         if a.has_vector_text { pages_with_vector_text += 1 }
         total_text_ops += a.text_operator_count
         cached_pages.push(page_num)
-        cached_analysis.push(a.clone())
+        cached_analysis.push(a)
         if allow_early_exit && (a.text_operator_count < config.min_text_ops_per_page || is_image_dominated
             || a.unique_text_chars < 5 || a.has_invisible_text_layer) && (a.has_images || a.has_template_image)
         {
@@ -749,10 +751,10 @@ pub fn detect_from_document(mut d: PdfDoc, config: DetectionConfig) -> PdfTypeRe
         let p = pages_needing_ocr[i]
         let rs: Vec<str> = []
         if cached_analysis_for_opt(cached_pages, cached_analysis, p) is .Some(a) {
-            rs = page_ocr_reasons(a.clone())
+            rs = page_ocr_reasons(a)
         } else if p >= 1 && p <= total_pages {
             let a = analyze_page(mut d, d.pages[(p - 1).to_u64()])
-            rs = page_ocr_reasons(a.clone())
+            rs = page_ocr_reasons(a)
         } else {
             rs.push(OCR_REASON_SCANNED.clone())
         }
@@ -774,7 +776,7 @@ priv fn contains_u32(v: Vec<u32>, x: u32) -> bool {
 
 priv fn cached_analysis_for_opt(pages: Vec<u32>, analyses: Vec<PageAnalysis>, page: u32) -> Option<PageAnalysis> {
     for i in 0..pages.len() {
-        if pages[i] == page { return .Some(analyses[i].clone()) }
+        if pages[i] == page { return .Some(analyses[i]) }
     }
     .None
 }

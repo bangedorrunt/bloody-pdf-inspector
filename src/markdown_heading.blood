@@ -1,0 +1,534 @@
+namespace pdf_inspector
+
+// Deterministic document-sequence heading classification.
+// Ported from reference/pdf-inspector/src/markdown/heading.rs.
+
+pub const X_BUCKET_POINTS: f32 = 24.0
+pub const BASELINE_PEER_TOLERANCE: f32 = 2.0
+pub const MIN_FONT_RATIO: f32 = 0.72
+pub const MAX_SEQUENCE_DENSITY_PERCENT: u64 = 20
+
+pub struct VisualStyle {
+    pub font: str
+    pub x_bucket: i32
+    pub bold: bool
+}
+
+pub struct HeadingCandidate {
+    pub line_idx: u64
+    pub font_size: f32
+    pub style: VisualStyle
+    pub has_numbering: bool
+    pub numbering_kind: i32
+    pub numbering_depth: u64
+    pub numbering_parts: Vec<u32>
+}
+
+pub fn dominant_font(line: TextLine) -> Option<str> {
+    let fonts: Vec<str> = []
+    let weights: Vec<u64> = []
+    for i in 0..line.items.len() {
+        let it = line.items[i]
+        let w = std.num.max<u64>(count_cps(it.text.trim()), 1u64)
+        let found: Option<u64> = .None
+        for k in 0..fonts.len() {
+            if fonts[k] == it.font { found = .Some(k); break }
+        }
+        if found is .Some(k) { weights[k] += w }
+        else { fonts.push(it.font.clone()); weights.push(w) }
+    }
+    if fonts.len() == 0 { return .None }
+    let best: u64 = 0u64
+    for k in 1..fonts.len() {
+        if weights[k] > weights[best] || (weights[k] == weights[best] && fonts[k] < fonts[best]) {
+            best = k
+        }
+    }
+    .Some(fonts[best].clone())
+}
+
+pub fn dominant_font_size(line: TextLine) -> Option<f32> {
+    let buckets: Vec<i32> = []
+    let weights: Vec<u64> = []
+    for i in 0..line.items.len() {
+        let it = line.items[i]
+        let bucket = (it.font_size * 10.0).round().to_i32()
+        let w = std.num.max<u64>(count_cps(it.text.trim()), 1u64)
+        let found: Option<u64> = .None
+        for k in 0..buckets.len() {
+            if buckets[k] == bucket { found = .Some(k); break }
+        }
+        if found is .Some(k) { weights[k] += w }
+        else { buckets.push(bucket); weights.push(w) }
+    }
+    if buckets.len() == 0 { return .None }
+    let best: u64 = 0u64
+    for k in 1..buckets.len() {
+        if weights[k] > weights[best] || (weights[k] == weights[best] && buckets[k] > buckets[best]) {
+            best = k
+        }
+    }
+    .Some(buckets[best].to_f32() / 10.0)
+}
+
+pub fn document_body_font(lines: Vec<TextLine>) -> Option<str> {
+    let fonts: Vec<str> = []
+    let weights: Vec<u64> = []
+    for li in 0..lines.len() {
+        let line = lines[li]
+        for i in 0..line.items.len() {
+            let it = line.items[i]
+            if it.is_bold { continue }
+            let w = count_cps(it.text.trim())
+            let found: Option<u64> = .None
+            for k in 0..fonts.len() {
+                if fonts[k] == it.font { found = .Some(k); break }
+            }
+            if found is .Some(k) { weights[k] += w }
+            else { fonts.push(it.font.clone()); weights.push(w) }
+        }
+    }
+    if fonts.len() == 0 { return .None }
+    let best: u64 = 0u64
+    for k in 1..fonts.len() {
+        if weights[k] > weights[best] || (weights[k] == weights[best] && fonts[k] < fonts[best]) {
+            best = k
+        }
+    }
+    .Some(fonts[best].clone())
+}
+
+pub fn document_body_x_bucket(lines: Vec<TextLine>) -> Option<i32> {
+    let buckets: Vec<i32> = []
+    let weights: Vec<u64> = []
+    for li in 0..lines.len() {
+        let line = lines[li]
+        if line.items.len() == 0 { continue }
+        if line_is_mostly_bold(line) { continue }
+        let first = line.items[0]
+        let w = count_cps(line_plain_text(line).trim())
+        let bucket = (first.x / X_BUCKET_POINTS).round().to_i32()
+        let found: Option<u64> = .None
+        for k in 0..buckets.len() {
+            if buckets[k] == bucket { found = .Some(k); break }
+        }
+        if found is .Some(k) { weights[k] += w }
+        else { buckets.push(bucket); weights.push(w) }
+    }
+    if buckets.len() == 0 { return .None }
+    let best: u64 = 0u64
+    for k in 1..buckets.len() {
+        if weights[k] > weights[best] || (weights[k] == weights[best] && buckets[k] < buckets[best]) {
+            best = k
+        }
+    }
+    .Some(buckets[best])
+}
+
+pub fn visual_style(line: TextLine) -> Option<VisualStyle> {
+    if line.items.len() == 0 { return .None }
+    let font = match dominant_font(line) {
+        .Some(f) => f,
+        .None => return .None,
+    }
+    let first = line.items[0]
+    .Some(VisualStyle {
+        font,
+        x_bucket: (first.x / X_BUCKET_POINTS).round().to_i32(),
+        bold: line_is_mostly_bold(line),
+    })
+}
+
+pub fn roman_value(token: str) -> Option<u32> {
+    if token.len() == 0u64 || token.len() > 8u64 { return .None }
+    let values: Vec<u32> = []
+    for c in token.chars() {
+        if c == 73u32 { values.push(1u32) }
+        else if c == 86u32 { values.push(5u32) }
+        else if c == 88u32 { values.push(10u32) }
+        else if c == 76u32 { values.push(50u32) }
+        else if c == 67u32 { values.push(100u32) }
+        else { return .None }
+    }
+    let total: i32 = 0i32
+    for idx in 0..values.len() {
+        let current = values[idx]
+        if idx + 1u64 < values.len() && current < values[idx + 1u64] {
+            total -= current.to_i32()
+        } else {
+            total += current.to_i32()
+        }
+    }
+    if total > 0i32 { .Some(total.to_u32()) } else { .None }
+}
+
+pub fn parse_numbering(text: str) -> Option<(i32, u64, Vec<u32>)> {
+    let words = text.split_whitespace()
+    if words.len() == 0u64 { return .None }
+    let first = words[0]
+    let last_b: u8 = 0u8
+    for c in first.chars() { last_b = char_u32(c).to_u8() }
+    let has_delimiter = last_b == 46u8 || last_b == 41u8 || last_b == 58u8
+    if !has_delimiter { return .None }
+    let token = first.trim_matches(".:)")
+    if token.len() == 0u64 { return .None }
+    let parts = token.split(".")
+    let decimal: Vec<u32> = []
+    let dec_ok = parts.len() > 0u64
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.len() == 0u64 || p.len() > 3u64 { dec_ok = false; break }
+        let v: u32 = 0u32
+        for c in p.chars() {
+            if c < 48u32 || c > 57u32 { dec_ok = false; break }
+            v = v * 10u32 + (c - 48u32)
+        }
+        if !dec_ok { break }
+        decimal.push(v)
+    }
+    if dec_ok && decimal.len() > 0u64 {
+        return .Some((0i32, decimal.len(), decimal))
+    }
+    match roman_value(token) {
+        .Some(v) => .Some((1i32, 1u64, [v])),
+        .None => .None,
+    }
+}
+
+pub fn has_additional_decimal_numbering(text: str) -> bool {
+    let words = text.split_whitespace()
+    for wi in 1..words.len() {
+        let word = words[wi]
+        let token = ""
+        for c in word.chars() {
+            if (c >= 48u32 && c <= 57u32) || c == 46u32 { std.text.push_char(mut token, c) }
+        }
+        let parts = token.split(".")
+        let nonempty: Vec<str> = []
+        for i in 0..parts.len() {
+            if parts[i].len() > 0u64 { nonempty.push(parts[i].clone()) }
+        }
+        if nonempty.len() < 2u64 { continue }
+        let first = nonempty[0]
+        let first_digits = first.len() > 0u64
+        for c in first.chars() {
+            if !(c >= 48u32 && c <= 57u32) { first_digits = false; break }
+        }
+        if !first_digits { continue }
+        let all_digits = true
+        for k in 0..nonempty.len() {
+            for c in nonempty[k].chars() {
+                if !(c >= 48u32 && c <= 57u32) { all_digits = false; break }
+            }
+            if !all_digits { break }
+        }
+        if all_digits { return true }
+    }
+    false
+}
+
+pub fn numbering_forms_hierarchy(left: Vec<u32>, right: Vec<u32>) -> bool {
+    if left.len() == right.len() { return false }
+    let n = std.num.min<u64>(left.len(), right.len())
+    let left_prefix = true
+    let right_prefix = true
+    for i in 0..n {
+        if left[i] != right[i] { left_prefix = false; right_prefix = false; break }
+    }
+    left_prefix || right_prefix
+}
+
+pub fn numbering_has_section_separation(left: HeadingCandidate, right: HeadingCandidate, lines: Vec<TextLine>) -> bool {
+    if lines[left.line_idx].page != lines[right.line_idx].page { return true }
+    let a = left.line_idx
+    let b = right.line_idx
+    let diff = if a > b { a - b } else { b - a }
+    diff >= 3u64
+}
+
+pub fn has_displaced_baseline_peer(lines: Vec<TextLine>, line_idx: u64) -> bool {
+    let line = lines[line_idx]
+    if line.items.len() == 0 { return false }
+    let x = line.items[0].x
+    let items: Vec<TextItem> = []
+    for i in 0..line.items.len() { items.push(line.items[i].clone()) }
+    // sort by x
+    for a in 1..items.len() {
+        let key = items[a].clone()
+        let b = a
+        while b > 0 && items[b - 1u64].x > key.x {
+            items[b] = items[b - 1u64].clone()
+            b -= 1
+        }
+        items[b] = key
+    }
+    for i in 1..items.len() {
+        let left_edge = items[i - 1u64].x + std.f32.max(items[i - 1u64].width, 0.0)
+        if items[i].x - left_edge >= X_BUCKET_POINTS { return true }
+    }
+    for oi in 0..lines.len() {
+        if oi == line_idx { continue }
+        let other = lines[oi]
+        if other.page != line.page { continue }
+        if std.f32.abs(other.y - line.y) > BASELINE_PEER_TOLERANCE { continue }
+        if other.items.len() == 0 { continue }
+        if std.f32.abs(other.items[0].x - x) >= X_BUCKET_POINTS { return true }
+    }
+    false
+}
+
+pub fn complete_sidebar_label(text: str) -> bool {
+    let trimmed = text.trim()
+    if trimmed.ends_with("-") { return false }
+    let words = trimmed.split_whitespace()
+    if words.len() == 0u64 { return false }
+    let last_word = words[words.len() - 1u64].lower()
+    let cont = ["a", "an", "and", "as", "at", "by", "for", "from", "in", "of", "on", "or", "the", "to", "with"]
+    for i in 0..cont.len() {
+        if last_word == cont[i] { return false }
+    }
+    if words.len() == 2u64 {
+        let w0 = words[0]
+        let w1 = words[1]
+        let w0_alpha = count_cps(w0) == 1u64
+        for c in w0.chars() { if !is_alphabetic_cp(c) { w0_alpha = false; break } }
+        let w1_digits = w1.len() > 0u64
+        for c in w1.chars() { if !(c >= 48u32 && c <= 57u32) { w1_digits = false; break } }
+        if w0_alpha && w1_digits { return false }
+    }
+    true
+}
+
+pub fn title_like(text: str, numbered: bool, bold: bool) -> bool {
+    let trimmed = text.trim()
+    let words = trimmed.split_whitespace()
+    let word_count = words.len()
+    let char_count = count_cps(trimmed)
+    if word_count < 1u64 || word_count > 12u64 || char_count < 4u64 || char_count > 140u64 { return false }
+    let has_alpha = false
+    for c in trimmed.chars() { if is_alphabetic_cp(c) { has_alpha = true; break } }
+    if !has_alpha { return false }
+    let last_c: std.text.Char = 0u32
+    for c in trimmed.chars() { last_c = c }
+    if last_c == 46u32 || last_c == 44u32 || last_c == 59u32 { return false }
+    if starts_with_bullet_marker(trimmed) || is_caption_line(trimmed) || is_toc_entry_line(trimmed) || is_heading_fragment(trimmed) {
+        return false
+    }
+    if !numbered && is_list_item(trimmed) { return false }
+    let alpha_words: u64 = 0
+    let capitalized: u64 = 0
+    for wi in 0..words.len() {
+        let word = words[wi]
+        let first_alpha: std.text.Char = 0u32
+        let have = false
+        for c in word.chars() {
+            if is_alphabetic_cp(c) { first_alpha = c; have = true; break }
+        }
+        if have {
+            alpha_words += 1u64
+            if is_upper_cp(first_alpha) { capitalized += 1u64 }
+        }
+    }
+    numbered || bold || capitalized * 2u64 >= std.num.max<u64>(alpha_words, 1u64)
+}
+
+pub fn sequence_level(candidate: HeadingCandidate, base_size: f32, heading_tiers: Vec<f32>) -> u64 {
+    if candidate.has_numbering {
+        return std.num.clamp<u64>(candidate.numbering_depth, 1u64, 6u64)
+    }
+    match detect_header_level(candidate.font_size, base_size, heading_tiers, candidate.style.bold) {
+        .Some(level) => level,
+        .None => bold_heading_level(heading_tiers),
+    }
+}
+
+pub fn classify_heading_sequences(
+    lines: Vec<TextLine>,
+    base_size: f32,
+    heading_tiers: Vec<f32>,
+    isolated_lines: Vec<u64>,
+    excluded_lines: Vec<u64>,
+) -> Vec<(u64, u64)> {
+    let body_font = document_body_font(lines)
+    let body_x_bucket = document_body_x_bucket(lines)
+    let candidates: Vec<HeadingCandidate> = []
+    for line_idx in 0..lines.len() {
+        let excluded = false
+        for k in 0..excluded_lines.len() { if excluded_lines[k] == line_idx { excluded = true; break } }
+        if excluded { continue }
+        let line = lines[line_idx]
+        if line.items.len() == 0 { continue }
+        let font_size = match dominant_font_size(line) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if font_size < base_size * MIN_FONT_RATIO { continue }
+        let text = line_plain_text(line)
+        let numbering = parse_numbering(text.trim())
+        if numbering is .Some(_) && has_additional_decimal_numbering(text.trim()) { continue }
+        let style = match visual_style(line) {
+            .Some(s) => s,
+            .None => continue,
+        }
+        if !title_like(text.trim(), numbering is .Some(_), style.bold) { continue }
+        let cand = HeadingCandidate {
+            line_idx,
+            font_size,
+            style,
+            has_numbering: numbering is .Some(_),
+            numbering_kind: 0i32,
+            numbering_depth: 0u64,
+            numbering_parts: [],
+        }
+        if numbering is .Some((kind, depth, parts)) {
+            cand.numbering_kind = kind
+            cand.numbering_depth = depth
+            cand.numbering_parts = parts
+        }
+        candidates.push(cand)
+    }
+
+    let decisions: Vec<(u64, u64)> = []
+    let eligible_line_count: u64 = 0
+    for line_idx in 0..lines.len() {
+        let excluded = false
+        for k in 0..excluded_lines.len() { if excluded_lines[k] == line_idx { excluded = true; break } }
+        if !excluded && lines[line_idx].items.len() > 0 { eligible_line_count += 1u64 }
+    }
+    let sparse_candidate_population = candidates.len() * 100u64 <= eligible_line_count * MAX_SEQUENCE_DENSITY_PERCENT
+
+    // Group candidates by visual style.
+    let groups: Vec<Vec<u64>> = []
+    let group_styles: Vec<VisualStyle> = []
+    for ci in 0..candidates.len() {
+        let c = candidates[ci]
+        let found: Option<u64> = .None
+        for g in 0..group_styles.len() {
+            let s = group_styles[g]
+            if s.font == c.style.font && s.x_bucket == c.style.x_bucket && s.bold == c.style.bold {
+                found = .Some(g)
+                break
+            }
+        }
+        if found is .Some(g) { groups[g].push(ci) }
+        else {
+            group_styles.push(VisualStyle { font: c.style.font.clone(), x_bucket: c.style.x_bucket, bold: c.style.bold })
+            groups.push([ci])
+        }
+    }
+
+    for gi in 0..groups.len() {
+        let group = groups[gi]
+        let style = group_styles[gi]
+        let max_sequence_lines = std.num.max<u64>(eligible_line_count * MAX_SEQUENCE_DENSITY_PERCENT / 100u64, 4u64)
+        if group.len() < 2u64 || group.len() > max_sequence_lines { continue }
+        let distinct_bold_face = false
+        if style.bold {
+            distinct_bold_face = true
+            if body_font is .Some(bf) {
+                if style.font == bf { distinct_bold_face = false }
+            }
+        }
+        let supported_numbered: Vec<u64> = []
+        for k in 0..group.len() {
+            let c = candidates[group[k]]
+            if c.has_numbering {
+                let ok = c.font_size >= base_size * 1.05
+                if !ok && c.style.bold {
+                    ok = true
+                    if body_font is .Some(bf) {
+                        if c.style.font == bf { ok = false }
+                    }
+                }
+                if ok { supported_numbered.push(group[k]) }
+            }
+        }
+        let hierarchical_lines: Vec<u64> = []
+        for li in 0..supported_numbered.len() {
+            let left = candidates[supported_numbered[li]]
+            for ri in li + 1..supported_numbered.len() {
+                let right = candidates[supported_numbered[ri]]
+                if left.numbering_kind == right.numbering_kind
+                    && numbering_forms_hierarchy(left.numbering_parts, right.numbering_parts)
+                    && numbering_has_section_separation(left, right, lines)
+                {
+                    if !contains_u64(hierarchical_lines, left.line_idx) { hierarchical_lines.push(left.line_idx) }
+                    if !contains_u64(hierarchical_lines, right.line_idx) { hierarchical_lines.push(right.line_idx) }
+                }
+            }
+        }
+        let min_size: f32 = 1.0e30
+        let max_size: f32 = -1.0e30
+        for k in 0..group.len() {
+            let c = candidates[group[k]]
+            if c.font_size < min_size { min_size = c.font_size }
+            if c.font_size > max_size { max_size = c.font_size }
+        }
+        let labels: Vec<str> = []
+        for k in 0..group.len() {
+            let t = line_plain_text(lines[candidates[group[k]].line_idx]).trim().lower()
+            if !contains_str(labels, t) { labels.push(t) }
+        }
+        let fixed_size_sidebar_evidence = max_size - min_size < 0.4 && labels.len() >= 2u64
+        if fixed_size_sidebar_evidence {
+            for k in 0..group.len() {
+                let c = candidates[group[k]]
+                let t = line_plain_text(lines[c.line_idx])
+                if !complete_sidebar_label(t) || has_displaced_baseline_peer(lines, c.line_idx) {
+                    fixed_size_sidebar_evidence = false
+                    break
+                }
+            }
+        }
+        let displaced_sidebar = distinct_bold_face && sparse_candidate_population
+            && (max_size - min_size >= 0.4 || fixed_size_sidebar_evidence)
+        if displaced_sidebar {
+            let first_page = lines[candidates[group[0]].line_idx].page
+            for k in 0..group.len() {
+                if lines[candidates[group[k]].line_idx].page != first_page { displaced_sidebar = false; break }
+            }
+        }
+        if displaced_sidebar {
+            for k in 1..group.len() {
+                let a = candidates[group[k - 1u64]].line_idx
+                let b = candidates[group[k]].line_idx
+                let diff = if b > a { b - a } else { 0u64 }
+                if diff < 4u64 { displaced_sidebar = false; break }
+            }
+        }
+        if displaced_sidebar {
+            match body_x_bucket {
+                .Some(bx) => {
+                    let d = style.x_bucket - bx
+                    let ad = if d < 0 { -d } else { d }
+                    if ad < 4 { displaced_sidebar = false }
+                },
+                .None => displaced_sidebar = false,
+            }
+        }
+        if displaced_sidebar {
+            for k in 0..group.len() {
+                if candidates[group[k]].font_size >= base_size * 0.95 { displaced_sidebar = false; break }
+            }
+        }
+        if hierarchical_lines.len() == 0 && !displaced_sidebar { continue }
+        for k in 0..group.len() {
+            let c = candidates[group[k]]
+            let in_hier = contains_u64(hierarchical_lines, c.line_idx)
+            if !displaced_sidebar && !in_hier { continue }
+            let level = sequence_level(c, base_size, heading_tiers)
+            decisions.push((c.line_idx, level))
+        }
+    }
+    decisions
+}
+
+priv fn contains_u64(v: Vec<u64>, x: u64) -> bool {
+    for i in 0..v.len() { if v[i] == x { return true } }
+    false
+}
+
+priv fn contains_str(v: Vec<str>, x: str) -> bool {
+    for i in 0..v.len() { if v[i] == x { return true } }
+    false
+}

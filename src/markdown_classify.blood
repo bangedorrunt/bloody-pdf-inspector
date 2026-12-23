@@ -1,0 +1,145 @@
+namespace pdf_inspector
+
+// Line classification: captions, lists, code detection.
+// Ported from reference/pdf-inspector/src/markdown/classify.rs.
+
+pub fn is_caption_line(text: str) -> bool {
+    let trimmed = text.trim()
+    let always = ["Figura ", "Fig. ", "Fig ", "Tabela ", "Source:", "Fonte:", "Source ", "Fonte ", "Note:", "Nota:", "Chart ", "Gráfico ", "Graph ", "Diagram ", "Image ", "Imagem ", "Photo ", "Foto "]
+    for i in 0..always.len() {
+        if trimmed.starts_with(always[i]) { return true }
+    }
+    for i in 0..2 {
+        let prefix = if i == 0 { "Figure " } else { "Table " }
+        if trimmed.starts_with(prefix) {
+            let rest = trimmed[prefix.len()..].trim_start()
+            if rest.len() > 0 {
+                let b = rest.byte(0)
+                if (b >= '0' && b <= '9') || b == '(' || b == '#' { return true }
+            }
+        }
+    }
+    let lower = trimmed.lower()
+    for i in 0..2 {
+        let prefix = if i == 0 { "figure " } else { "table " }
+        if lower.starts_with(prefix) {
+            let rest = lower[prefix.len()..].trim_start()
+            if rest.len() > 0 {
+                let b = rest.byte(0)
+                if (b >= '0' && b <= '9') || b == '(' || b == '#' { return true }
+            }
+        }
+    }
+    if lower.starts_with("source:") { return true }
+    false
+}
+
+pub fn starts_with_bullet_marker(text: str) -> bool {
+    let trimmed = text.trim_start()
+    trimmed.starts_with("• ") || trimmed.starts_with("● ") || trimmed.starts_with("○ ") || trimmed.starts_with("◦ ")
+        || trimmed.starts_with("- ") || trimmed.starts_with("* ")
+}
+
+pub fn is_list_item(text: str) -> bool {
+    let trimmed = text.trim_start()
+    if trimmed.starts_with("• ") || trimmed.starts_with("- ") || trimmed.starts_with("* ")
+        || trimmed.starts_with("○ ") || trimmed.starts_with("● ") || trimmed.starts_with("◦ ")
+    {
+        return true
+    }
+    let first = ""
+    let count: u64 = 0
+    for c in trimmed.chars() {
+        if count >= 5 { break }
+        std.text.push_char(mut first, c)
+        count += 1
+    }
+    let has_digit = false
+    for c in first.chars() {
+        if c >= 48u32 && c <= 57u32 { has_digit = true; break }
+    }
+    if has_digit {
+        let idx: Option<u64> = .None
+        for i in 0..first.len() {
+            let b = first.byte(i)
+            if b == '.' || b == ')' { idx = .Some(i); break }
+        }
+        if idx is .Some(k) {
+            let prefix = first[0..k]
+            let all_digits = prefix.len() > 0
+            for c in prefix.chars() {
+                if !(c >= 48u32 && c <= 57u32) { all_digits = false; break }
+            }
+            if all_digits { return true }
+        }
+    }
+    if trimmed.len() >= 2 {
+        let b0 = trimmed.byte(0)
+        let b1 = trimmed.byte(1)
+        let alpha = (b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z')
+        if alpha && (b1 == '.' || b1 == ')') { return true }
+        if b0 == '(' && trimmed.len() >= 3 && trimmed.byte(2) == ')' { return true }
+    }
+    false
+}
+
+pub fn format_list_item(text: str) -> str {
+    let trimmed = text.trim_start()
+    let bullets = ["•", "○", "●", "◦"]
+    for i in 0..bullets.len() {
+        let b = bullets[i]
+        if trimmed.starts_with(b) {
+            let rest = trimmed[b.len()..].trim_start()
+            let out = "- "
+            out.push(rest)
+            return out
+        }
+        let wrappers = ["**", "*", "<u>"]
+        for k in 0..wrappers.len() {
+            let w = wrappers[k]
+            if trimmed.starts_with(w) {
+                let after = trimmed[w.len()..]
+                if after.starts_with(b) {
+                    let rest = after[b.len()..].trim_start()
+                    let out = "- "
+                    out.push(w)
+                    out.push(rest)
+                    return out
+                }
+            }
+        }
+    }
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") { return trimmed.clone() }
+    trimmed.clone()
+}
+
+pub fn is_code_like(text: str) -> bool {
+    let trimmed = text.trim()
+    let patterns = ["import ", "export ", "from ", "const ", "let ", "var ", "function ", "class ", "def ", "pub fn ", "fn ", "async fn ", "impl ", "=> ", "-> ", ":: ", ":= "]
+    for i in 0..patterns.len() {
+        if trimmed.starts_with(patterns[i]) { return true }
+    }
+    let special: u64 = 0
+    for c in trimmed.chars() {
+        if c == 123u32 || c == 125u32 || c == 40u32 || c == 41u32 || c == 91u32 || c == 93u32 || c == 59u32 || c == 61u32 || c == 60u32 || c == 62u32 {
+            special += 1
+        }
+    }
+    if special >= 3 && trimmed.len() < 200 { return true }
+    if trimmed.ends_with(";") || trimmed.ends_with("{") || trimmed.ends_with("}") { return true }
+    false
+}
+
+pub fn line_is_monospace(line: TextLine) -> bool {
+    let mono: u64 = 0
+    let total: u64 = 0
+    for i in 0..line.items.len() {
+        let item = line.items[i]
+        let text = item.text.trim()
+        let chars = count_cps(text)
+        total += chars
+        let looks_like_link = item.is_underline || text.contains("://") || text.starts_with("www.")
+        if is_monospace_font(item.font) && !looks_like_link { mono += chars }
+    }
+    total > 0 && mono * 10 >= total * 9
+}

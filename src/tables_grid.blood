@@ -2,6 +2,7 @@ namespace pdf_inspector
 
 // Column/row boundary detection and cell assignment for heuristic tables.
 
+@derive(Copy)
 priv struct ClusterInfo {
     center: f32,
     count: u64,

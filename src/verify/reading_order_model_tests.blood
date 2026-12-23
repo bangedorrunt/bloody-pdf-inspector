@@ -1,0 +1,76 @@
+namespace pdf_inspector.verify.reading_order_model
+
+test "reading order model: exhaustive exploration and conformance over real layout" {
+    let sp = verify.spec<ReadingModel, ReadingState, ReadingAct>(ReadingModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "reading_order_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "reading_order_model" })
+    if proof is verify.Proof.Proved { .. } { assert true } else { assert false }
+}
+
+test "reading order model: planted dropped-item bug is caught" {
+    let mutant = verify.spec<ReadingModel, ReadingState, ReadingAct>(ReadingModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "reading_order_model_mutant_drop" }).verdict
+    let verdict = verify.breaks("drop-item", proof, op: .Some("emit-all-items"), kind: .Some(verify.FailureKind.Custom("dropped-item")))
+    verdict.assert_caught()
+}
+
+test "reading order model: planted duplicate-item bug is caught" {
+    let mutant = verify.spec<ReadingModel, ReadingState, ReadingAct>(ReadingModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "reading_order_model_mutant_dup" }).verdict
+    let verdict = verify.breaks("duplicate-item", proof, op: .Some("emit-unique-items"), kind: .Some(verify.FailureKind.Custom("duplicate-item")))
+    verdict.assert_caught()
+}
+
+test "reading order model: planted zero-column bug is caught" {
+    let mutant = verify.spec<ReadingModel, ReadingState, ReadingAct>(ReadingModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "reading_order_model_mutant_cols" }).verdict
+    let verdict = verify.breaks("zero-columns", proof, op: .Some("columns-valid"), kind: .Some(verify.FailureKind.Custom("bad-columns")))
+    verdict.assert_caught()
+}
+
+test "reading order model: planted dropped-order bug is caught" {
+    let mutant = verify.spec<ReadingModel, ReadingState, ReadingAct>(ReadingModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "reading_order_model_mutant_order" }).verdict
+    let verdict = verify.breaks("drop-order", proof, op: .Some("order-all-items"), kind: .Some(verify.FailureKind.Custom("dropped-order")))
+    verdict.assert_caught()
+}
+
+test "reading order model: honest proof survives the mutation gate" {
+    let honest = verify.spec<ReadingModel, ReadingState, ReadingAct>(ReadingModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "reading_order_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "reading order model: conformance catches a broken SUT that drops items" {
+    let sp = verify.spec<ReadingModel, ReadingState, ReadingAct>(ReadingModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "reading_order_model_sut_drop" })
+    let broken = BrokenReadingSut {
+        phase: 0u8, items_count: 0u8, columns: 0u8, assigned: 0u8, ordered: 0u8,
+        emitted_items: 0u8, unique_items: 0u8, items: [], bug: 1u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "reading_order_model_sut_drop" })
+    let verdict = verify.breaks("sut-drop-item", proof, op: .Some("emit"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "reading order model: conformance catches a broken SUT that reports zero columns" {
+    let sp = verify.spec<ReadingModel, ReadingState, ReadingAct>(ReadingModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "reading_order_model_sut_cols" })
+    let broken = BrokenReadingSut {
+        phase: 0u8, items_count: 0u8, columns: 0u8, assigned: 0u8, ordered: 0u8,
+        emitted_items: 0u8, unique_items: 0u8, items: [], bug: 3u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "reading_order_model_sut_cols" })
+    let verdict = verify.breaks("sut-zero-columns", proof, op: .Some("detect-columns"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}

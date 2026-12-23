@@ -1,0 +1,132 @@
+namespace pdf_inspector
+
+// Line preprocessing: heading merging and drop cap handling.
+// Ported from reference/pdf-inspector/src/markdown/preprocess.rs.
+
+pub fn effective_heading_level(line: TextLine, base_size: f32, heading_tiers: Vec<f32>) -> Option<u64> {
+    let font = if line.items.len() > 0 { line.items[0].font_size } else { base_size }
+    detect_header_level(font, base_size, heading_tiers, line_is_mostly_bold(line))
+}
+
+pub fn merge_heading_lines(lines: Vec<TextLine>, base_size: f32, heading_tiers: Vec<f32>) -> Vec<TextLine> {
+    if lines.len() == 0 { return lines.clone() }
+    let result: Vec<TextLine> = []
+    for li in 0..lines.len() {
+        let line = lines[li]
+        let line_level = effective_heading_level(line, base_size, heading_tiers)
+        let line_font = if line.items.len() > 0 { line.items[0].font_size } else { base_size }
+        let should_merge = false
+        if result.len() > 0 && line_level is .Some(curr_level) {
+            let prev = result[result.len() - 1u64]
+            let prev_level = effective_heading_level(prev, base_size, heading_tiers)
+            let same_page = prev.page == line.page
+            let same_level = prev_level == line_level
+            let y_gap = prev.y - line.y
+            let close_enough = y_gap > 0.0 && y_gap < line_font * 2.0
+            let prev_words = line_plain_text(prev).split_whitespace().len()
+            let curr_words = line_plain_text(line).split_whitespace().len()
+            let not_too_long = prev_words + curr_words <= 20u64
+            should_merge = same_page && same_level && close_enough && not_too_long
+        }
+        if !should_merge && result.len() > 0 {
+            let prev = result[result.len() - 1u64]
+            let prev_text = line_plain_text(prev)
+            let prev_trim = prev_text.trim_end()
+            let curr_text = line_plain_text(line)
+            let curr_trim = curr_text.trim()
+            let y_gap = prev.y - line.y
+            let all_bold_prev = prev.items.len() > 0
+            for k in 0..prev.items.len() { if !prev.items[k].is_bold { all_bold_prev = false; break } }
+            let all_bold_curr = line.items.len() > 0
+            for k in 0..line.items.len() { if !line.items[k].is_bold { all_bold_curr = false; break } }
+            let curr_lower = false
+            for c in curr_trim.chars() { curr_lower = is_lower_cp(c); break }
+            let prev_last: std.text.Char = 0u32
+            for c in prev_trim.chars() { prev_last = c }
+            let prev_terminal = prev_last == 46u32 || prev_last == 58u32 || prev_last == 59u32 || prev_last == 33u32 || prev_last == 63u32
+            should_merge = line_level is .None
+                && effective_heading_level(prev, base_size, heading_tiers) is .None
+                && prev.page == line.page
+                && all_bold_prev && all_bold_curr
+                && y_gap > 0.0 && y_gap < line_font * 1.6
+                && curr_lower
+                && !prev_terminal
+                && prev_trim.split_whitespace().len() + curr_trim.split_whitespace().len() <= 20u64
+        }
+        if should_merge {
+            let last = result.len() - 1u64
+            if line.items.len() > 0 {
+                let first_item = line.items[0].clone()
+                let space_item = first_item.clone()
+                space_item.text = " "
+                space_item.text.push(first_item.text.trim_start())
+                result[last].items.push(space_item)
+            }
+            for k in 1..line.items.len() {
+                result[last].items.push(line.items[k].clone())
+            }
+        } else {
+            result.push(line.clone())
+        }
+    }
+    result
+}
+
+pub fn merge_drop_caps(lines: Vec<TextLine>, base_size: f32) -> Vec<TextLine> {
+    let result: Vec<TextLine> = []
+    for li in 0..lines.len() {
+        let line = lines[li]
+        let text = line_plain_text(line)
+        let trimmed = text.trim()
+        let first_size = if line.items.len() > 0 { line.items[0].font_size } else { 0.0 }
+        let first_upper = false
+        for c in trimmed.chars() { first_upper = is_upper_cp(c); break }
+        let is_drop_cap = count_cps(trimmed) <= 2u64 && first_size >= base_size * 2.5 && first_upper
+        if is_drop_cap {
+            let drop_char: std.text.Char = 0u32
+            for c in trimmed.chars() { drop_char = c; break }
+            let target_idx: Option<u64> = .None
+            for idx in 0..result.len() {
+                let prev_line = result[idx]
+                if prev_line.page != line.page { continue }
+                let prev_text = line_plain_text(prev_line)
+                let prev_trimmed = prev_text.trim()
+                let starts_lower = false
+                for c in prev_trimmed.chars() { starts_lower = is_lower_cp(c); break }
+                if starts_lower {
+                    let is_para_start = idx == 0u64
+                    if !is_para_start {
+                        let before = line_plain_text(result[idx - 1u64])
+                        let before_trimmed = before.trim()
+                        let before_lower = false
+                        let have = false
+                        for c in before_trimmed.chars() { before_lower = is_lower_cp(c); have = true; break }
+                        is_para_start = !have || !before_lower
+                    }
+                    if is_para_start {
+                        target_idx = .Some(idx)
+                        break
+                    }
+                }
+            }
+            if target_idx is .Some(idx) {
+                if result[idx].items.len() > 0 {
+                    let first_item = result[idx].items[0]
+                    let prev_text = first_item.text.trim()
+                    let new_text = ""
+                    std.text.push_scalar(mut new_text, char_u32(drop_char))
+                    new_text.push(prev_text)
+                    first_item.text = new_text
+                    let any_rewrite = false
+                    for k in 0..line.items.len() {
+                        if line.items[k].legacy_symbol_rewrite { any_rewrite = true; break }
+                    }
+                    if any_rewrite { first_item.legacy_symbol_rewrite = true }
+                }
+            }
+            continue
+        }
+        result.push(line.clone())
+    }
+    result
+}

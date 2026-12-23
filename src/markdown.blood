@@ -1,510 +1,33 @@
 namespace pdf_inspector
 
-// ---------------------------------------------------------------------------
-// Line classification
-// ---------------------------------------------------------------------------
-
-pub fn is_caption_line(text: str) -> bool {
-    let trimmed = text.trim()
-    let always = ["Figura ", "Fig. ", "Fig ", "Tabela ", "Source:", "Fonte:", "Source ", "Fonte ", "Note:", "Nota:", "Chart ", "Gráfico ", "Graph ", "Diagram ", "Image ", "Imagem ", "Photo ", "Foto "]
-    for i in 0..always.len() {
-        if trimmed.starts_with(always[i]) { return true }
-    }
-    for i in 0..2 {
-        let prefix = if i == 0 { "Figure " } else { "Table " }
-        if trimmed.starts_with(prefix) {
-            let rest = trimmed[prefix.len()..].trim_start()
-            if rest.len() > 0 {
-                let b = rest.byte(0)
-                if (b >= '0' && b <= '9') || b == '(' || b == '#' { return true }
-            }
-        }
-    }
-    let lower = trimmed.lower()
-    for i in 0..2 {
-        let prefix = if i == 0 { "figure " } else { "table " }
-        if lower.starts_with(prefix) {
-            let rest = lower[prefix.len()..].trim_start()
-            if rest.len() > 0 {
-                let b = rest.byte(0)
-                if (b >= '0' && b <= '9') || b == '(' || b == '#' { return true }
-            }
-        }
-    }
-    if lower.starts_with("source:") { return true }
-    false
-}
-
-pub fn starts_with_bullet_marker(text: str) -> bool {
-    let trimmed = text.trim_start()
-    trimmed.starts_with("• ") || trimmed.starts_with("● ") || trimmed.starts_with("○ ") || trimmed.starts_with("◦ ")
-        || trimmed.starts_with("- ") || trimmed.starts_with("* ")
-}
-
-pub fn is_list_item(text: str) -> bool {
-    let trimmed = text.trim_start()
-    if trimmed.starts_with("• ") || trimmed.starts_with("- ") || trimmed.starts_with("* ")
-        || trimmed.starts_with("○ ") || trimmed.starts_with("● ") || trimmed.starts_with("◦ ")
-    {
-        return true
-    }
-    let first = ""
-    let count: u64 = 0
-    for c in trimmed.chars() {
-        if count >= 5 { break }
-        std.text.push_char(mut first, c)
-        count += 1
-    }
-    let has_digit = false
-    for c in first.chars() {
-        if c >= 48u32 && c <= 57u32 { has_digit = true; break }
-    }
-    if has_digit {
-        let idx: Option<u64> = .None
-        for i in 0..first.len() {
-            let b = first.byte(i)
-            if b == '.' || b == ')' { idx = .Some(i); break }
-        }
-        if idx is .Some(k) {
-            let prefix = first[0..k]
-            let all_digits = prefix.len() > 0
-            for c in prefix.chars() {
-                if !(c >= 48u32 && c <= 57u32) { all_digits = false; break }
-            }
-            if all_digits { return true }
-        }
-    }
-    if trimmed.len() >= 2 {
-        let b0 = trimmed.byte(0)
-        let b1 = trimmed.byte(1)
-        let alpha = (b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z')
-        if alpha && (b1 == '.' || b1 == ')') { return true }
-        if b0 == '(' && trimmed.len() >= 3 && trimmed.byte(2) == ')' { return true }
-    }
-    false
-}
-
-pub fn format_list_item(text: str) -> str {
-    let trimmed = text.trim_start()
-    let bullets = ["•", "○", "●", "◦"]
-    for i in 0..bullets.len() {
-        let b = bullets[i]
-        if trimmed.starts_with(b) {
-            let rest = trimmed[b.len()..].trim_start()
-            let out = "- "
-            out.push(rest)
-            return out
-        }
-        let wrappers = ["**", "*", "<u>"]
-        for k in 0..wrappers.len() {
-            let w = wrappers[k]
-            if trimmed.starts_with(w) {
-                let after = trimmed[w.len()..]
-                if after.starts_with(b) {
-                    let rest = after[b.len()..].trim_start()
-                    let out = "- "
-                    out.push(w)
-                    out.push(rest)
-                    return out
-                }
-            }
-        }
-    }
-    if trimmed.starts_with("- ") || trimmed.starts_with("* ") { return trimmed.clone() }
-    trimmed.clone()
-}
-
-pub fn is_code_like(text: str) -> bool {
-    let trimmed = text.trim()
-    let patterns = ["import ", "export ", "from ", "const ", "let ", "var ", "function ", "class ", "def ", "pub fn ", "fn ", "async fn ", "impl ", "=> ", "-> ", ":: ", ":= "]
-    for i in 0..patterns.len() {
-        if trimmed.starts_with(patterns[i]) { return true }
-    }
-    let special: u64 = 0
-    for c in trimmed.chars() {
-        if c == 123u32 || c == 125u32 || c == 40u32 || c == 41u32 || c == 91u32 || c == 93u32 || c == 59u32 || c == 61u32 || c == 60u32 || c == 62u32 {
-            special += 1
-        }
-    }
-    if special >= 3 && trimmed.len() < 200 { return true }
-    if trimmed.ends_with(";") || trimmed.ends_with("{") || trimmed.ends_with("}") { return true }
-    false
-}
-
-pub fn line_is_monospace(line: TextLine) -> bool {
-    let mono: u64 = 0
-    let total: u64 = 0
-    for i in 0..line.items.len() {
-        let item = line.items[i]
-        let text = item.text.trim()
-        let chars = count_cps(text)
-        total += chars
-        let looks_like_link = item.is_underline || text.contains("://") || text.starts_with("www.")
-        if is_monospace_font(item.font) && !looks_like_link { mono += chars }
-    }
-    total > 0 && mono * 10 >= total * 9
-}
-
-pub fn line_is_mostly_bold(line: TextLine) -> bool {
-    let bold: u64 = 0
-    let total: u64 = 0
-    for i in 0..line.items.len() {
-        let it = line.items[i]
-        let n = count_cps(it.text.trim())
-        if it.is_bold { bold += n }
-        total += n
-    }
-    total > 0 && bold * 2 >= total
-}
-
-pub fn has_dot_leaders(text: str) -> bool {
-    if text.contains("....") { return true }
-    let spaced_run: u64 = 0
-    let prev_space = true
-    let prev_dot = false
-    for ch in text.chars() {
-        if ch == 46u32 && prev_space { spaced_run += 1 }
-        else if ch == 32u32 && prev_dot { }
-        else { spaced_run = 0 }
-        if spaced_run >= 4 { return true }
-        prev_space = ch == 32u32
-        prev_dot = ch == 46u32
-    }
-    let dot_groups: u64 = 0
-    let consecutive: u64 = 0
-    for ch in text.chars() {
-        if ch == 46u32 { consecutive += 1 }
-        else {
-            if consecutive >= 3 { dot_groups += 1 }
-            consecutive = 0
-        }
-    }
-    if consecutive >= 3 { dot_groups += 1 }
-    dot_groups >= 2
-}
-
-// ---------------------------------------------------------------------------
-// Font statistics and heading detection
-// ---------------------------------------------------------------------------
-
-pub struct FontStats {
-    pub most_common_size: f32
-    pub size_counts: Vec<(i32, u64)>
-    pub total_lines: u64
-}
-
-priv fn stats_add(mut counts: Vec<(i32, u64)>, key: i32) {
-    for i in 0..counts.len() {
-        if counts[i].0 == key {
-            counts[i].1 += 1
-            return
-        }
-    }
-    counts.push((key, 1))
-}
-
-priv fn stats_count(counts: Vec<(i32, u64)>, key: i32) -> u64 {
-    for i in 0..counts.len() {
-        if counts[i].0 == key { return counts[i].1 }
-    }
-    0
-}
-
-pub fn calculate_font_stats(lines: Vec<TextLine>) -> FontStats {
-    let counts: Vec<(i32, u64)> = []
-    for li in 0..lines.len() {
-        let line = lines[li]
-        if line.items.len() > 0 {
-            let first = line.items[0]
-            if first.font_size >= 9.0 {
-                let key = (first.font_size * 10.0).to_i32()
-                stats_add(mut counts, key)
-            }
-        }
-    }
-    let total: u64 = 0
-    for i in 0..counts.len() { total += counts[i].1 }
-    let best_key: i32 = 120
-    let best_count: u64 = 0
-    let found = false
-    for i in 0..counts.len() {
-        let (key, count) = counts[i]
-        if !found || count > best_count || (count == best_count && key < best_key) {
-            best_key = key
-            best_count = count
-            found = true
-        }
-    }
-    let most_common = if found { best_key.to_f32() / 10.0 } else { 12.0 }
-    FontStats { most_common_size: most_common, size_counts: counts, total_lines: total }
-}
-
-pub fn font_size_rarity(font_size: f32, stats: FontStats) -> f32 {
-    if stats.total_lines == 0 { return 0.0 }
-    let key = (font_size * 10.0).to_i32()
-    let count = stats_count(stats.size_counts, key)
-    1.0 - (count.to_f32() / stats.total_lines.to_f32())
-}
-
-pub fn compute_heading_tiers(lines: Vec<TextLine>, base_size: f32) -> Vec<f32> {
-    let sizes: Vec<f32> = []
-    for li in 0..lines.len() {
-        let line = lines[li]
-        if line.items.len() > 0 {
-            let first = line.items[0]
-            if first.font_size / base_size >= 1.2 {
-                let text = line_plain_text(line)
-                let t = text.trim()
-                let has_alpha = false
-                for c in t.chars() {
-                    if is_alpha_cp(c) { has_alpha = true; break }
-                }
-                if t.len() > 0 && has_alpha { sizes.push(first.font_size) }
-            }
-        }
-    }
-    sizes.sort_by(|a, b| if a > b { .Less } else if a < b { .Greater } else { .Equal })
-    let tiers: Vec<f32> = []
-    for i in 0..sizes.len() {
-        let size = sizes[i]
-        let in_tier = false
-        for k in 0..tiers.len() {
-            if std.f32.abs(tiers[k] - size) < 0.5 { in_tier = true; break }
-        }
-        if !in_tier { tiers.push(size) }
-    }
-    if tiers.len() == 0 {
-        let bold_sizes: Vec<f32> = []
-        for li in 0..lines.len() {
-            let line = lines[li]
-            let text = line_plain_text(line)
-            let t = text.trim()
-            let has_alpha = false
-            for c in t.chars() { if is_alpha_cp(c) { has_alpha = true; break } }
-            if t.len() > 0 && has_alpha && line.items.len() > 0 {
-                let it = line.items[0]
-                if it.is_bold && it.font_size / base_size >= 1.05 { bold_sizes.push(it.font_size) }
-            }
-        }
-        bold_sizes.sort_by(|a, b| if a > b { .Less } else if a < b { .Greater } else { .Equal })
-        for i in 0..bold_sizes.len() {
-            let size = bold_sizes[i]
-            let in_tier = false
-            for k in 0..tiers.len() {
-                if std.f32.abs(tiers[k] - size) < 0.5 { in_tier = true; break }
-            }
-            if !in_tier { tiers.push(size) }
-        }
-    }
-    if tiers.len() > 4 { tiers.truncate(4) }
-    tiers
-}
-
-pub fn bold_heading_level(tiers: Vec<f32>) -> u64 {
-    let level = tiers.len() + 1
-    std.num.clamp<u64>(level, 2, 6)
-}
-
-pub fn detect_header_level(font_size: f32, base_size: f32, tiers: Vec<f32>, is_bold: bool) -> Option<u64> {
-    let ratio = font_size / base_size
-    if ratio >= 1.05 && ratio < 1.2 && is_bold && tiers.len() > 0 {
-        for i in 0..tiers.len() {
-            if std.f32.abs(font_size - tiers[i]) < 0.5 { return .Some(i + 1) }
-        }
-    }
-    if ratio < 1.2 { return .None }
-    if tiers.len() > 0 {
-        for i in 0..tiers.len() {
-            if std.f32.abs(font_size - tiers[i]) < 0.5 { return .Some(i + 1) }
-        }
-        if ratio >= 1.5 {
-            let level = std.num.min<u64>(tiers.len() + 1, 4)
-            return .Some(level)
-        }
-        return .None
-    }
-    if ratio >= 2.0 { .Some(1) }
-    else if ratio >= 1.5 { .Some(2) }
-    else if ratio >= 1.25 { .Some(3) }
-    else { .Some(4) }
-}
-
-pub fn compute_paragraph_threshold(lines: Vec<TextLine>, base_size: f32) -> f32 {
-    let fallback = base_size * 1.8
-    let gaps: Vec<f32> = []
-    let prev_page: u32 = 0
-    let prev_y: f32 = 0.0
-    let have_prev = false
-    for li in 0..lines.len() {
-        let line = lines[li]
-        if have_prev && line.page == prev_page {
-            let gap = prev_y - line.y
-            if gap > 0.0 && gap < base_size * 10.0 { gaps.push(gap) }
-        }
-        prev_page = line.page
-        prev_y = line.y
-        have_prev = true
-    }
-    if gaps.len() < 5 { return fallback }
-    gaps.sort()
-    let median = gaps[gaps.len() / 2]
-    std.f32.max(median * 1.3, base_size * 1.5)
-}
-
-// ---------------------------------------------------------------------------
-// Post-processing
-// ---------------------------------------------------------------------------
-
-priv fn collapse_spaces(text: str) -> str {
-    let out = ""
-    let lines = text.split("\n")
-    for li in 0..lines.len() {
-        if li > 0 { out.push("\n") }
-        let line = lines[li]
-        let trimmed = line.trim_start()
-        let lead_len = line.len() - trimmed.len()
-        if lead_len > 0 { out.push(line[0..lead_len]) }
-        let prev_space = false
-        for c in trimmed.chars() {
-            if c == 32u32 {
-                if !prev_space { out.push(" ") }
-                prev_space = true
-            } else {
-                prev_space = false
-                out.push_char(c)
-            }
-        }
-    }
-    out
-}
-
-priv fn fix_hyphenation(text: str) -> str {
-    let out = ""
-    let chars: Vec<std.text.Char> = []
-    for c in text.chars() { chars.push(c) }
-    let i: u64 = 0
-    while i < chars.len() {
-        let c = chars[i]
-        if c == 45u32 && i + 2 < chars.len() && chars[i + 1] == 10u32 {
-            let next = chars[i + 2]
-            if (next >= 97u32 && next <= 122u32) || next >= 0xC0u32 {
-                i += 2
-                continue
-            }
-        }
-        out.push_char(c)
-        i += 1
-    }
-    out
-}
-
-priv fn remove_page_numbers(text: str) -> str {
-    let out = ""
-    let lines = text.split("\n")
-    let first = true
-    for li in 0..lines.len() {
-        let line = lines[li]
-        let t = line.trim()
-        let is_page_num = t.len() > 0 && t.len() <= 4
-        if is_page_num {
-            for c in t.chars() {
-                if !(c >= 48u32 && c <= 57u32) { is_page_num = false; break }
-            }
-        }
-        if is_page_num { continue }
-        if !first { out.push("\n") }
-        out.push(line)
-        first = false
-    }
-    out
-}
-
-priv fn char_utf8_len(c: u32) -> u64 {
-    if c < 0x80u32 { 1 }
-    else if c < 0x800u32 { 2 }
-    else if c < 0x10000u32 { 3 }
-    else { 4 }
-}
-
-priv fn format_urls(text: str) -> str {
-    let out = ""
-    let lines = text.split("\n")
-    for li in 0..lines.len() {
-        if li > 0 { out.push("\n") }
-        let line = lines[li]
-        let pos: u64 = 0
-        while pos < line.len() {
-            let rest = line[pos..]
-            let f1: Option<u64> = try { .Some(rest.find("http://")?) } catch { NotFound { .. } => .None }
-            let f2: Option<u64> = try { .Some(rest.find("https://")?) } catch { NotFound { .. } => .None }
-            let idx: Option<u64> = .None
-            if f1 is .Some(a) { idx = .Some(a) }
-            if f2 is .Some(b) {
-                if idx is .None || b < (idx ?? 0u64) { idx = .Some(b) }
-            }
-            let .Some(rel) = idx else {
-                out.push(rest)
-                break
-            }
-            let start = pos + rel
-            out.push(line[pos..start])
-            let url_end = start
-            for c in line[start..].chars() {
-                if c == 32u32 || c == 41u32 || c == 62u32 || c == 93u32 || c == 44u32 { break }
-                url_end += char_utf8_len(c)
-            }
-            let url = line[start..url_end]
-            out.push("[")
-            out.push(url)
-            out.push("](")
-            out.push(url)
-            out.push(")")
-            if url_end <= pos { break }
-            pos = url_end
-        }
-    }
-    out
-}
-
-pub fn clean_markdown(text: str, options: MarkdownOptions) -> str {
-    let t = collapse_spaces(text)
-    if options.fix_hyphenation { t = fix_hyphenation(t) }
-    if options.remove_page_numbers { t = remove_page_numbers(t) }
-    if options.format_urls { t = format_urls(t) }
-    t = collapse_spaces(t)
-    while t.contains("\n\n\n") { t = t.replace("\n\n\n", "\n\n") }
-    let trimmed = t.trim()
-    let out = trimmed.clone()
-    out.push("\n")
-    out
-}
-
-// ---------------------------------------------------------------------------
-// Plain-text conversion
-// ---------------------------------------------------------------------------
+// Positioned items to Markdown: document pipeline, table insertion, and
+// public entry points. Ported from reference/pdf-inspector/src/markdown/mod.rs.
 
 pub fn to_markdown(text: str, options: MarkdownOptions) -> str {
     let output = ""
-    let in_list = false
     let in_code_block = false
     let lines = text.split("\n")
     for li in 0..lines.len() {
         let line = lines[li]
         let trimmed = line.trim()
-        if trimmed.len() == 0 {
-            if in_list { in_list = false }
-            if in_code_block { output.push("```\n"); in_code_block = false }
+        if trimmed.len() == 0u64 {
+            if in_code_block {
+                output.push("```\n")
+                in_code_block = false
+            }
             output.push("\n")
             continue
         }
         if options.detect_lists && is_list_item(trimmed) {
             output.push(format_list_item(trimmed))
             output.push("\n")
-            in_list = true
             continue
         }
         if options.detect_code && is_code_like(trimmed) {
-            if !in_code_block { output.push("```\n"); in_code_block = true }
+            if !in_code_block {
+                output.push("```\n")
+                in_code_block = true
+            }
             output.push(trimmed)
             output.push("\n")
             continue
@@ -519,72 +42,10 @@ pub fn to_markdown(text: str, options: MarkdownOptions) -> str {
     output
 }
 
-priv fn find_isolated_lines(lines: Vec<TextLine>, base_size: f32, para_threshold: f32) -> Vec<bool> {
-    let set: Vec<bool> = []
-    for i in 0..lines.len() { set.push(false) }
-    for i in 0..lines.len() {
-        let line = lines[i]
-        let plain = line_plain_text(line)
-        let trimmed = plain.trim()
-        let words = trimmed.split_whitespace()
-        let word_count = words.len()
-        if word_count < 1 || word_count > 6 || trimmed.len() <= 3 { continue }
-        let font_size = if line.items.len() > 0 { line.items[0].font_size } else { 0.0 }
-        if font_size < base_size * 0.95 { continue }
-        if is_list_item(trimmed) || is_caption_line(trimmed) { continue }
-        let last_char: std.text.Char = 32u32
-        for c in trimmed.chars() { last_char = c }
-        if last_char == 45u32 || last_char == 44u32 || last_char == 59u32 { continue }
-        let last_word = words[word_count - 1].lower()
-        let cont = ["the", "a", "an", "and", "or", "of", "in", "to", "for", "with", "by", "on", "at", "from", "as", "is", "are", "was", "were", "be", "that", "this", "their", "its", "our", "your", "has", "have", "had", "not"]
-        let is_cont = false
-        for k in 0..cont.len() { if last_word == cont[k] { is_cont = true; break } }
-        if is_cont { continue }
-        let break_before = if i == 0 { true } else {
-            let prev = lines[i - 1]
-            prev.page != line.page || std.f32.abs(prev.y - line.y) > para_threshold
-        }
-        let break_after = if i + 1 >= lines.len() { true } else {
-            let next = lines[i + 1]
-            next.page != line.page || std.f32.abs(line.y - next.y) > para_threshold
-        }
-        if !break_before || !break_after { continue }
-        set[i] = true
-    }
-    // Density guard per page.
-    let pages: Vec<u32> = []
-    let totals: Vec<u64> = []
-    let isolated_counts: Vec<u64> = []
-    for i in 0..lines.len() {
-        let p = lines[i].page
-        let idx: Option<u64> = .None
-        for k in 0..pages.len() { if pages[k] == p { idx = .Some(k); break } }
-        let k = match idx {
-            .Some(k) => k,
-            .None => { pages.push(p); totals.push(0); isolated_counts.push(0); pages.len() - 1 },
-        }
-        totals[k] += 1
-        if set[i] { isolated_counts[k] += 1 }
-    }
-    for k in 0..pages.len() {
-        if totals[k] >= 10 && isolated_counts[k].to_f32() / totals[k].to_f32() > 0.25 {
-            let p = pages[k]
-            for i in 0..lines.len() {
-                if lines[i].page == p { set[i] = false }
-            }
-        }
-    }
-    set
-}
-
-// ---------------------------------------------------------------------------
-// Positioned items to markdown
-// ---------------------------------------------------------------------------
-
 pub fn to_markdown_from_items(items: Vec<TextItem>, options: MarkdownOptions) -> str {
     let rects: Vec<PdfRect> = []
     let lines: Vec<PdfLine> = []
-    let page_count: u32 = 0
+    let page_count: u32 = 0u32
     for i in 0..items.len() {
         if items[i].page > page_count { page_count = items[i].page }
     }
@@ -593,26 +54,11 @@ pub fn to_markdown_from_items(items: Vec<TextItem>, options: MarkdownOptions) ->
 
 pub fn to_markdown_from_items_with_rects(items: Vec<TextItem>, options: MarkdownOptions, rects: Vec<PdfRect>) -> str {
     let lines: Vec<PdfLine> = []
-    let page_count: u32 = 0
+    let page_count: u32 = 0u32
     for i in 0..items.len() {
         if items[i].page > page_count { page_count = items[i].page }
     }
     to_markdown_from_items_with_rects_and_lines(items, options, rects, lines, page_count)
-}
-
-priv fn flush_code_block(mut output: str, mut pending_code: str) {
-    let trimmed = pending_code.trim()
-    if count_cps(trimmed) < 3 {
-        if trimmed.len() > 0 {
-            output.push(trimmed)
-            output.push("\n\n")
-        }
-    } else {
-        output.push("```\n")
-        output.push(pending_code)
-        output.push("```\n")
-    }
-    pending_code = ""
 }
 
 pub fn to_markdown_from_items_with_rects_and_lines(
@@ -622,166 +68,352 @@ pub fn to_markdown_from_items_with_rects_and_lines(
     pdf_lines: Vec<PdfLine>,
     page_count: u32,
 ) -> str {
+    if items.len() == 0 { return "" }
+    let images: Vec<TextItem> = []
+    let links: Vec<TextItem> = []
     let text_items: Vec<TextItem> = []
     for i in 0..items.len() {
-        if items[i].item_type is .Text { text_items.push(items[i].clone()) }
+        let item = items[i]
+        match item.item_type {
+            .Image => { if options.include_images { images.push(item.clone()) } },
+            .Link { .. } => { if options.include_links { links.push(item.clone()) } },
+            .Text => { text_items.push(item.clone()) },
+            .FormField => { text_items.push(item.clone()) },
+        }
     }
     if text_items.len() == 0 { return "" }
-    let lines = group_into_lines(text_items)
-    if lines.len() == 0 { return "" }
-    let stats = calculate_font_stats(lines)
-    let base_size = stats.most_common_size
-    if options.base_font_size is .Some(b) { base_size = b }
-    let tiers = compute_heading_tiers(lines, base_size)
-    let para_threshold = compute_paragraph_threshold(lines, base_size)
-    let isolated_lines = find_isolated_lines(lines, base_size, para_threshold)
 
-    let output = ""
-    let current_page: u32 = 0
-    let prev_y: f32 = 1.0e9
-    let in_list = false
-    let in_paragraph = false
-    let last_list_x: f32 = 0.0
-    let in_code_block = false
-    let pending_code = ""
-
-    for li in 0..lines.len() {
-        let line = lines[li]
-        if line.page != current_page {
-            if current_page > 0 {
-                if in_code_block {
-                    flush_code_block(mut output, mut pending_code)
-                    in_code_block = false
-                }
-                if in_paragraph {
-                    output.push("\n\n")
-                    in_paragraph = false
-                }
-                output.push("\n\n")
-            }
-            current_page = line.page
-            prev_y = 1.0e9
-            if options.include_page_numbers {
-                output.push("<!-- Page ")
-                std.text.push_u64(mut output, current_page.to_u64())
-                output.push(" -->\n\n")
-            }
-        }
-        let y_gap = prev_y - line.y
-        let line_x = if line.items.len() > 0 { line.items[0].x } else { 0.0 }
-        let is_para_break = std.f32.abs(y_gap) > para_threshold
-        if is_para_break && in_paragraph {
-            output.push("\n\n")
-            in_paragraph = false
-        }
-        prev_y = line.y
-
-        let text = line_text(line, options.detect_bold, options.detect_italic, options.detect_underline)
-        let trimmed = text.trim()
-        let plain_text = line_plain_text(line)
-        let plain_trimmed = plain_text.trim()
-        if trimmed.len() == 0 { continue }
-
-        let is_code_line = options.detect_code && (in_code_block || !in_paragraph) && line_is_monospace(line)
-        if in_code_block && !is_code_line {
-            flush_code_block(mut output, mut pending_code)
-            in_code_block = false
-        }
-
-        if is_caption_line(plain_trimmed) {
-            if in_paragraph {
-                output.push("\n\n")
-                in_paragraph = false
-            }
-            output.push(trimmed)
-            output.push("\n\n")
-            continue
-        }
-
-        let looks_like_list_continuation = in_list && line_x >= last_list_x - 5.0 && line_x <= last_list_x + 50.0 && y_gap >= 0.0 && y_gap <= para_threshold && !is_list_item(plain_trimmed)
-        let heading_level: Option<u64> = .None
-        if options.detect_headers && !is_code_line && !looks_like_list_continuation {
-            let words = plain_trimmed.split_whitespace().len()
-            if plain_trimmed.len() > 3 && words <= 15 && !starts_with_bullet_marker(plain_trimmed) {
-                let line_font_size = if line.items.len() > 0 { line.items[0].font_size } else { base_size }
-                let mostly_bold = line_is_mostly_bold(line)
-                heading_level = detect_header_level(line_font_size, base_size, tiers, mostly_bold)
-                if heading_level is .None && line_font_size >= base_size * 0.95 && words >= 1 && words <= 15 {
-                    let rarity = font_size_rarity(line_font_size, stats)
-                    let all_bold = line.items.len() > 0
-                    for k in 0..line.items.len() {
-                        if !line.items[k].is_bold { all_bold = false; break }
-                    }
-                    let standalone = !in_paragraph
-                    let isolated = isolated_lines[li]
-                    let score = rarity * 0.5 + (if all_bold { 0.3 } else { 0.0 }) + (if standalone { 0.2 } else { 0.0 }) + (if isolated { 0.3 } else { 0.0 })
-                    let has_strong = all_bold || isolated || (rarity >= 0.97 && words <= 8)
-                    let enough_words = words >= 2 || (all_bold && plain_trimmed.len() >= 4)
-                    if score >= 0.5 && standalone && enough_words && has_strong {
-                        heading_level = .Some(bold_heading_level(tiers))
-                    }
-                }
-            }
-        }
-        if heading_level is .Some(level) {
-            if in_paragraph {
-                output.push("\n\n")
-                in_paragraph = false
-            }
-            output.push(std.text.repeat("#", level))
-            output.push(" ")
-            output.push(plain_trimmed)
-            output.push("\n\n")
-            in_list = false
-            continue
-        }
-
-        if options.detect_lists && is_list_item(plain_trimmed) {
-            if in_paragraph {
-                output.push("\n\n")
-                in_paragraph = false
-            }
-            output.push(format_list_item(trimmed))
-            output.push("\n")
-            in_list = true
-            last_list_x = line_x
-            continue
-        } else if in_list {
-            let x_ok = line_x >= last_list_x - 5.0 && line_x <= last_list_x + 50.0
-            let y_ok = y_gap < base_size * 7.0
-            if x_ok && y_ok && !is_list_item(plain_trimmed) && !has_dot_leaders(plain_trimmed) {
-                if output.ends_with("\n") {
-                    let cut = output.len() - 1
-                    output = output[0..cut].clone()
-                    output.push(" ")
-                }
-                output.push(trimmed)
-                output.push("\n")
-                continue
-            } else {
-                in_list = false
-            }
-        }
-
-        if is_code_line {
-            if in_paragraph {
-                output.push("\n\n")
-                in_paragraph = false
-            }
-            in_code_block = true
-            pending_code.push(plain_trimmed)
-            pending_code.push("\n")
-            continue
-        }
-
-        let cur_dot_leaders = has_dot_leaders(plain_trimmed)
-        if in_paragraph {
-            if cur_dot_leaders { output.push("\n") } else { output.push(" ") }
-        }
-        output.push(trimmed)
-        in_paragraph = true
+    let removal = page_number_removal_mask(text_items)
+    let kept_text: Vec<TextItem> = []
+    for i in 0..text_items.len() {
+        if i < removal.len() && removal[i] { continue }
+        kept_text.push(text_items[i].clone())
     }
-    if in_code_block { flush_code_block(mut output, mut pending_code) }
-    if in_paragraph { output.push("\n") }
-    clean_markdown(output, options)
+    let text_items = kept_text
+    if text_items.len() == 0 { return "" }
+
+    let font_stats = calculate_font_stats_from_items(text_items)
+    let base_size = match options.base_font_size {
+        .Some(b) => b,
+        .None => font_stats.most_common_size,
+    }
+
+    // Pages in ascending order.
+    let pages: Vec<u32> = []
+    for i in 0..text_items.len() {
+        let p = text_items[i].page
+        if !md_contains_u32(pages, p) { pages.push(p) }
+    }
+    pages.sort()
+
+    let page_tables: Vec<(u32, Vec<PositionedMarkdown>)> = []
+    let page_images: Vec<(u32, Vec<PositionedMarkdown>)> = []
+    for i in 0..images.len() {
+        let img = images[i]
+        let img_name = img.text
+        if img_name.starts_with("[Image: ") && img_name.ends_with("]") {
+            img_name = img_name[8..img_name.len() - 1u64]
+        }
+        let img_md = ""
+        img_md.push("![Image: ")
+        img_md.push(img_name)
+        img_md.push("](image)\n")
+        md_add_positioned(mut page_images, img.page, PositionedMarkdown { y: img.y, x: img.x, markdown: img_md })
+    }
+
+    // Detect tables per page, then group the remaining items into lines.
+    let lines: Vec<TextLine> = []
+    let table_pages: Vec<u32> = []
+    for pi in 0..pages.len() {
+        let page = pages[pi]
+        let page_items: Vec<TextItem> = []
+        for i in 0..text_items.len() {
+            if text_items[i].page == page { page_items.push(text_items[i].clone()) }
+        }
+        let page_rects: Vec<PdfRect> = []
+        for i in 0..rects.len() {
+            if rects[i].page == page { page_rects.push(rects[i]) }
+        }
+        let page_pdf_lines: Vec<PdfLine> = []
+        for i in 0..pdf_lines.len() {
+            if pdf_lines[i].page == page { page_pdf_lines.push(pdf_lines[i]) }
+        }
+        let (tables, claimed) = detect_page_tables(page_items, page_rects, page_pdf_lines, page, base_size)
+        if tables.len() > 0 { table_pages.push(page) }
+        for ti in 0..tables.len() {
+            let table = tables[ti]
+            let md = table_to_markdown(table)
+            if md.len() > 0 {
+                let ty = if table.rows.len() > 0 { table.rows[0] } else { 0.0 }
+                let tx = if table.columns.len() > 0 { table.columns[0] } else { 0.0 }
+                md_add_positioned(mut page_tables, page, PositionedMarkdown { y: ty, x: tx, markdown: md })
+            }
+        }
+        let remaining: Vec<TextItem> = []
+        for i in 0..page_items.len() {
+            if !md_contains_u64(claimed, i) { remaining.push(page_items[i].clone()) }
+        }
+        let page_lines = group_into_lines_layout_with_tables(remaining, table_pages.clone())
+        for li in 0..page_lines.len() {
+            lines.push(page_lines[li].clone())
+        }
+    }
+
+    let lines = if options.strip_headers_footers {
+        strip_header_footer_lines(lines, page_count)
+    } else {
+        lines
+    }
+
+    to_markdown_from_lines_with_tables_and_images(lines, options, page_tables, page_images)
+}
+
+priv fn md_contains_u32(v: Vec<u32>, x: u32) -> bool {
+    for i in 0..v.len() { if v[i] == x { return true } }
+    false
+}
+
+priv fn md_add_positioned(mut map: Vec<(u32, Vec<PositionedMarkdown>)>, page: u32, item: PositionedMarkdown) {
+    for i in 0..map.len() {
+        if map[i].0 == page {
+            map[i].1.push(item.clone())
+            return
+        }
+    }
+    map.push((page, [item.clone()]))
+}
+
+priv fn md_contains_u64(v: Vec<u64>, x: u64) -> bool {
+    for i in 0..v.len() { if v[i] == x { return true } }
+    false
+}
+
+priv fn claim_table_indices(table: Table, mut claimed: Vec<u64>) {
+    for i in 0..table.item_indices.len() {
+        let idx = table.item_indices[i]
+        if !md_contains_u64(claimed, idx) { claimed.push(idx) }
+    }
+}
+
+priv fn detect_page_tables(
+    items: Vec<TextItem>,
+    rects: Vec<PdfRect>,
+    lines: Vec<PdfLine>,
+    page: u32,
+    base_size: f32,
+) -> (Vec<Table>, Vec<u64>) {
+    let tables: Vec<Table> = []
+    let claimed: Vec<u64> = []
+    let (rect_tables, hints) = detect_tables_from_rects(items, rects, page)
+    for i in 0..rect_tables.len() {
+        let t = rect_tables[i].clone()
+        claim_table_indices(t.clone(), mut claimed)
+        tables.push(t)
+    }
+    if claimed.len() == 0 {
+        let line_tables = detect_tables_from_lines(items, lines, page)
+        for i in 0..line_tables.len() {
+            let t = line_tables[i].clone()
+            claim_table_indices(t.clone(), mut claimed)
+            tables.push(t)
+        }
+    }
+    if claimed.len() == 0 && hints.len() == 0 && items.len() >= 6 {
+        let cw = content_width(items)
+        let ht = detect_tables_with_page_width(items, base_size, false, cw)
+        for i in 0..ht.len() {
+            let t = ht[i].clone()
+            claim_table_indices(t.clone(), mut claimed)
+            tables.push(t)
+        }
+    } else if claimed.len() == 0 && hints.len() > 0 && items.len() >= 6 {
+        let padding: f32 = 15.0
+        let hint_claimed: Vec<u64> = []
+        for hi in 0..hints.len() {
+            let hint = hints[hi]
+            let inside: Vec<TextItem> = []
+            let inside_map: Vec<u64> = []
+            for i in 0..items.len() {
+                let it = items[i]
+                if it.y >= hint.y_bottom - padding && it.y <= hint.y_top + padding {
+                    inside.push(it.clone())
+                    inside_map.push(i)
+                }
+            }
+            if inside.len() >= 6 {
+                let cw = content_width(items)
+                let ht = detect_tables_with_page_width(inside, base_size, false, cw)
+                for ti in 0..ht.len() {
+                    let t = ht[ti].clone()
+                    let mapped: Vec<u64> = []
+                    for k in 0..t.item_indices.len() {
+                        let idx = t.item_indices[k]
+                        if idx < inside_map.len() { mapped.push(inside_map[idx]) }
+                    }
+                    let t2 = Table { columns: t.columns.clone(), rows: t.rows.clone(), cells: t.cells.clone(), item_indices: mapped.clone(), kind: t.kind }
+                    claim_table_indices(t2.clone(), mut claimed)
+                    tables.push(t2)
+                }
+            }
+            for idx in inside_map { hint_claimed.push(idx) }
+        }
+        let outside: Vec<TextItem> = []
+        let outside_map: Vec<u64> = []
+        for i in 0..items.len() {
+            if !md_contains_u64(hint_claimed, i) {
+                outside.push(items[i].clone())
+                outside_map.push(i)
+            }
+        }
+        if outside.len() >= 6 {
+            let cw = content_width(items)
+            let ht = detect_tables_with_page_width(outside, base_size, false, cw)
+            for ti in 0..ht.len() {
+                let t = ht[ti].clone()
+                let mapped: Vec<u64> = []
+                for k in 0..t.item_indices.len() {
+                    let idx = t.item_indices[k]
+                    if idx < outside_map.len() { mapped.push(outside_map[idx]) }
+                }
+                let t2 = Table { columns: t.columns.clone(), rows: t.rows.clone(), cells: t.cells.clone(), item_indices: mapped.clone(), kind: t.kind }
+                claim_table_indices(t2.clone(), mut claimed)
+                tables.push(t2)
+            }
+        }
+    } else if claimed.len() > 0 && items.len() >= 6 {
+        let sub: Vec<TextItem> = []
+        let sub_map: Vec<u64> = []
+        for i in 0..items.len() {
+            if !md_contains_u64(claimed, i) {
+                sub.push(items[i].clone())
+                sub_map.push(i)
+            }
+        }
+        if sub.len() >= 6 {
+            let cw = content_width(items)
+            let ht = detect_tables_with_page_width(sub, base_size, false, cw)
+            for i in 0..ht.len() {
+                let t = ht[i].clone()
+                let mapped: Vec<u64> = []
+                for k in 0..t.item_indices.len() {
+                    let idx = t.item_indices[k]
+                    if idx < sub_map.len() { mapped.push(sub_map[idx]) }
+                }
+                let t2 = Table { columns: t.columns.clone(), rows: t.rows.clone(), cells: t.cells.clone(), item_indices: mapped.clone(), kind: t.kind }
+                claim_table_indices(t2.clone(), mut claimed)
+                tables.push(t2)
+            }
+        }
+    }
+    if claimed.len() == 0 && rects.len() < 6 && lines.len() < 4 {
+        if try_build_table_from_columns(items, page) is .Some(t) {
+            claim_table_indices(t.clone(), mut claimed)
+            tables.push(t)
+        }
+    }
+    (tables, claimed)
+}
+
+priv fn md_page_number_value(item: TextItem) -> Option<u32> {
+    if !(item.item_type is .Text || item.item_type is .FormField) { return .None }
+    let text = item.text.trim()
+    if text.len() == 0 || text.len() > 4 { return .None }
+    for c in text.chars() {
+        if !(c >= 48u32 && c <= 57u32) { return .None }
+    }
+    if item.y <= 720.0 && item.y >= 100.0 { return .None }
+    let v: u32 = 0u32
+    for c in text.chars() { v = v * 10u32 + (c - 48u32) }
+    .Some(v)
+}
+
+priv fn page_number_removal_mask(items: Vec<TextItem>) -> Vec<bool> {
+    let n = items.len()
+    let candidates: Vec<Option<u32>> = []
+    for i in 0..n { candidates.push(md_page_number_value(items[i])) }
+    let contextual: Vec<bool> = []
+    let explicit: Vec<bool> = []
+    for _ in 0..n { contextual.push(false); explicit.push(false) }
+    let pages: Vec<u32> = []
+    for i in 0..n {
+        if !(items[i].item_type is .Text || items[i].item_type is .FormField) { continue }
+        if items[i].text.trim().len() == 0 { continue }
+        if !md_contains_u32(pages, items[i].page) { pages.push(items[i].page) }
+    }
+    for pi in 0..pages.len() {
+        let page = pages[pi]
+        let idxs: Vec<u64> = []
+        for i in 0..n {
+            if items[i].page == page && (items[i].item_type is .Text || items[i].item_type is .FormField) && items[i].text.trim().len() > 0 {
+                idxs.push(i)
+            }
+        }
+        idxs.sort_by { a, b =>
+            if items[a].y > items[b].y { .Less }
+            else if items[a].y < items[b].y { .Greater }
+            else if items[a].x < items[b].x { .Less }
+            else if items[a].x > items[b].x { .Greater }
+            else { .Equal }
+        }
+        let rows: Vec<Vec<u64>> = []
+        for k in 0..idxs.len() {
+            let idx = idxs[k]
+            let placed = false
+            if rows.len() > 0 {
+                let last = rows.len() - 1
+                if std.f32.abs(items[rows[last][0]].y - items[idx].y) < 3.0 {
+                    rows[last].push(idx)
+                    placed = true
+                }
+            }
+            if !placed { rows.push([idx]) }
+        }
+        for row in rows {
+            let r = row.clone()
+            r.sort_by { a, b => if items[a].x < items[b].x { .Less } else if items[a].x > items[b].x { .Greater } else { .Equal } }
+            let start: u64 = 0
+            while start < r.len() {
+                let end = start + 1u64
+                let first = items[r[start]]
+                let group_right = first.x + first.width
+                let group_fs = first.font_size
+                while end < r.len() {
+                    let it = items[r[end]]
+                    let gap = it.x - group_right
+                    let fs = if group_fs > it.font_size { group_fs } else { it.font_size }
+                    if gap > fs * 1.5 { break }
+                    if it.x + it.width > group_right { group_right = it.x + it.width }
+                    if it.font_size > group_fs { group_fs = it.font_size }
+                    end += 1u64
+                }
+                let has_lexical = false
+                for k in start..end {
+                    let idx = r[k]
+                    if candidates[idx] is .None {
+                        for c in items[idx].text.chars() {
+                            if std.text.is_alphabetic(c) { has_lexical = true; break }
+                        }
+                    }
+                    if has_lexical { break }
+                }
+                let has_candidate = false
+                for k in start..end { if candidates[r[k]] is .Some(_) { has_candidate = true; break } }
+                if end - start == 3u64 && items[r[start]].text.trim() == "-" && candidates[r[start + 1u64]] is .Some(_) && items[r[start + 2u64]].text.trim() == "-" {
+                    for k in start..end { explicit[r[k]] = true }
+                }
+                if has_lexical && has_candidate {
+                    for k in start..end {
+                        if candidates[r[k]] is .Some(_) { contextual[r[k]] = true }
+                    }
+                }
+                start = end
+            }
+        }
+    }
+    let out: Vec<bool> = []
+    for i in 0..n {
+        let remove = explicit[i] || (candidates[i] is .Some(_) && !contextual[i])
+        out.push(remove)
+    }
+    out
 }

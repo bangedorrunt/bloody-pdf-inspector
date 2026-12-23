@@ -1,0 +1,588 @@
+namespace pdf_inspector
+
+// Page-furniture stripping: repeated headers/footers and page-edge furniture.
+// Ported from reference/pdf-inspector/src/markdown/furniture.rs.
+
+pub fn strip_header_footer_lines(lines: Vec<TextLine>, page_count: u32) -> Vec<TextLine> {
+    if lines.len() == 0 { return lines.clone() }
+    if page_count < 3u32 { strip_edge_furniture(lines) }
+    else { strip_repeated_lines(lines, page_count) }
+}
+
+priv fn normalize_whitespace(s: str) -> str {
+    let words = s.split_whitespace()
+    let out = ""
+    for i in 0..words.len() {
+        if i > 0 { out.push(" ") }
+        out.push(words[i])
+    }
+    out
+}
+
+priv fn normalize_for_comparison(s: str) -> str {
+    let ws = normalize_whitespace(s)
+    let start: u64 = 0u64
+    while start < ws.len() {
+        let c = first_cp(ws[start..])
+        match c {
+            .Some(cp) => {
+                if is_numeric_cp(cp) { start += char_utf8_len(cp) } else { break }
+            },
+            .None => break,
+        }
+    }
+    let trimmed = ws[start..].trim_start()
+    while trimmed.len() > 0u64 {
+        let last_end: u64 = trimmed.len()
+        let last_cp: std.text.Char = 0u32
+        for c in trimmed.chars() { last_cp = c }
+        if is_numeric_cp(last_cp) {
+            last_end -= char_utf8_len(char_u32(last_cp))
+            trimmed = trimmed[0..last_end].trim_end()
+        } else { break }
+    }
+    trimmed.clone()
+}
+
+priv fn is_numeric_cp(c: u32) -> bool {
+    (c >= 48u32 && c <= 57u32) || (c >= 0x660u32 && c <= 0x669u32) || (c >= 0x6F0u32 && c <= 0x6F9u32) || (c >= 0x966u32 && c <= 0x96Fu32)
+}
+
+priv fn char_utf8_len(c: u32) -> u64 {
+    if c < 0x80u32 { 1u64 } else if c < 0x800u32 { 2u64 } else if c < 0x10000u32 { 3u64 } else { 4u64 }
+}
+
+priv fn starts_with_paren_marker(text: str) -> bool {
+    if !text.starts_with("(") { return false }
+    let rest = text[1..]
+    let marker = ""
+    for c in rest.chars() {
+        if !(is_alnum_cp(c)) { break }
+        std.text.push_char(mut marker, c)
+    }
+    if marker.len() == 0u64 || count_cps(marker) > 3u64 { return false }
+    for c in marker.chars() {
+        if !(is_numeric_cp(c) || is_lower_cp(c)) { return false }
+    }
+    let after = rest[marker.len()..]
+    after.starts_with(")")
+}
+
+priv fn is_structural_line(text: str) -> bool {
+    let t = text.trim_start()
+    let first_num = false
+    for c in t.chars() { first_num = is_numeric_cp(c); break }
+    let numbered = first_num && (t.contains(". ") || t.contains(") "))
+    t.starts_with("#") || t.starts_with("- ") || t.starts_with("* ") || t.starts_with("• ") || numbered || starts_with_paren_marker(t)
+}
+
+priv fn is_decorative_separator(text: str) -> bool {
+    let first: Option<u32> = .None
+    for c in text.chars() {
+        match first {
+            .None => first = .Some(c),
+            .Some(f) => { if c != f { return false } },
+        }
+    }
+    first is .Some(_)
+}
+
+priv fn line_font_max(line: TextLine) -> f32 {
+    let m: f32 = 0.0
+    for i in 0..line.items.len() {
+        if line.items[i].font_size > m { m = line.items[i].font_size }
+    }
+    m
+}
+
+pub fn strip_edge_furniture(lines: Vec<TextLine>) -> Vec<TextLine> {
+    let min_page_lines: u64 = 8u64
+    let max_edge_block_lines: u64 = 2u64
+    let isolation_factor: f32 = 1.8
+    let max_furniture_chars: u64 = 90u64
+
+    let pages: Vec<u32> = []
+    let page_idxs: Vec<Vec<u64>> = []
+    for idx in 0..lines.len() {
+        let p = lines[idx].page
+        let found: Option<u64> = .None
+        for k in 0..pages.len() { if pages[k] == p { found = .Some(k); break } }
+        if found is .Some(k) { page_idxs[k].push(idx) }
+        else { pages.push(p); page_idxs.push([idx]) }
+    }
+
+    let removal: Vec<u64> = []
+    for pi in 0..pages.len() {
+        let indices = page_idxs[pi]
+        // sort by y descending
+        for a in 1..indices.len() {
+            let key = indices[a]
+            let b = a
+            while b > 0 && lines[indices[b - 1u64]].y < lines[key].y {
+                indices[b] = indices[b - 1u64]
+                b -= 1
+            }
+            indices[b] = key
+        }
+        if indices.len() <= min_page_lines { continue }
+
+        let sizes: Vec<(f32, u64)> = []
+        for ii in 0..indices.len() {
+            let line = lines[indices[ii]]
+            for k in 0..line.items.len() {
+                sizes.push((line.items[k].font_size, count_cps(line.items[k].text)))
+            }
+        }
+        for a in 1..sizes.len() {
+            let key = sizes[a]
+            let b = a
+            while b > 0 && sizes[b - 1u64].0 > key.0 {
+                sizes[b] = sizes[b - 1u64]
+                b -= 1
+            }
+            sizes[b] = key
+        }
+        let total_chars: u64 = 0
+        for i in 0..sizes.len() { total_chars += sizes[i].1 }
+        let running: u64 = 0
+        let body_size: f32 = 12.0
+        for i in 0..sizes.len() {
+            running += sizes[i].1
+            if running * 2u64 >= total_chars { body_size = sizes[i].0; break }
+        }
+
+        let steps: Vec<f32> = []
+        for i in 1..indices.len() {
+            let d = lines[indices[i - 1u64]].y - lines[indices[i]].y
+            if d > 1.0 { steps.push(d) }
+        }
+        steps.sort()
+        let median_leading = if steps.len() > 0u64 { steps[steps.len() / 2u64] } else { 12.0 }
+        let isolation = median_leading * isolation_factor
+
+        // Judge top edge.
+        match judge_edge(lines, indices, isolation, body_size, max_edge_block_lines, max_furniture_chars) {
+            .Some(block) => { for k in 0..block.len() { removal.push(block[k]) } },
+            .None => {},
+        }
+        // Judge bottom edge.
+        let from_bottom: Vec<u64> = []
+        let k = indices.len()
+        while k > 0 { k -= 1u64; from_bottom.push(indices[k]) }
+        match judge_edge(lines, from_bottom, isolation, body_size, max_edge_block_lines, max_furniture_chars) {
+            .Some(block) => {
+                for k in 0..block.len() {
+                    if !furn_contains_u64(removal, block[k]) { removal.push(block[k]) }
+                }
+            },
+            .None => {},
+        }
+    }
+    if removal.len() == 0 { return lines.clone() }
+    let out: Vec<TextLine> = []
+    for i in 0..lines.len() {
+        if !furn_contains_u64(removal, i) { out.push(lines[i].clone()) }
+    }
+    out
+}
+
+priv fn furn_contains_u64(v: Vec<u64>, x: u64) -> bool {
+    for i in 0..v.len() { if v[i] == x { return true } }
+    false
+}
+
+priv fn judge_edge(
+    lines: Vec<TextLine>,
+    ordered: Vec<u64>,
+    isolation: f32,
+    body_size: f32,
+    max_edge_block_lines: u64,
+    max_furniture_chars: u64,
+) -> Option<Vec<u64>> {
+    let block_len: u64 = 1u64
+    while block_len < ordered.len()
+        && block_len <= max_edge_block_lines
+        && std.f32.abs(lines[ordered[block_len - 1u64]].y - lines[ordered[block_len]].y) < isolation
+    {
+        block_len += 1u64
+    }
+    if block_len > max_edge_block_lines || block_len >= ordered.len() { return .None }
+    let inward = ordered[block_len]
+    let gap = std.f32.abs(lines[ordered[block_len - 1u64]].y - lines[inward].y)
+    if gap < isolation { return .None }
+    let text = ""
+    for k in 0..block_len {
+        if k > 0u64 { text.push(" ") }
+        text.push(line_plain_text(lines[ordered[k]]))
+    }
+    let trimmed = text.trim()
+    if trimmed.len() == 0u64 || count_cps(trimmed) > max_furniture_chars { return .None }
+    // Cluster check.
+    let max_clusters: u64 = 1u64
+    for k in 0..block_len {
+        let idx = ordered[k]
+        let line = lines[idx]
+        let xs: Vec<(f32, f32)> = []
+        for j in 0..line.items.len() {
+            let it = line.items[j]
+            xs.push((it.x, it.x + it.width))
+        }
+        for a in 1..xs.len() {
+            let key = xs[a]
+            let b = a
+            while b > 0 && xs[b - 1u64].0 > key.0 {
+                xs[b] = xs[b - 1u64]
+                b -= 1
+            }
+            xs[b] = key
+        }
+        let cluster_gap = std.f32.max(line_font_max(line), 6.0) * 2.0
+        let clusters: u64 = 1u64
+        let run_right: f32 = if xs.len() > 0 { xs[0].1 } else { 0.0 }
+        for j in 1..xs.len() {
+            if xs[j].0 - run_right > cluster_gap { clusters += 1u64 }
+            run_right = std.f32.max(run_right, xs[j].1)
+        }
+        if clusters >= 3u64 { return .None }
+        if clusters > max_clusters { max_clusters = clusters }
+    }
+    let has_alpha = false
+    for c in trimmed.chars() { if is_alphabetic_cp(c) { has_alpha = true; break } }
+    if !has_alpha {
+        if max_clusters > 1u64 || count_cps(trimmed) > 20u64 { return .None }
+        for k in 0..block_len {
+            if line_font_max(lines[ordered[k]]) > body_size * 1.2 { return .None }
+        }
+        let block: Vec<u64> = []
+        for k in 0..block_len { block.push(ordered[k]) }
+        return .Some(block)
+    }
+    for k in 0..block_len {
+        if line_font_max(lines[ordered[k]]) >= body_size * 0.98 { return .None }
+    }
+    if is_structural_line(trimmed) { return .None }
+    let first: Option<u32> = .None
+    for c in trimmed.chars() { first = .Some(c); break }
+    let marker_led = false
+    if first is .Some(c) {
+        if is_numeric_cp(c) { marker_led = true }
+        if c == 0x2020u32 || c == 0x2021u32 || c == 0xA7u32 || c == 0xB6u32 || c == 42u32 { marker_led = true }
+    }
+    if starts_with_paren_marker(trimmed) { marker_led = true }
+    let words = trimmed.split_whitespace()
+    if words.len() > 0u64 {
+        let tok = words[0]
+        if count_cps(tok) == 1u64 {
+            let all_lower = true
+            for c in tok.chars() { if !is_lower_cp(c) { all_lower = false; break } }
+            if all_lower { marker_led = true }
+        }
+    }
+    if marker_led { return .None }
+    let block: Vec<u64> = []
+    for k in 0..block_len { block.push(ordered[k]) }
+    .Some(block)
+}
+
+pub fn strip_repeated_lines(lines: Vec<TextLine>, page_count: u32) -> Vec<TextLine> {
+    if lines.len() == 0 || page_count < 3u32 { return lines.clone() }
+    let edge_line_count: u64 = 5u64
+
+    // Page Y ranges.
+    let range_pages: Vec<u32> = []
+    let range_lo: Vec<f32> = []
+    let range_hi: Vec<f32> = []
+    for i in 0..lines.len() {
+        let p = lines[i].page
+        let found: Option<u64> = .None
+        for k in 0..range_pages.len() { if range_pages[k] == p { found = .Some(k); break } }
+        if found is .Some(k) {
+            if lines[i].y < range_lo[k] { range_lo[k] = lines[i].y }
+            if lines[i].y > range_hi[k] { range_hi[k] = lines[i].y }
+        } else {
+            range_pages.push(p); range_lo.push(lines[i].y); range_hi.push(lines[i].y)
+        }
+    }
+    let avg_span: f32 = if range_pages.len() == 0 { 1.0 } else {
+        let total: f32 = 0.0
+        for k in 0..range_pages.len() { total += range_hi[k] - range_lo[k] }
+        std.f32.max(total / range_pages.len().to_f32(), 1.0)
+    }
+
+    // Sorted Y per page.
+    let ys_pages: Vec<u32> = []
+    let ys_vals: Vec<Vec<f32>> = []
+    for i in 0..lines.len() {
+        let p = lines[i].page
+        let found: Option<u64> = .None
+        for k in 0..ys_pages.len() { if ys_pages[k] == p { found = .Some(k); break } }
+        if found is .Some(k) { ys_vals[k].push(lines[i].y) }
+        else { ys_pages.push(p); ys_vals.push([lines[i].y]) }
+    }
+    for k in 0..ys_vals.len() {
+        let vals = ys_vals[k]
+        vals.sort()
+        let dedup: Vec<f32> = []
+        for i in 0..vals.len() {
+            let dup = false
+            for j in 0..dedup.len() { if std.f32.abs(dedup[j] - vals[i]) < 0.0001 { dup = true; break } }
+            if !dup { dedup.push(vals[i]) }
+        }
+        ys_vals[k] = dedup
+    }
+
+    // Y bands.
+    let band_pages: Vec<u32> = []
+    let band_buckets: Vec<i32> = []
+    let band_idxs: Vec<Vec<u64>> = []
+    for i in 0..lines.len() {
+        let p = lines[i].page
+        let bucket = (lines[i].y * 10.0).round().to_i32()
+        let found: Option<u64> = .None
+        for k in 0..band_pages.len() {
+            if band_pages[k] == p && band_buckets[k] == bucket { found = .Some(k); break }
+        }
+        if found is .Some(k) { band_idxs[k].push(i) }
+        else { band_pages.push(p); band_buckets.push(bucket); band_idxs.push([i]) }
+    }
+
+    // Protected bands.
+    let protected: Vec<(u32, i32)> = []
+    for k in 0..band_pages.len() {
+        let structural = false
+        for j in 0..band_idxs[k].len() {
+            let idx = band_idxs[k][j]
+            if is_structural_line(line_plain_text(lines[idx]).trim()) { structural = true; break }
+        }
+        if structural {
+            protected.push((band_pages[k], band_buckets[k] - 1i32))
+            protected.push((band_pages[k], band_buckets[k]))
+            protected.push((band_pages[k], band_buckets[k] + 1i32))
+        }
+    }
+
+    // Frequency maps.
+    let freq_keys: Vec<str> = []
+    let freq_pages: Vec<Vec<u32>> = []
+    let yp_keys: Vec<str> = []
+    let yp_vals: Vec<Vec<f32>> = []
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if !is_y_at_edge(line.y, line.page, ys_pages, ys_vals, edge_line_count) { continue }
+        let text = line_plain_text(line)
+        if is_structural_line(text.trim()) { continue }
+        let normalized = normalize_for_comparison(text)
+        if count_cps(normalized) < 10u64 || is_decorative_separator(normalized) { continue }
+        add_distinct_page(mut freq_keys, mut freq_pages, normalized, line.page)
+        add_ypos(mut yp_keys, mut yp_vals, normalized, line.y)
+    }
+
+    // Band frequency maps.
+    let bf_keys: Vec<str> = []
+    let bf_pages: Vec<Vec<u32>> = []
+    let byp_keys: Vec<str> = []
+    let byp_vals: Vec<Vec<f32>> = []
+    for k in 0..band_pages.len() {
+        if band_idxs[k].len() < 2u64 { continue }
+        let page = band_pages[k]
+        let band_y = lines[band_idxs[k][0]].y
+        if !is_y_at_edge(band_y, page, ys_pages, ys_vals, edge_line_count) { continue }
+        let coalesced = ""
+        let sorted = sorted_u64(band_idxs[k])
+        for j in 0..sorted.len() {
+            if j > 0u64 { coalesced.push(" ") }
+            coalesced.push(line_plain_text(lines[sorted[j]]))
+        }
+        if is_structural_line(coalesced.trim()) { continue }
+        let normalized = normalize_for_comparison(coalesced)
+        if count_cps(normalized) < 10u64 || is_decorative_separator(normalized) { continue }
+        add_distinct_page(mut bf_keys, mut bf_pages, normalized, page)
+        add_ypos(mut byp_keys, mut byp_vals, normalized, band_y)
+    }
+
+    let threshold: u32 = std.num.max<u32>(3u32, page_count * 30u32 / 100u32)
+    let candidates: Vec<str> = []
+    for k in 0..freq_keys.len() {
+        let key = freq_keys[k]
+        if freq_pages[k].len().to_u32() >= threshold && !is_structural_line(key) && has_consistent_y(yp_keys, yp_vals, key, avg_span) {
+            candidates.push(key.clone())
+        }
+    }
+    let band_candidates: Vec<str> = []
+    for k in 0..bf_keys.len() {
+        let key = bf_keys[k]
+        if bf_pages[k].len().to_u32() >= threshold && !is_structural_line(key) && has_consistent_y(byp_keys, byp_vals, key, avg_span) {
+            band_candidates.push(key.clone())
+        }
+    }
+    if candidates.len() == 0 && band_candidates.len() == 0 { return lines.clone() }
+
+    let removal: Vec<u64> = []
+    let first_ind_keys: Vec<str> = []
+    let first_ind_pages: Vec<u32> = []
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if !is_y_at_edge(line.y, line.page, ys_pages, ys_vals, edge_line_count) { continue }
+        let text = line_plain_text(line)
+        let bucket = (line.y * 10.0).round().to_i32()
+        if furn_contains_band(protected, line.page, bucket) { continue }
+        let normalized = normalize_for_comparison(text)
+        if furn_contains_str(candidates, normalized) {
+            let first = ensure_first_page(mut first_ind_keys, mut first_ind_pages, normalized, line.page)
+            if line.page > first { removal.push(i) }
+        }
+    }
+
+    let first_band_keys: Vec<str> = []
+    let first_band_pages: Vec<u32> = []
+    for k in 0..band_pages.len() {
+        if band_idxs[k].len() < 2u64 { continue }
+        let page = band_pages[k]
+        let band_y = lines[band_idxs[k][0]].y
+        if !is_y_at_edge(band_y, page, ys_pages, ys_vals, edge_line_count) { continue }
+        let coalesced = ""
+        let sorted = sorted_u64(band_idxs[k])
+        for j in 0..sorted.len() {
+            if j > 0u64 { coalesced.push(" ") }
+            coalesced.push(line_plain_text(lines[sorted[j]]))
+        }
+        let normalized = normalize_for_comparison(coalesced)
+        if furn_contains_str(band_candidates, normalized) {
+            let first = ensure_first_page(mut first_band_keys, mut first_band_pages, normalized, page)
+            if page < first {
+                let idx = index_of_str(first_band_keys, normalized)
+                first_band_pages[idx] = page
+            }
+        }
+    }
+    for k in 0..band_pages.len() {
+        if band_idxs[k].len() < 2u64 { continue }
+        let page = band_pages[k]
+        if furn_contains_band(protected, page, band_buckets[k]) { continue }
+        let band_y = lines[band_idxs[k][0]].y
+        if !is_y_at_edge(band_y, page, ys_pages, ys_vals, edge_line_count) { continue }
+        let coalesced = ""
+        let sorted = sorted_u64(band_idxs[k])
+        for j in 0..sorted.len() {
+            if j > 0u64 { coalesced.push(" ") }
+            coalesced.push(line_plain_text(lines[sorted[j]]))
+        }
+        if is_structural_line(coalesced.trim()) { continue }
+        let normalized = normalize_for_comparison(coalesced)
+        if furn_contains_str(band_candidates, normalized) {
+            let first = if furn_contains_str(first_band_keys, normalized) { first_band_pages[index_of_str(first_band_keys, normalized)] } else { 0u32 }
+            if page > first {
+                for j in 0..sorted.len() {
+                    if !furn_contains_u64(removal, sorted[j]) { removal.push(sorted[j]) }
+                }
+            }
+        }
+    }
+    // Sibling propagation.
+    for k in 0..band_pages.len() {
+        let page = band_pages[k]
+        if furn_contains_band(protected, page, band_buckets[k]) { continue }
+        let band_y = lines[band_idxs[k][0]].y
+        if !is_y_at_edge(band_y, page, ys_pages, ys_vals, edge_line_count) { continue }
+        let any_removed = false
+        for j in 0..band_idxs[k].len() {
+            if furn_contains_u64(removal, band_idxs[k][j]) { any_removed = true; break }
+        }
+        if any_removed {
+            for j in 0..band_idxs[k].len() {
+                if !furn_contains_u64(removal, band_idxs[k][j]) { removal.push(band_idxs[k][j]) }
+            }
+        }
+    }
+    if removal.len() == 0 { return lines.clone() }
+    let out: Vec<TextLine> = []
+    for i in 0..lines.len() {
+        if !furn_contains_u64(removal, i) { out.push(lines[i].clone()) }
+    }
+    out
+}
+
+priv fn sorted_u64(v: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..v.len() { out.push(v[i]) }
+    out.sort()
+    out
+}
+
+priv fn furn_contains_band(v: Vec<(u32, i32)>, p: u32, b: i32) -> bool {
+    for i in 0..v.len() { if v[i].0 == p && v[i].1 == b { return true } }
+    false
+}
+
+priv fn furn_contains_str(v: Vec<str>, s: str) -> bool {
+    for i in 0..v.len() { if v[i] == s { return true } }
+    false
+}
+
+priv fn index_of_str(v: Vec<str>, s: str) -> u64 {
+    for i in 0..v.len() { if v[i] == s { return i } }
+    0u64
+}
+
+priv fn add_distinct_page(mut keys: Vec<str>, mut pages: Vec<Vec<u32>>, key: str, page: u32) {
+    let found: Option<u64> = .None
+    for k in 0..keys.len() { if keys[k] == key { found = .Some(k); break } }
+    if found is .Some(k) {
+        for j in 0..pages[k].len() { if pages[k][j] == page { return } }
+        pages[k].push(page)
+    } else {
+        keys.push(key.clone())
+        pages.push([page])
+    }
+}
+
+priv fn add_ypos(mut keys: Vec<str>, mut vals: Vec<Vec<f32>>, key: str, y: f32) {
+    let found: Option<u64> = .None
+    for k in 0..keys.len() { if keys[k] == key { found = .Some(k); break } }
+    if found is .Some(k) { vals[k].push(y) }
+    else { keys.push(key.clone()); vals.push([y]) }
+}
+
+priv fn ensure_first_page(mut keys: Vec<str>, mut pages: Vec<u32>, key: str, page: u32) -> u32 {
+    let found: Option<u64> = .None
+    for k in 0..keys.len() { if keys[k] == key { found = .Some(k); break } }
+    if found is .Some(k) { return pages[k] }
+    keys.push(key.clone())
+    pages.push(page)
+    page
+}
+
+priv fn has_consistent_y(keys_all: Vec<str>, yp_vals: Vec<Vec<f32>>, key: str, avg_span: f32) -> bool {
+    let idx: Option<u64> = .None
+    for k in 0..keys_all.len() { if keys_all[k] == key { idx = .Some(k); break } }
+    let .Some(k) = idx else { return true }
+    let pos = yp_vals[k]
+    if pos.len() < 2u64 { return true }
+    let n = pos.len().to_f32()
+    let sum: f32 = 0.0
+    for i in 0..pos.len() { sum += pos[i] }
+    let mean = sum / n
+    let var: f32 = 0.0
+    for i in 0..pos.len() {
+        let d = pos[i] - mean
+        var += d * d
+    }
+    let variance = var / n
+    std.f32.sqrt(variance) / avg_span < 0.05
+}
+
+priv fn is_y_at_edge(y: f32, page: u32, ys_pages: Vec<u32>, ys_vals: Vec<Vec<f32>>, n: u64) -> bool {
+    let idx: Option<u64> = .None
+    for k in 0..ys_pages.len() { if ys_pages[k] == page { idx = .Some(k); break } }
+    let .Some(k) = idx else { return false }
+    let ys = ys_vals[k]
+    if ys.len() <= n * 2u64 { return true }
+    let pos: Option<u64> = .None
+    for i in 0..ys.len() {
+        if std.f32.abs(ys[i] - y) < 0.1 { pos = .Some(i); break }
+    }
+    match pos {
+        .Some(p) => p < n || p >= ys.len() - n,
+        .None => false,
+    }
+}

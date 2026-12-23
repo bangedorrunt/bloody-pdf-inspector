@@ -85,3 +85,143 @@ test "property: detector classification invariants over random page profiles" {
         ok
     }
 }
+
+priv fn prop_text_item(text: str, x: f32, y: f32, w: f32, fs: f32) -> TextItem {
+    TextItem {
+        text: text.clone(), x, y, width: w, height: fs, rotation: 0.0, advance_known: true,
+        font: "F1", font_tag: "F1", legacy_symbol_rewrite: false, font_size: fs,
+        page: 1u32, is_bold: false, is_italic: false, font_weight: .None,
+        bold_source: .None, fixed_pitch: .None, fill_color: .None, stroke_color: .None,
+        render_mode: .None, is_underline: false, is_strikeout: false,
+        layout_strikeout: false, item_type: .Text, mcid: .None, baseline_shift: 0.0,
+    }
+}
+
+test "property: bidi visual reordering preserves length and characters" {
+    verify.property(seed: 105, trials: 120) { mut t =>
+        let n: u64 = t.uint_span(0u64, 24u64)
+        let text = ""
+        for _ in 0..n {
+            let pick: u64 = t.uint_span(0u64, 5u64)
+            if pick == 0u64 { text.push("a") }
+            else if pick == 1u64 { text.push("b") }
+            else if pick == 2u64 { text.push("א") }
+            else if pick == 3u64 { text.push("ב") }
+            else if pick == 4u64 { text.push(" ") }
+            else { text.push("1") }
+        }
+        let rtl: bool = t.uint_span(0u64, 1u64) == 1u64
+        let visual = logical_to_visual(text, rtl)
+        let ok: bool = count_cps(visual) == count_cps(text)
+        let codes: [u32] = [97u32, 98u32, 0x05D0u32, 0x05D1u32, 32u32, 49u32]
+        for code in codes {
+            let a: u64 = 0u64
+            let b: u64 = 0u64
+            for c in text.chars() { if char_u32(c) == code { a += 1u64 } }
+            for c in visual.chars() { if char_u32(c) == code { b += 1u64 } }
+            if a != b { ok = false }
+        }
+        let vchars: Vec<VisualChar> = []
+        for c in visual.chars() { vchars.push(VisualChar { ch: char_u32(c), item: -1i64 }) }
+        let logical = visual_to_logical(vchars, rtl)
+        if logical.len() != count_cps(text) { ok = false }
+        ok
+    }
+}
+
+test "property: underline detection only marks candidate text items" {
+    verify.property(seed: 106, trials: 120) { mut t =>
+        let items: Vec<TextItem> = []
+        let count: u64 = t.uint_span(1u64, 4u64)
+        for i in 0..count {
+            let x: f32 = t.uint_span(0u64, 200u64).to_f32()
+            let y: f32 = t.uint_span(0u64, 200u64).to_f32()
+            let w: f32 = t.uint_span(0u64, 80u64).to_f32()
+            let fs: f32 = t.uint_span(6u64, 18u64).to_f32()
+            let text = if t.uint_span(0u64, 5u64) == 0u64 { "" } else { "item${i}" }
+            items.push(prop_text_item(text, x, y, w, fs))
+        }
+        let rects: Vec<PdfRect> = []
+        let rcount: u64 = t.uint_span(0u64, 4u64)
+        for _ in 0..rcount {
+            let x: f32 = t.uint_span(0u64, 200u64).to_f32()
+            let y: f32 = t.uint_span(0u64, 200u64).to_f32()
+            let w: f32 = t.uint_span(1u64, 100u64).to_f32()
+            let h: f32 = t.uint_span(0u64, 3u64).to_f32()
+            rects.push(PdfRect { x, y, width: w, height: h, page: 1u32 })
+        }
+        mark_underlined_items(mut items, rects, [], 1u32)
+        let ok: bool = true
+        for i in 0..items.len() {
+            let it = items[i]
+            if it.is_underline || it.is_strikeout || it.layout_strikeout {
+                if !(it.item_type is .Text) || it.text.trim().len() == 0u64 || it.width <= 0.0 || !it.advance_known {
+                    ok = false
+                }
+            }
+        }
+        ok
+    }
+}
+
+test "property: table_to_markdown emits header separator and every row" {
+    verify.property(seed: 107, trials: 80) { mut t =>
+        let rows: u64 = t.uint_span(2u64, 4u64)
+        let cols: u64 = t.uint_span(2u64, 4u64)
+        let cells: Vec<Vec<str>> = []
+        for r in 0..rows {
+            let row: Vec<str> = []
+            for c in 0..cols { row.push("c${r}_${c}") }
+            cells.push(row)
+        }
+        let columns: Vec<f32> = []
+        for c in 0..cols { columns.push(c.to_f32() * 10.0) }
+        let row_ys: Vec<f32> = []
+        for r in 0..rows { row_ys.push(r.to_f32() * 10.0) }
+        let table = Table.new(columns, row_ys, cells, [])
+        let md = table_to_markdown(table)
+        let ok: bool = is_complete_data_table(table)
+        if !md.contains("|---") { ok = false }
+        let pipe_lines: u64 = 0u64
+        for line in md.split("\n") {
+            if line.trim().starts_with("|") { pipe_lines += 1u64 }
+        }
+        if pipe_lines != rows + 1u64 { ok = false }
+        ok
+    }
+}
+
+test "property: reading order preserves every item exactly once" {
+    verify.property(seed: 108, trials: 100) { mut t =>
+        let count: u64 = t.uint_span(1u64, 6u64)
+        let columns: u64 = t.uint_span(1u64, 2u64)
+        let items: Vec<TextItem> = []
+        if columns == 1u64 {
+            for i in 0..count {
+                items.push(prop_text_item("item${i}", 72.0, 700.0 - i.to_f32() * 20.0, 40.0, 12.0))
+            }
+        } else {
+            let left_count = (count + 1u64) / 2u64
+            for i in 0..count {
+                if i < left_count {
+                    items.push(prop_text_item("item${i}", 72.0, 700.0 - i.to_f32() * 20.0, 40.0, 12.0))
+                } else {
+                    let j = i - left_count
+                    items.push(prop_text_item("item${i}", 320.0, 700.0 - j.to_f32() * 20.0, 40.0, 12.0))
+                }
+            }
+        }
+        let lines = group_into_lines_layout(items)
+        let emitted: u64 = 0u64
+        let unique: Vec<str> = []
+        for line in lines {
+            for item in line.items {
+                emitted += 1u64
+                let seen = false
+                for u in unique { if u == item.text { seen = true; break } }
+                if !seen { unique.push(item.text.clone()) }
+            }
+        }
+        emitted == count && unique.len() == count
+    }
+}
