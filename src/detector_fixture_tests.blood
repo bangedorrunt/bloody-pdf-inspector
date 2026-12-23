@@ -1,0 +1,69 @@
+namespace pdf_inspector
+priv fn type_name(t: PdfType) -> str {
+    match t {
+        .TextBased => "text_based",
+        .Scanned => "scanned",
+        .ImageBased => "image_based",
+        .Mixed => "mixed",
+    }
+}
+test "detector fixtures: classification, OCR routing, metadata match reference" {
+    provide { std.sys.SystemFs } {
+        let names: Vec<str> = ["2013-app2", "accessory_building_permit_prose_frame", "author_block_superscripts", "bare_name_struct", "base_encoding_without_differences", "bits_pilani_feedback", "broken_startxref_pointer", "cropbox_offset_origin", "encrypted-secret123", "firecrawl_docs_tagged", "font_metadata_faces", "forecast_table_chart", "glyph_names_in_embedded_fonts", "government_positions_women", "greencomp_competence", "hebrew_visual_order", "ligature_glyph_names", "math_scripts", "multiline_indent_cell_rect_grid", "nexo-price-en", "p1244-1996", "real-estate-pricing", "rotated_margin_stamp", "rtl_arabic_presentation_forms", "rtl_hebrew_glyph_by_glyph", "rtl_hebrew_invisible_logical_words", "rtl_hebrew_visual_words", "rtl_hebrew_visual_words_in_reading_order", "rtl_mixed_direction", "scan_with_native_header_text", "shannon-entropy-p1-2", "shifted_cipher_tounicode", "shinagawa_identity_h", "stacked_header_glyph_runs", "stacked_header_string_runs", "symbol_builtin_encoding", "td9264", "text_page_with_watermark_image", "thermo-freon12", "tnagriculture_06_12", "upstage_key_functions", "vector_outlined_text_with_caption", "wired_header_data_misalign", "wireless_dense_no_rects", "wireless_two_col_no_rects"]
+        let types: Vec<str> = ["text_based", "text_based", "text_based", "text_based", "text_based", "text_based", "text_based", "text_based", "error", "text_based", "text_based", "text_based", "text_based", "text_based", "text_based", "text_based", "text_based", "text_based", "text_based", "text_based", "text_based", "text_based", "text_based", "text_based", "text_based", "text_based", "text_based", "text_based", "text_based", "image_based", "text_based", "text_based", "text_based", "text_based", "text_based", "text_based", "text_based", "text_based", "text_based", "text_based", "text_based", "image_based", "text_based", "text_based", "text_based"]
+        let confs: Vec<str> = ["88", "100", "100", "100", "100", "88", "50", "100", "", "100", "100", "100", "50", "100", "100", "100", "50", "100", "100", "100", "100", "100", "100", "100", "100", "100", "100", "100", "100", "80", "100", "100", "100", "100", "100", "100", "100", "100", "100", "100", "100", "80", "100", "100", "100"]
+        let ocrs: Vec<str> = ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "1", "", "", "1", "", "", "", "", "", "", "", "", "1", "", "", ""]
+        let reasons: Vec<str> = ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "1:scanned", "", "", "1:suspected_garbled_text", "", "", "", "", "", "", "", "", "1:vector_text", "", "", ""]
+        let pages: Vec<str> = ["8", "2", "1", "1", "1", "430", "1", "1", "", "7", "2", "1", "1", "1", "1", "1", "1", "1", "269", "1", "10", "4", "1", "1", "1", "1", "1", "1", "1", "1", "2", "1", "1", "1", "1", "1", "10", "1", "3", "1", "1", "1", "1", "1", "1"]
+        let titles: Vec<str> = ["", "", "", "", "Encoding dictionaries with a BaseEncoding and no Differences", "", "untitled", "", "", "Firecrawl Documentation - API Reference", "Font metadata faces", "", "Embedded fonts decoded through their glyph names", "", "", "", "Ligature glyphs named by their components", "", "", "", "Publication 1244 (Rev. July 1996)", "", "", "Arabic shaped into presentation forms, stored in visual order", "Hebrew text with every glyph positioned on its own", "Hebrew text in logical order shown as an invisible text layer, one word per show operator", "Hebrew text stored in visual order, one run per word", "Hebrew text stored in visual order, one text object per word, shown in reading order", "Hebrew, Arabic and Latin runs on one page", "untitled", "", "", "", "", "", "Symbol and ZapfDingbats through their built-in encodings", "", "", "", "", "", "", "", "", ""]
+        let authors: Vec<str> = ["Marie-Paule Hetimier", "sschaben", "", "", "", "", "anonymous", "", "", "Firecrawl", "", "", "", "", "", "", "", "", "CISUser", "", "T:FP", "", "", "", "", "", "", "", "", "anonymous", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""]
+        let errs: Vec<str> = ["", "", "", "", "", "", "", "", "PDF is encrypted", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""]
+        let out = ""
+        for ni in 0..names.len() {
+            let name = names[ni]
+            let data: Vec<u8> = std.sys.Fs.read("fixtures/${name}.pdf")?
+            let res = detect_pdf_mem(data)
+            let got_type = ""
+            let got_conf = ""
+            let got_ocr = ""
+            let got_reasons = ""
+            let got_pages = ""
+            let got_title = ""
+            let got_author = ""
+            let got_err = ""
+            match res {
+                .Err(e) => {
+                    got_type = "error"
+                    got_err = e.message()
+                },
+                .Ok(r) => {
+                    got_type = type_name(r.pdf_type)
+                    got_conf = ""
+                    std.text.push_u64(mut got_conf, (r.confidence * 100.0 + 0.5).to_i64().to_u64())
+                    for k in 0..r.pages_needing_ocr.len() {
+                        if k > 0 { got_ocr.push(",") }
+                        std.text.push_u64(mut got_ocr, r.pages_needing_ocr[k].to_u64())
+                    }
+                    for k in 0..r.ocr_reasons_by_page.len() {
+                        let pr = r.ocr_reasons_by_page[k]
+                        if k > 0 { got_reasons.push(";") }
+                        std.text.push_u64(mut got_reasons, pr.page.to_u64())
+                        got_reasons.push(":")
+                        for j in 0..pr.reasons.len() {
+                            if j > 0 { got_reasons.push(",") }
+                            got_reasons.push(pr.reasons[j])
+                        }
+                    }
+                    got_pages = ""
+                    std.text.push_u64(mut got_pages, r.page_count.to_u64())
+                    got_title = r.title ?? ""
+                    got_author = r.author ?? ""
+                },
+            }
+            if got_type != types[ni] || got_conf != confs[ni] || got_ocr != ocrs[ni] || got_reasons != reasons[ni] || got_pages != pages[ni] || got_title != titles[ni] || got_author != authors[ni] || got_err != errs[ni] {
+                out.push("${name}: got type=${got_type} conf=${got_conf} ocr=${got_ocr} reasons=${got_reasons} pages=${got_pages} title=[${got_title}] author=[${got_author}] err=[${got_err}]\n")
+            }
+        }
+        assert out == ""
+    }
+}

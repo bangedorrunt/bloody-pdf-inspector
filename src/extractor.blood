@@ -1,0 +1,737 @@
+namespace pdf_inspector
+
+pub const LINE_BASELINE_TOLERANCE_EM: f32 = 0.6
+pub const LINE_BASELINE_TOLERANCE_MAX_PT: f32 = 5.0
+pub const LINE_BASELINE_LEGACY_EM: f32 = 8.333333
+
+pub struct DocExtraction {
+    pub items: Vec<TextItem>
+    pub rects: Vec<PdfRect>
+    pub lines: Vec<PdfLine>
+    pub cmap_stats: Vec<(str, CidDecodeStats)>
+}
+
+pub struct TextQualityReport {
+    pub pages_needing_ocr: Vec<u32>
+    pub has_encoding_issues: bool
+    pub reasons_by_page: Vec<PageOcrReasons>
+}
+
+pub fn is_upright(t: TextItem) -> bool {
+    let r = std.f32.rem_euclid(t.rotation, 360.0)
+    r <= 45.0 || r >= 315.0
+}
+
+pub fn is_cjk_cp(c: u32) -> bool {
+    is_cjk_char(c)
+}
+
+pub fn should_join_items(prev: TextItem, curr: TextItem, single_char_threshold: f32) -> bool {
+    if prev.text.ends_with(" ") || curr.text.starts_with(" ") { return false }
+    let prev_trim = prev.text.trim_end()
+    let curr_trim = curr.text.trim_start()
+    let prev_last: Option<u32> = last_cp(prev_trim)
+    let curr_first: Option<u32> = first_cp(curr_trim)
+    if curr_first is .Some(c) {
+        if c == 46u32 || c == 44u32 || c == 59u32 || c == 33u32 || c == 63u32 || c == 41u32
+            || c == 93u32 || c == 125u32 || c == 39u32
+        {
+            return true
+        }
+    }
+    if prev_last is .Some(p) && curr_first is .Some(c) {
+        if p == 58u32 && is_alnum_cp(c) { return false }
+    }
+    if prev.width > 0.0 && prev.advance_known && is_upright(prev) && is_upright(curr) {
+        let gap: f32 = if prev.x <= curr.x {
+            curr.x - (prev.x + prev.width)
+        } else {
+            prev.x - (curr.x + curr.width)
+        }
+        let font_size = prev.font_size
+        if gap > font_size * 3.0 || gap < -font_size { return false }
+        let prev_chars = count_cps(prev_trim)
+        let curr_chars = count_cps(curr_trim)
+        let is_cjk = (prev_last is .Some(p) && is_cjk_cp(p)) || (curr_first is .Some(c) && is_cjk_cp(c))
+        if !is_cjk && gap >= 0.0 && gap < font_size * 0.01 && is_cid_font_name(prev.font) {
+            let prev_words = count_words(prev.text)
+            if prev_words >= 3 { return gap < font_size * 0.15 }
+            return false
+        }
+        if prev_last is .Some(p) && curr_first is .Some(c) {
+            let prev_num = is_ascii_digit_cp(p) || p == 44u32 || p == 46u32
+            let curr_num = is_ascii_digit_cp(c) || c == 37u32 || c == 46u32
+            if prev_num && curr_num { return gap > -font_size && gap < font_size * 0.3 }
+            if (p == 43u32 || p == 45u32) && is_ascii_digit_cp(c) {
+                return gap > -font_size && gap < font_size * 0.3
+            }
+        }
+        if single_char_threshold > 0.20 {
+            if prev_chars == 1 { return gap < prev.width * 1.25 }
+            if curr_chars == 1 {
+                let avg = prev.width / prev_chars.to_f32()
+                return gap < avg * 1.25
+            }
+            return gap < font_size * single_char_threshold
+        }
+        if (prev_chars == 1) != (curr_chars == 1) { return gap < font_size * 0.20 }
+        if prev_chars == 1 && curr_chars == 1 {
+            if prev_last is .Some(p) && curr_first is .Some(c) {
+                let pn = is_ascii_digit_cp(p) || p == 44u32 || p == 46u32 || p == 37u32 || p == 43u32 || p == 45u32
+                let cn = is_ascii_digit_cp(c) || c == 44u32 || c == 46u32 || c == 37u32
+                if pn && cn { return gap < font_size * 0.25 }
+            }
+            return gap < font_size * single_char_threshold
+        }
+        if prev_chars >= 2 && curr_chars >= 2 {
+            let prev_lower = prev_last is .Some(p) && is_lower_cp(p)
+            let curr_lower = curr_first is .Some(c) && is_lower_cp(c)
+            if prev_lower && curr_lower { return gap < font_size * 0.18 }
+        }
+        return gap < font_size * 0.15
+    }
+    // Fallback: estimate width from font size.
+    let char_width = prev.font_size * 0.45
+    let prev_len = count_cps(prev.text).to_f32()
+    let prev_end = prev.x + prev_len * char_width
+    let gap = curr.x - prev_end
+    if gap > char_width * 6.0 { return false }
+    let is_cjk = (prev_last is .Some(p) && is_cjk_cp(p)) || (curr_first is .Some(c) && is_cjk_cp(c))
+    if is_cjk { return gap < char_width * 0.8 }
+    if prev_last is .Some(p) && curr_first is .Some(c) {
+        if is_alpha_cp(p) && is_alpha_cp(c) {
+            let same_case = (is_upper_cp(p) && is_upper_cp(c)) || (is_lower_cp(p) && is_lower_cp(c))
+            if same_case { return gap < char_width * 0.8 }
+            if is_lower_cp(p) && is_upper_cp(c) { return false }
+            return gap < char_width * 0.3
+        }
+    }
+    gap < char_width * 0.5
+}
+
+pub fn is_cid_font_name(name: str) -> bool {
+    name.starts_with("C2_") || name.starts_with("C0_")
+}
+
+pub fn first_cp(s: str) -> Option<u32> {
+    for c in s.chars() { return .Some(c) }
+    .None
+}
+
+pub fn last_cp(s: str) -> Option<u32> {
+    let last: Option<u32> = .None
+    for c in s.chars() { last = .Some(c) }
+    last
+}
+
+pub fn count_cps(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+pub fn count_words(s: str) -> u64 {
+    let n: u64 = 0
+    let in_word = false
+    for c in s.chars() {
+        if c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 {
+            in_word = false
+        } else if !in_word {
+            in_word = true
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn is_ascii_digit_cp(c: u32) -> bool { c >= 48u32 && c <= 57u32 }
+pub fn is_upper_cp(c: u32) -> bool { c >= 65u32 && c <= 90u32 }
+pub fn is_lower_cp(c: u32) -> bool { c >= 97u32 && c <= 122u32 }
+pub fn is_alpha_cp(c: u32) -> bool {
+    is_upper_cp(c) || is_lower_cp(c) || (c >= 0xC0u32 && c <= 0x24Fu32) || (c >= 0x370u32 && c <= 0x4FFu32)
+}
+
+priv fn is_rtl_cp(c: u32) -> bool {
+    (c >= 0x590u32 && c <= 0x6FFu32) || (c >= 0x750u32 && c <= 0x77Fu32)
+        || (c >= 0xFB50u32 && c <= 0xFDFFu32) || (c >= 0xFE70u32 && c <= 0xFEFFu32)
+}
+
+priv fn is_combining_cp(c: u32) -> bool {
+    (c >= 0x0591u32 && c <= 0x05BDu32) || c == 0x05BFu32 || (c >= 0x05C1u32 && c <= 0x05C2u32)
+        || (c >= 0x05C4u32 && c <= 0x05C5u32) || c == 0x05C7u32
+        || (c >= 0x0610u32 && c <= 0x061Au32) || (c >= 0x064Bu32 && c <= 0x065Fu32)
+        || c == 0x0670u32 || (c >= 0x06D6u32 && c <= 0x06EDu32)
+}
+
+pub fn reverse_rtl_text(text: str) -> str {
+    let clusters: Vec<str> = []
+    let cur = ""
+    for c in text.chars() {
+        if is_combining_cp(c) && cur.len() > 0 {
+            cur.push_char(c)
+        } else {
+            if cur.len() > 0 { clusters.push(cur.clone()) }
+            cur = ""
+            cur.push_char(c)
+        }
+    }
+    if cur.len() > 0 { clusters.push(cur.clone()) }
+    let out = ""
+    let k = clusters.len()
+    while k > 0 {
+        let idx = k - 1
+        out.push(clusters[idx])
+        k -= 1
+    }
+    out
+}
+
+priv fn script_edge_needs_space(prev: TextItem, item: TextItem, result: str, text: str) -> Option<bool> {
+    if !(prev.baseline_shift != 0.0 || item.baseline_shift != 0.0) { return .None }
+    let prev_ly = prev.y - prev.baseline_shift
+    let item_ly = item.y - item.baseline_shift
+    let max_fs = std.f32.max(prev.font_size, item.font_size)
+    if std.f32.abs(prev_ly - item_ly) > max_fs * 0.5 { return .Some(true) }
+    let curr = text.trim_start()
+    let prev_trim_end_last: std.text.Char = 32u32
+    for c in prev.text.trim_end().chars() { prev_trim_end_last = c }
+    let curr_first: std.text.Char = 32u32
+    for c in curr.chars() { curr_first = c; break }
+    let prev_edge = prev_trim_end_last == 45u32 || prev_trim_end_last == 40u32 || prev_trim_end_last == 91u32 || prev_trim_end_last == 123u32
+    let curr_punct = curr_first == 46u32 || curr_first == 44u32 || curr_first == 59u32 || curr_first == 58u32 || curr_first == 33u32 || curr_first == 63u32 || curr_first == 41u32 || curr_first == 93u32 || curr_first == 125u32
+    if result.ends_with(" ") || result.ends_with("-") || result.ends_with("(") || result.ends_with("[") || result.ends_with("{")
+        || prev.text.ends_with(" ") || prev_edge || text.starts_with(" ") || curr.starts_with("-") || curr_punct
+    {
+        return .Some(false)
+    }
+    let gap = if prev.x <= item.x { item.x - (prev.x + prev.width) } else { prev.x - (item.x + item.width) }
+    .Some(gap >= max_fs * 0.12)
+}
+
+/// Line text with optional bold/italic/decorations markdown formatting.
+pub fn line_text(line: TextLine, format_bold: bool, format_italic: bool, format_decorations: bool) -> str {
+    let rtl: u64 = 0
+    let latin: u64 = 0
+    for i in 0..line.items.len() {
+        for c in line.items[i].text.chars() {
+            if is_rtl_cp(c) { rtl += 1 }
+            else if (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) { latin += 1 }
+        }
+    }
+    let rtl_line = rtl > 0 && latin == 0
+    let result: str = ""
+    let cur_bold = false
+    let cur_italic = false
+    let cur_underline = false
+    let cur_strikeout = false
+    let n = line.items.len()
+    for i in 0..n {
+        let idx = if rtl_line { n - 1 - i } else { i }
+        let item = line.items[idx]
+        let raw_text = if rtl_line { reverse_rtl_text(item.text) } else { item.text.clone() }
+        let text = raw_text.clone()
+        let trimmed = text.trim()
+        if trimmed.len() == 0 { continue }
+        let needs_space = false
+        if i > 0 && result.len() > 0 {
+            let prev_idx = if rtl_line { n - i } else { i - 1 }
+            let prev = line.items[prev_idx]
+            if script_edge_needs_space(prev, item, result, text) is .Some(v) {
+                needs_space = v
+            } else {
+                let join = should_join_items(prev, item, line.adaptive_threshold)
+                let prev_hyphen = result.ends_with("-")
+                let curr_hyphen = trimmed == "-" || text.starts_with("-")
+                let prev_space = result.ends_with(" ")
+                let curr_space = text.starts_with(" ")
+                let font_ratio = item.font_size / prev.font_size
+                let rev_ratio = prev.font_size / item.font_size
+                let y_diff = std.f32.abs(item.y - prev.y)
+                let is_sub_super = font_ratio < 0.85 && y_diff > 1.0
+                let was_sub_super = rev_ratio < 0.85 && y_diff > 1.0
+                needs_space = !(prev_hyphen || curr_hyphen || is_sub_super || was_sub_super || join || prev_space || curr_space)
+            }
+        }
+        let leading_space = text.starts_with(" ")
+        if needs_space || (leading_space && result.len() > 0 && !result.ends_with(" ")) {
+            result.push(" ")
+        }
+        let is_script = item.baseline_shift != 0.0
+        let own_strikeout = format_decorations && item.is_strikeout
+        let own_underline = format_decorations && item.is_underline && !own_strikeout
+        let own_bold = format_bold && item.is_bold && !own_underline && !own_strikeout
+        let own_italic = format_italic && item.is_italic && !own_underline && !own_strikeout
+        let item_strikeout = if is_script { cur_strikeout } else { own_strikeout }
+        let item_underline = if is_script { cur_underline } else { own_underline }
+        let item_bold = if is_script { cur_bold } else { own_bold }
+        let item_italic = if is_script { cur_italic } else { own_italic }
+        if cur_italic && !item_italic { result.push("*"); cur_italic = false }
+        if cur_bold && !item_bold { result.push("**"); cur_bold = false }
+        if cur_underline && !item_underline { result.push("</u>"); cur_underline = false }
+        if cur_strikeout && !item_strikeout { result.push("</s>"); cur_strikeout = false }
+        if item_underline && !cur_underline { result.push("<u>"); cur_underline = true }
+        if item_strikeout && !cur_strikeout { result.push("<s>"); cur_strikeout = true }
+        if item_bold && !cur_bold { result.push("**"); cur_bold = true }
+        if item_italic && !cur_italic { result.push("*"); cur_italic = true }
+        if is_script {
+            let tag = if item.baseline_shift > 0.0 { "sup" } else { "sub" }
+            result.push("<")
+            result.push(tag)
+            result.push(">")
+            result.push(trimmed)
+            result.push("</")
+            result.push(tag)
+            result.push(">")
+        } else {
+            result.push(trimmed)
+        }
+    }
+    if cur_italic { result.push("*") }
+    if cur_bold { result.push("**") }
+    if cur_underline { result.push("</u>") }
+    if cur_strikeout { result.push("</s>") }
+    result
+}
+
+pub fn line_plain_text(line: TextLine) -> str {
+    line_text(line, false, false, false)
+}
+
+pub fn line_em(item: TextItem) -> f32 {
+    if item.item_type is .Image { return LINE_BASELINE_LEGACY_EM }
+    if item.height > 0.0 { return item.height }
+    if item.font_size > 0.0 { return item.font_size }
+    LINE_BASELINE_LEGACY_EM
+}
+
+pub fn baseline_tolerance(a: f32, b: f32) -> f32 {
+    std.f32.min(std.f32.min(LINE_BASELINE_TOLERANCE_EM * std.f32.max(a, b), std.f32.min(a, b)), LINE_BASELINE_TOLERANCE_MAX_PT)
+}
+
+pub struct FragLine {
+    pub page: u32
+    pub y: f32
+    pub baselines: Vec<(f32, f32)>
+    pub fragments: Vec<u64>
+}
+
+/// Group items into lines by page and baseline, then sort each line by x.
+pub fn group_into_lines(items: Vec<TextItem>) -> Vec<TextLine> {
+    let frags: Vec<FragLine> = []
+    for idx in 0..items.len() {
+        let item = items[idx]
+        let iy = item.y - item.baseline_shift
+        let em = line_em(item)
+        let found: Option<u64> = .None
+        for li in 0..frags.len() {
+            let fl = frags[li]
+            if fl.page == item.page && std.f32.abs(iy - fl.y) < LINE_BASELINE_TOLERANCE_MAX_PT {
+                let ok = false
+                for bi in 0..fl.baselines.len() {
+                    let (ly, lem) = fl.baselines[bi]
+                    if std.f32.abs(iy - ly) < baseline_tolerance(em, lem) { ok = true; break }
+                }
+                if ok { found = .Some(li); break }
+            }
+        }
+        if found is .Some(li) {
+            let known: Option<u64> = .None
+            for bi in 0..frags[li].baselines.len() {
+                if std.f32.abs(frags[li].baselines[bi].0 - iy) < 0.05 { known = .Some(bi); break }
+            }
+            if known is .Some(bi) {
+                let b = frags[li].baselines[bi]
+                frags[li].baselines[bi] = (b.0, std.f32.max(b.1, em))
+            } else if frags[li].baselines.len() < 200 {
+                frags[li].baselines.push((iy, em))
+            }
+            frags[li].fragments.push(idx)
+        } else {
+            let fl = FragLine { page: item.page, y: iy, baselines: [(iy, em)], fragments: [idx] }
+            frags.push(fl)
+        }
+    }
+    let out: Vec<TextLine> = []
+    for fi in 0..frags.len() {
+        let fl = frags[fi]
+        let line_items: Vec<TextItem> = Vec.with_capacity(fl.fragments.len())
+        for k in 0..fl.fragments.len() {
+            line_items.push(items[fl.fragments[k]].clone())
+        }
+        // Sort by x ascending (stable insertion sort).
+        let n = line_items.len()
+        for a in 1..n {
+            let key = line_items[a].clone()
+            let b = a
+            while b > 0 && line_items[b - 1].x > key.x {
+                line_items[b] = line_items[b - 1].clone()
+                b -= 1
+            }
+            line_items[b] = key
+        }
+        out.push(TextLine { items: line_items, y: fl.y, page: fl.page, adaptive_threshold: 0.10 })
+    }
+    // Sort lines by page asc, y desc, first x asc.
+    let m = out.len()
+    for a in 1..m {
+        let key = out[a].clone()
+        let b = a
+        while b > 0 && line_before(key, out[b - 1]) {
+            out[b] = out[b - 1].clone()
+            b -= 1
+        }
+        out[b] = key
+    }
+    out
+}
+
+priv fn line_before(a: TextLine, b: TextLine) -> bool {
+    if a.page != b.page { return a.page < b.page }
+    if a.y != b.y { return a.y > b.y }
+    let ax = if a.items.len() > 0 { a.items[0].x } else { 0.0 }
+    let bx = if b.items.len() > 0 { b.items[0].x } else { 0.0 }
+    ax < bx
+}
+
+// ---------------------------------------------------------------------------
+// Super/subscript merging
+// ---------------------------------------------------------------------------
+
+priv fn is_script_marker_symbol(c: u32) -> bool {
+    c == 42u32 || c == 0x2020u32 || c == 0x2021u32 || c == 0xA7u32 || c == 0xB6u32 || c == 0x2016u32
+        || c == 35u32 || c == 0x2217u32 || c == 0x204Eu32 || c == 0x22C6u32 || c == 0xAEu32
+        || c == 0x2122u32 || c == 0xA9u32 || c == 44u32 || c == 59u32 || c == 58u32 || c == 46u32
+        || c == 40u32 || c == 41u32 || c == 91u32 || c == 93u32 || c == 123u32 || c == 125u32
+        || c == 43u32 || c == 45u32 || c == 0x2212u32 || c == 0x2013u32 || c == 47u32 || c == 39u32
+        || c == 0x2032u32 || c == 0x2033u32
+}
+
+priv fn is_script_glyph_text(text: str) -> bool {
+    let trimmed = text.trim()
+    if trimmed.len() != text.len() { return false }
+    let chars: u64 = 0
+    let letters: u64 = 0
+    for c in text.chars() {
+        chars += 1
+        if c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 { return false }
+        if is_alpha_cp(c) { letters += 1 }
+        else if !((c >= 48u32 && c <= 57u32) || is_script_marker_symbol(c)) { return false }
+    }
+    chars > 0 && chars <= 8 && letters <= 4
+}
+
+priv fn is_script_participant(item: TextItem) -> bool {
+    (item.item_type is .Text || item.item_type is .Link { .. }) && item.font_size > 0.0 && item.text.trim().len() > 0
+}
+
+priv fn item_right(item: TextItem) -> f32 { item.x + item.width }
+
+priv fn fusable_anchor_edge(anchor: TextItem, anchor_on_left: bool) -> bool {
+    if anchor_on_left {
+        let last: std.text.Char = 32u32
+        for c in anchor.text.chars() { last = c }
+        is_alpha_cp(last) || last == 46u32 || last == 44u32 || last == 59u32 || last == 58u32 || last == 33u32 || last == 63u32 || last == 41u32 || last == 93u32 || last == 125u32 || last == 34u32 || last == 39u32 || last == 0x201Du32 || last == 0x2019u32
+    } else {
+        let first: std.text.Char = 32u32
+        for c in anchor.text.chars() { first = c; break }
+        is_alpha_cp(first)
+    }
+}
+
+priv fn map_script_digits(text: str, raised: bool) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c >= 48u32 && c <= 57u32 {
+            let d = c - 48u32
+            let sup: [u32; 10] = [0x2070u32, 0x00B9u32, 0x00B2u32, 0x00B3u32, 0x2074u32, 0x2075u32, 0x2076u32, 0x2077u32, 0x2078u32, 0x2079u32]
+            let cp = if raised { sup[d.to_u64()] } else { 0x2080u32 + d }
+            std.text.push_scalar(mut out, cp)
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+pub fn merge_scripts(items: Vec<TextItem>) -> Vec<TextItem> {
+    if items.len() < 2 { return items.clone() }
+    // Order by page asc, y desc, x asc.
+    let order: Vec<u64> = []
+    for i in 0..items.len() { order.push(i) }
+    let n = order.len()
+    for a in 1..n {
+        let key = order[a]
+        let b = a
+        while b > 0 && item_before(items[key], items[order[b - 1]]) {
+            order[b] = order[b - 1]
+            b -= 1
+        }
+        order[b] = key
+    }
+    let ordered: Vec<TextItem> = []
+    for i in 0..order.len() { ordered.push(items[order[i]].clone()) }
+
+    // Build chains of glyph-shaped items.
+    let chains: Vec<Vec<u64>> = []
+    for gi in 0..ordered.len() {
+        let glyph = ordered[gi]
+        if !is_script_participant(glyph) || !is_script_glyph_text(glyph.text) { continue }
+        let joined: Option<u64> = .None
+        let ci = chains.len()
+        while ci > 0 {
+            ci -= 1
+            let chain = chains[ci]
+            let last = ordered[chain[chain.len() - 1]]
+            let fs = std.f32.max(last.font_size, glyph.font_size)
+            let gap = glyph.x - item_right(last)
+            if std.f32.abs(last.y - glyph.y) <= 0.75
+                && std.f32.abs(last.font_size - glyph.font_size) <= fs * 0.2
+                && gap <= fs * 0.35 && gap >= -fs
+            {
+                joined = .Some(ci)
+                break
+            }
+        }
+        if joined is .Some(ci) {
+            chains[ci].push(gi)
+        } else {
+            chains.push([gi])
+        }
+    }
+
+    let remove: Vec<bool> = []
+    for i in 0..ordered.len() { remove.push(false) }
+    let out_items = ordered.clone()
+
+    for ci in 0..chains.len() {
+        let chain = chains[ci]
+        let total_chars: u64 = 0
+        for k in 0..chain.len() { total_chars += count_cps(ordered[chain[k]].text) }
+        if total_chars > 12 { continue }
+        let first = ordered[chain[0]]
+        let last = ordered[chain[chain.len() - 1]]
+        let letters_fs: f32 = 0.0
+        let largest_fs: f32 = 0.0
+        for k in 0..chain.len() {
+            let it = ordered[chain[k]]
+            if it.font_size > largest_fs { largest_fs = it.font_size }
+            let alnum = false
+            for c in it.text.chars() { if is_alpha_cp(c) || (c >= 48u32 && c <= 57u32) { alnum = true; break } }
+            if alnum && it.font_size > letters_fs { letters_fs = it.font_size }
+        }
+        let run_fs = if letters_fs > 0.0 && largest_fs - letters_fs <= largest_fs * 0.2 { letters_fs } else { largest_fs }
+        // Find anchor.
+        let best_gap: f32 = 0.0
+        let best_anchor: Option<u64> = .None
+        let best_left = false
+        let have_best = false
+        for bi in 0..ordered.len() {
+            let body = ordered[bi]
+            if body.page != first.page { continue }
+            if !is_script_participant(body) { continue }
+            let in_chain = false
+            for k in 0..chain.len() { if chain[k] == bi { in_chain = true; break } }
+            if in_chain { continue }
+            let ratio = run_fs / body.font_size
+            if ratio < 0.4 || ratio > 0.75 { continue }
+            let dy = first.y - body.y
+            if std.f32.abs(dy) < body.font_size * 0.1 || dy > body.font_size * 0.6 || dy < -body.font_size * 0.45 { continue }
+            let body_center = (body.x + item_right(body)) / 2.0
+            let run_center = (first.x + item_right(last)) / 2.0
+            let on_left = false
+            let gap: f32 = 0.0
+            let edge_ok = false
+            if body_center <= run_center {
+                on_left = true
+                gap = first.x - item_right(body)
+                let lastc: std.text.Char = 32u32
+                for c in body.text.chars() { lastc = c }
+                edge_ok = lastc != 32u32 && lastc != 9u32 && lastc != 10u32 && lastc != 13u32
+            } else {
+                on_left = false
+                gap = body.x - item_right(last)
+                let firstc: std.text.Char = 32u32
+                for c in body.text.chars() { firstc = c; break }
+                edge_ok = firstc != 32u32 && firstc != 9u32 && firstc != 10u32 && firstc != 13u32
+            }
+            if !edge_ok { continue }
+            if gap < -body.font_size * 0.5 || gap > body.font_size * 0.25 { continue }
+            let clamped = std.f32.max(0.0, gap)
+            let better = !have_best || clamped < best_gap - 0.01 || (std.f32.abs(clamped - best_gap) <= 0.01 && on_left && !best_left)
+            if better {
+                have_best = true
+                best_gap = clamped
+                best_anchor = .Some(bi)
+                best_left = on_left
+            }
+        }
+        let .Some(anchor_idx) = best_anchor else { continue }
+        let anchor = ordered[anchor_idx]
+        if remove[anchor_idx] { continue }
+        let digit_only = true
+        let digits: u64 = 0
+        for k in 0..chain.len() {
+            let it = ordered[chain[k]]
+            for c in it.text.chars() {
+                if c >= 48u32 && c <= 57u32 { digits += 1 } else { digit_only = false }
+            }
+        }
+        let fuse = digit_only && digits <= 4 && fusable_anchor_edge(anchor, best_left)
+        if fuse {
+            let raised = first.y > anchor.y + anchor.font_size * 0.1
+            let mapped = ""
+            for k in 0..chain.len() {
+                let it = ordered[chain[k]]
+                mapped.push(map_script_digits(it.text, raised))
+            }
+            let run_right = item_right(last)
+            let anchor_right = item_right(anchor)
+            if best_left {
+                out_items[anchor_idx].text.push(mapped)
+                out_items[anchor_idx].width = std.f32.max(anchor_right, run_right) - anchor.x
+            } else {
+                let new_text = mapped.clone()
+                new_text.push(anchor.text)
+                out_items[anchor_idx].text = new_text
+                let left = std.f32.min(anchor.x, first.x)
+                out_items[anchor_idx].width = std.f32.max(anchor_right, run_right) - left
+                out_items[anchor_idx].x = left
+            }
+            for k in 0..chain.len() { remove[chain[k]] = true }
+        } else {
+            let head_idx = chain[0]
+            let run_right = item_right(last)
+            let text = ""
+            for k in 0..chain.len() {
+                let it = ordered[chain[k]]
+                text.push(it.text)
+            }
+            out_items[head_idx].text = text
+            out_items[head_idx].width = run_right - out_items[head_idx].x
+            out_items[head_idx].baseline_shift = out_items[head_idx].y - anchor.y
+            for k in 1..chain.len() { remove[chain[k]] = true }
+        }
+    }
+    let result: Vec<TextItem> = []
+    for i in 0..out_items.len() {
+        if !remove[i] { result.push(out_items[i].clone()) }
+    }
+    result
+}
+
+priv fn item_before(a: TextItem, b: TextItem) -> bool {
+    if a.page != b.page { return a.page < b.page }
+    if a.y != b.y { return a.y > b.y }
+    a.x < b.x
+}
+
+/// Extract all pages (or a filtered set) into items/rects/lines.
+pub fn extract_document(mut d: PdfDoc, page_filter: Option<Vec<u32>>) -> DocExtraction {
+    extract_document_with_invisible(mut d, page_filter, false)
+}
+
+pub fn extract_document_with_invisible(mut d: PdfDoc, page_filter: Option<Vec<u32>>, include_invisible: bool) -> DocExtraction {
+    let items: Vec<TextItem> = []
+    let rects: Vec<PdfRect> = []
+    let lines: Vec<PdfLine> = []
+    let cmap_stats: Vec<(str, CidDecodeStats)> = []
+    for pi in 0..d.pages.len() {
+        let page_num = (pi + 1).to_u32()
+        if page_filter is .Some(f) {
+            let wanted = false
+            for k in 0..f.len() { if f[k] == page_num { wanted = true; break } }
+            if !wanted { continue }
+        }
+        let ex = extract_page(mut d, d.pages[pi], page_num, include_invisible)
+        for k in 0..ex.items.len() { items.push(ex.items[k].clone()) }
+        for k in 0..ex.rects.len() { rects.push(ex.rects[k].clone()) }
+        for k in 0..ex.lines.len() { lines.push(ex.lines[k].clone()) }
+        for k in 0..ex.cmap_stats.len() {
+            let font = ex.cmap_stats[k].0.clone()
+            let st = ex.cmap_stats[k].1
+            let merged = false
+            for j in 0..cmap_stats.len() {
+                if cmap_stats[j].0 == font {
+                    let cur = cmap_stats[j].1
+                    cmap_stats[j].1 = CidDecodeStats {
+                        codes: cur.codes + st.codes,
+                        interpolated: cur.interpolated + st.interpolated,
+                        unmapped: cur.unmapped + st.unmapped,
+                    }
+                    merged = true
+                    break
+                }
+            }
+            if !merged { cmap_stats.push((font, st)) }
+        }
+    }
+    let merged_items = merge_scripts(items)
+    DocExtraction { items: merged_items, rects, lines, cmap_stats }
+}
+
+/// Analyze item-level text quality for OCR routing.
+pub fn analyze_text_quality(items: Vec<TextItem>) -> TextQualityReport {
+    let reasons: Vec<PageOcrReasons> = []
+    let pages: Vec<u32> = []
+    for i in 0..items.len() {
+        let it = items[i]
+        if !(it.item_type is .Text) { continue }
+        let text = it.text.trim()
+        if text.len() == 0 { continue }
+        let strong = false
+        if detect_encoding_issues(text) || is_cid_garbage(text) || has_c1_token(text) || has_private_use_run(text) {
+            strong = true
+        }
+        let replacement = false
+        let run: u64 = 0
+        let longest: u64 = 0
+        let repl: u64 = 0
+        for c in text.chars() {
+            if c == 0xFFFDu32 { repl += 1; run += 1; if run > longest { longest = run } } else { run = 0 }
+        }
+        if longest >= 2 || repl >= 3 { replacement = true }
+        if strong || replacement {
+            add_reason(mut reasons, it.page, OCR_REASON_SUSPECTED_GARBLED_TEXT)
+        }
+    }
+    for i in 0..reasons.len() { pages.push(reasons[i].page) }
+    TextQualityReport { pages_needing_ocr: pages, has_encoding_issues: reasons.len() > 0, reasons_by_page: reasons }
+}
+
+pub fn add_reason(mut reasons: Vec<PageOcrReasons>, page: u32, reason: str) {
+    for i in 0..reasons.len() {
+        if reasons[i].page == page {
+            for k in 0..reasons[i].reasons.len() {
+                if reasons[i].reasons[k] == reason { return }
+            }
+            reasons[i].reasons.push(reason.clone())
+            return
+        }
+    }
+    reasons.push(PageOcrReasons { page, reasons: [reason.clone()] })
+}
+
+priv fn has_c1_token(text: str) -> bool {
+    let total: u64 = 0
+    let c1: u64 = 0
+    for c in text.chars() {
+        if c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 { continue }
+        total += 1
+        if is_c1_control(c) { c1 += 1 }
+    }
+    total >= 5 && c1 >= 2 && c1 * 20 >= total
+}
+
+priv fn has_private_use_run(text: str) -> bool {
+    let total: u64 = 0
+    let pu: u64 = 0
+    let run: u64 = 0
+    let longest: u64 = 0
+    for c in text.chars() {
+        if c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 { run = 0; continue }
+        total += 1
+        if is_private_use_char(c) { pu += 1; run += 1; if run > longest { longest = run } } else { run = 0 }
+    }
+    if pu == 0 { return false }
+    longest >= 3 || (total >= 5 && pu >= 2 && pu * 2 >= total)
+}

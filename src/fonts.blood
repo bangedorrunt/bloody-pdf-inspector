@@ -1,0 +1,455 @@
+namespace pdf_inspector
+
+/// Resolved font information for one page resource.
+pub struct FontInfo {
+    pub resource_name: str
+    pub base_font: str
+    pub subtype: str
+    pub is_cid: bool
+    pub is_simple: bool
+    pub base_encoding: Option<u8>
+    pub differences: Map<u8, str>
+    pub sequences: Map<u8, str>
+    pub named_codes: Map<u8, bool>
+    pub to_unicode: Option<ToUnicodeCMap>
+    pub cid_passthrough: bool
+    pub widths: Map<u16, u16>
+    pub default_width: u16
+    pub space_width: u16
+    pub units_scale: f32
+    pub wmode: u8
+    pub is_bold: bool
+    pub is_italic: bool
+    pub font_weight: Option<u16>
+    pub fixed_pitch: Option<bool>
+}
+
+pub fn FontInfo.default() -> FontInfo {
+    FontInfo {
+        resource_name: "",
+        base_font: "",
+        subtype: "",
+        is_cid: false,
+        is_simple: true,
+        base_encoding: .None,
+        differences: Map.new(),
+        sequences: Map.new(),
+        named_codes: Map.new(),
+        to_unicode: .None,
+        cid_passthrough: false,
+        widths: Map.new(),
+        default_width: 0,
+        space_width: 250,
+        units_scale: 0.001,
+        wmode: 0,
+        is_bold: false,
+        is_italic: false,
+        font_weight: .None,
+        fixed_pitch: .None,
+    }
+}
+
+pub fn FontInfo.display_name(f: FontInfo) -> str {
+    if f.base_font.len() > 0 { f.base_font.clone() } else { f.resource_name.clone() }
+}
+
+pub fn FontInfo.width_of(f: FontInfo, code: u16) -> u16 {
+    if f.widths.lookup(code) is .Some(w) { return w }
+    f.default_width
+}
+
+/// Resource name -> font dictionary id entries for a page.
+pub fn page_font_entries(mut d: PdfDoc, page: pdf.PageInfo) -> Vec<(str, pdf.ObjId)> {
+    let entries: Vec<(str, pdf.ObjId)> = []
+    let .Some(res_id) = page.inh_resources else { return entries }
+    let .Some(font_dict) = dict_get_dict(mut d, res_id, "Font") else { return entries }
+    let rid = pdf.resolve_obj(d.data, mut d.doc, font_dict) ?? font_dict
+    match pdf.arena_get(d.doc.arena, rid) {
+        .Dict { start, len } => {
+            let ents = d.doc.arena.entries.view_of()
+            let s = start.to_u64()
+            let n = len.to_u64()
+            if s <= ents.len() && n <= ents.len() - s {
+                for i in 0..n {
+                    let e = ents[s + i]
+                    let key = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), e.key)
+                    entries.push((key, e.val))
+                }
+            }
+        },
+        _ => {},
+    }
+    entries
+}
+
+/// Build the font table for a page from its /Resources /Font dictionary.
+pub fn build_page_fonts(mut d: PdfDoc, page: pdf.PageInfo) -> Vec<FontInfo> {
+    let out: Vec<FontInfo> = []
+    let entries = page_font_entries(mut d, page)
+    for i in 0..entries.len() {
+        let name = entries[i].0.clone()
+        let val = entries[i].1
+        let fid = pdf.resolve_obj(d.data, mut d.doc, val) ?? val
+        if pdf.arena_get(d.doc.arena, fid) is .Dict { .. } {
+            out.push(parse_font(mut d, name, fid))
+        }
+    }
+    out
+}
+
+pub fn find_font(fonts: Vec<FontInfo>, name: str) -> Option<FontInfo> {
+    for i in 0..fonts.len() {
+        if fonts[i].resource_name == name { return .Some(fonts[i].clone()) }
+    }
+    .None
+}
+
+priv fn base14_table_index(base_font: str) -> Option<u8> {
+    let name: str = base_font.clone()
+    if base_font.contains("+") {
+        let idx = base_font.find("+") ?? 0
+        if idx == 6 {
+            let prefix = base_font[0..6]
+            let all_upper = true
+            for c in prefix.chars() {
+                if !(c >= 65u32 && c <= 90u32) { all_upper = false; break }
+            }
+            if all_upper { name = base_font[7..].clone() }
+        }
+    }
+    let lower = name.lower()
+    let bold = lower.contains("bold")
+    let italic = lower.contains("italic") || lower.contains("oblique")
+    let base: Option<u8> = .None
+    if lower.contains("courier") { base = .Some(0) }
+    else if lower.contains("helvetica") || lower.contains("arial") { base = .Some(4) }
+    else if lower.contains("times") { base = .Some(8) }
+    let .Some(b) = base else { return .None }
+    let idx = b
+    if bold { idx += 1 }
+    if italic { idx += 2 }
+    .Some(idx)
+}
+
+priv fn base14_char_width(idx: u8, c: u32) -> Option<u16> {
+    let table: [(u32, u16); 189] = match idx {
+        0 => WIDTH_COURIER,
+        1 => WIDTH_COURIER_BOLD,
+        2 => WIDTH_COURIER_OBLIQUE,
+        3 => WIDTH_COURIER_BOLDOBLIQUE,
+        4 => WIDTH_HELVETICA,
+        5 => WIDTH_HELVETICA_BOLD,
+        6 => WIDTH_HELVETICA_OBLIQUE,
+        7 => WIDTH_HELVETICA_BOLDOBLIQUE,
+        8 => WIDTH_TIMES_ROMAN,
+        9 => WIDTH_TIMES_BOLD,
+        10 => WIDTH_TIMES_ITALIC,
+        11 => WIDTH_TIMES_BOLDITALIC,
+        _ => return .None,
+    }
+    let lo: u64 = 0
+    let hi: u64 = table.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let key = table[mid].0
+        if key == c { return .Some(table[mid].1) }
+        if key < c { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn simple_code_char(f: FontInfo, b: u8) -> Option<u32> {
+    if f.sequences.lookup(b) is .Some(seq) {
+        for c in seq.chars() { return .Some(c) }
+    }
+    if f.differences.lookup(b) is .Some(s) {
+        for c in s.chars() { return .Some(c) }
+    }
+    if f.base_encoding is .Some(base) {
+        if encoding_char(base, b) is .Some(cp) { return .Some(cp) }
+    }
+    if b >= 0x80u8 && b <= 0x9Fu8 {
+        if encoding_char(ENC_WINANSI, b) is .Some(cp) { return .Some(cp) }
+    }
+    if b >= 0x20u8 { return .Some(b.to_u32()) }
+    .None
+}
+
+pub fn parse_font(mut d: PdfDoc, resource_name: str, font_id: pdf.ObjId) -> FontInfo {
+    let f = FontInfo.default()
+    f.resource_name = resource_name.clone()
+    f.subtype = dict_get_name(mut d, font_id, "Subtype") ?? ""
+    f.base_font = dict_get_name(mut d, font_id, "BaseFont") ?? ""
+    f.is_cid = f.subtype == "Type0"
+    f.is_simple = !f.is_cid
+    let display = f.display_name()
+    f.is_bold = is_bold_font(display)
+    f.is_italic = is_italic_font(display)
+    f.font_weight = font_weight_from_name(display)
+    f.fixed_pitch = if is_monospace_font(display) { .Some(true) } else { .None }
+
+    // ToUnicode CMap.
+    if dict_get(mut d, font_id, "ToUnicode") is .Some(tu_id) {
+        let rid = pdf.resolve_obj(d.data, mut d.doc, tu_id) ?? tu_id
+        if pdf.arena_get(d.doc.arena, rid) is .Stream { .. } {
+            if stream_bytes(mut d, rid) is .Ok(bytes) {
+                f.to_unicode = parse_cmap(bytes)
+            }
+        }
+    }
+
+    if f.is_cid {
+        // Type0: widths from the first descendant CIDFont.
+        f.default_width = 1000
+        f.units_scale = 0.001
+        if dict_get_array(mut d, font_id, "DescendantFonts") is .Some(desc) && desc.len() > 0 {
+            let cid_id = pdf.resolve_obj(d.data, mut d.doc, desc[0]) ?? desc[0]
+            if pdf.arena_get(d.doc.arena, cid_id) is .Dict { .. } {
+                f.default_width = (dict_get_int(mut d, cid_id, "DW") ?? 1000).to_u16()
+                if dict_get_array(mut d, cid_id, "W") is .Some(w) {
+                    parse_cid_w_array(mut d, w, mut f.widths)
+                }
+            }
+        }
+        f.space_width = if f.widths.lookup(32u16) is .Some(w) { w } else if f.widths.lookup(3u16) is .Some(w) { w } else { f.default_width / 4 }
+        f.wmode = (dict_get_int(mut d, font_id, "WMode") ?? 0).to_u8()
+        let enc = dict_get_name(mut d, font_id, "Encoding") ?? ""
+        if f.to_unicode is .None && (enc == "Identity-H" || enc == "Identity-V") {
+            f.cid_passthrough = true
+        }
+        return f
+    }
+
+    // Simple font: encoding.
+    let base: Option<u8> = .None
+    if f.base_font == "Symbol" || f.base_font == "SymbolMT" || f.base_font == "SymbolITC" {
+        base = .Some(ENC_SYMBOL)
+    } else if f.base_font == "ZapfDingbats" || f.base_font == "Dingbats" || f.base_font == "ITCZapfDingbats" || f.base_font == "ZapfDingbatsITC" {
+        base = .Some(ENC_ZAPFDINGBATS)
+    }
+    if dict_get(mut d, font_id, "Encoding") is .Some(enc_id) {
+        let rid = pdf.resolve_obj(d.data, mut d.doc, enc_id) ?? enc_id
+        match pdf.arena_get(d.doc.arena, rid) {
+            .Name(sp) => {
+                let name = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+                if base_encoding_from_name(name) is .Some(b) { base = .Some(b) }
+            },
+            .Dict { .. } => {
+                if dict_get_name(mut d, rid, "BaseEncoding") is .Some(bn) {
+                    if base_encoding_from_name(bn) is .Some(b) { base = .Some(b) }
+                }
+                if dict_get_array(mut d, rid, "Differences") is .Some(diff) {
+                    parse_differences(mut d, diff, mut f)
+                }
+            },
+            _ => {},
+        }
+    }
+    f.base_encoding = base
+
+    // Widths.
+    if dict_get_int(mut d, font_id, "FirstChar") is .Some(first) && dict_get_array(mut d, font_id, "Widths") is .Some(ws) {
+        let last = dict_get_int(mut d, font_id, "LastChar") ?? (first + ws.len().to_i64())
+        for i in 0..ws.len() {
+            let code = first + i.to_i64()
+            if code > last { break }
+            if code < 0 || code > 255 { continue }
+            if obj_f32(mut d, ws[i]) is .Some(w) {
+                f.widths.insert(code.to_u16(), w.to_u16())
+            }
+        }
+    }
+    // Base-14 built-in metrics when /Widths is absent.
+    if f.widths.len() == 0 {
+        if base14_table_index(f.base_font) is .Some(ti) {
+            for code in 0..256u64 {
+                let b = code.to_u8()
+                if simple_code_char(f, b) is .Some(cp) {
+                    if base14_char_width(ti, cp) is .Some(w) {
+                        f.widths.insert(b.to_u16(), w)
+                    }
+                }
+            }
+        }
+    }
+    // Type3 FontMatrix scale.
+    if f.subtype == "Type3" {
+        if dict_get_array(mut d, font_id, "FontMatrix") is .Some(fm) && fm.len() > 0 {
+            if obj_f32(mut d, fm[0]) is .Some(v) {
+                let a = if v < 0.0 { -v } else { v }
+                if a > 0.0 { f.units_scale = a }
+            }
+        }
+    }
+    f.space_width = if f.widths.lookup(32u16) is .Some(w) { w } else { 250 }
+    f
+}
+
+priv fn parse_cid_w_array(mut d: PdfDoc, w: Vec<pdf.ObjId>, mut widths: Map<u16, u16>) {
+    let i: u64 = 0
+    while i < w.len() {
+        let .Some(start) = obj_int(mut d, w[i]) else { i += 1; continue }
+        if i + 1 >= w.len() { break }
+        // Either [c [w...]] or [c_first c_last w].
+        let next_rid = pdf.resolve_obj(d.data, mut d.doc, w[i + 1]) ?? w[i + 1]
+        if pdf.arena_get(d.doc.arena, next_rid) is .Array { .. } {
+            if obj_array_items(mut d, w[i + 1]) is .Some(arr) {
+                for k in 0..arr.len() {
+                    if obj_f32(mut d, arr[k]) is .Some(wv) {
+                        let cid = start + k.to_i64()
+                        if cid >= 0 && cid <= 65535 { widths.insert(cid.to_u16(), wv.to_u16()) }
+                    }
+                }
+            }
+            i += 2
+        } else {
+            if i + 2 >= w.len() { break }
+            let .Some(end) = obj_int(mut d, w[i + 1]) else { i += 1; continue }
+            let .Some(wv) = obj_f32(mut d, w[i + 2]) else { i += 1; continue }
+            if end >= start && end - start <= 65535 {
+                for cid in start..=end {
+                    if cid >= 0 && cid <= 65535 { widths.insert(cid.to_u16(), wv.to_u16()) }
+                }
+            }
+            i += 3
+        }
+    }
+}
+
+priv fn parse_differences(mut d: PdfDoc, diff: Vec<pdf.ObjId>, mut f: FontInfo) {
+    let code: i64 = 0
+    for i in 0..diff.len() {
+        let rid = pdf.resolve_obj(d.data, mut d.doc, diff[i]) ?? diff[i]
+        match pdf.arena_get(d.doc.arena, rid) {
+            .Int(n) => { code = n },
+            .Name(sp) => {
+                let name = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+                if code >= 0 && code <= 255 {
+                    let c = code.to_u8()
+                    f.named_codes.insert(c, true)
+                    if glyph_name_to_str(name) is .Some(text) {
+                        if text.len() > 1 || is_ligature_cp(text) {
+                            f.sequences.insert(c, text)
+                        } else {
+                            f.differences.insert(c, text)
+                        }
+                    }
+                }
+                code += 1
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn is_ligature_cp(text: str) -> bool {
+    for c in text.chars() {
+        if (c >= 0xFB00u32 && c <= 0xFB06u32) || c == 0x0132u32 || c == 0x0133u32 || c == 0xFB4Fu32 {
+            return true
+        }
+    }
+    false
+}
+
+/// Decode a shown string through a font, returning text and CMap stats.
+pub fn decode_operand_bytes(f: FontInfo, bytes: [u8]) -> (str, CidDecodeStats) {
+    let out: str = ""
+    let stats = CidDecodeStats.default()
+    if f.is_cid {
+        if f.to_unicode is .Some(cmap) {
+            let (text, st) = cmap.decode(bytes)
+            return (text, st)
+        }
+        // No ToUnicode: Identity-H passthrough or replacement characters.
+        let i: u64 = 0
+        while i + 1 < bytes.len() {
+            let code = bytes[i].to_u16() * 256u16 + bytes[i + 1].to_u16()
+            stats.codes += 1
+            if f.cid_passthrough {
+                if code >= 0x20u16 && code != 0x7Fu16 && !(code >= 0x80u16 && code <= 0x9Fu16) {
+                    std.text.push_scalar(mut out, code.to_u32())
+                } else {
+                    stats.unmapped += 1
+                }
+            } else {
+                stats.unmapped += 1
+                std.text.push_scalar(mut out, 0xFFFDu32)
+            }
+            i += 2
+        }
+        return (out, stats)
+    }
+    // Simple font: one byte per code.
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let code = b.to_u16()
+        stats.codes += 1
+        // 1. ToUnicode CMap.
+        let mapped: Option<str> = .None
+        if f.to_unicode is .Some(cmap) {
+            if cmap.lookup(code) is .Some(s) {
+                if s.len() == 1 && s.byte(0) == b && f.sequences.lookup(b) is .Some(seq) {
+                    mapped = .Some(seq)
+                } else {
+                    mapped = .Some(s)
+                }
+            }
+        }
+        if mapped is .Some(s) {
+            out.push(s)
+            continue
+        }
+        // 2. Differences.
+        if f.sequences.lookup(b) is .Some(seq) {
+            out.push(seq)
+            continue
+        }
+        if f.differences.lookup(b) is .Some(s) {
+            out.push(s)
+            continue
+        }
+        // 3. Base encoding.
+        if f.base_encoding is .Some(base) {
+            if encoding_char(base, b) is .Some(cp) {
+                std.text.push_scalar(mut out, cp)
+                continue
+            }
+        }
+        // 4. Fallback: WinAnsi for 0x80..0x9F, Latin-1 otherwise.
+        if b >= 0x80u8 && b <= 0x9Fu8 {
+            if encoding_char(ENC_WINANSI, b) is .Some(cp) {
+                std.text.push_scalar(mut out, cp)
+                continue
+            }
+        }
+        if b >= 0x20u8 {
+            std.text.push_scalar(mut out, b.to_u32())
+        }
+    }
+    (out, stats)
+}
+
+/// Advance width in unscaled text space units (before font size).
+pub fn string_width_ts(f: FontInfo, bytes: [u8], font_size: f32, char_spacing: f32, word_spacing: f32) -> f32 {
+    let total: f32 = 0.0
+    let num_spaces: u64 = 0
+    let num_chars: u64 = 0
+    if f.is_cid {
+        let i: u64 = 0
+        while i + 1 < bytes.len() {
+            let cid = bytes[i].to_u16() * 256u16 + bytes[i + 1].to_u16()
+            total += f.width_of(cid).to_f32()
+            if cid == 32u16 { num_spaces += 1 }
+            num_chars += 1
+            i += 2
+        }
+    } else {
+        for i in 0..bytes.len() {
+            let b = bytes[i]
+            total += f.width_of(b.to_u16()).to_f32()
+            if b == 32u8 { num_spaces += 1 }
+            num_chars += 1
+        }
+    }
+    total * f.units_scale * font_size + num_chars.to_f32() * char_spacing + num_spaces.to_f32() * word_spacing
+}

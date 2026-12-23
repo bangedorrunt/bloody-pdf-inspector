@@ -1,0 +1,339 @@
+namespace pdf_inspector
+
+/// PDF type classification.
+@derive(Copy, Eq, Show)
+pub enum PdfType {
+    TextBased,
+    Scanned,
+    ImageBased,
+    Mixed,
+}
+
+/// Failure type for the public API.
+@derive(Eq, Show)
+pub enum PdfError {
+    Io { message: str },
+    Parse { message: str },
+    Encrypted,
+    InvalidStructure,
+    NotAPdf { hint: str },
+}
+
+pub fn PdfError.message(e: PdfError) -> str {
+    match e {
+        .Io { message } => "IO error: $message",
+        .Parse { message } => "PDF parsing error: $message",
+        .Encrypted => "PDF is encrypted",
+        .InvalidStructure => "Invalid PDF structure",
+        .NotAPdf { hint } => "Not a PDF: $hint",
+    }
+}
+
+/// How far the processing pipeline runs.
+@derive(Copy, Eq, Show)
+pub enum ProcessMode {
+    DetectOnly,
+    Analyze,
+    Full,
+}
+
+/// Strategy for which pages to scan during detection.
+@derive(Eq, Show)
+pub enum ScanStrategy {
+    EarlyExit,
+    Full,
+    Sample { max_pages: u32 },
+    Pages { pages: Vec<u32> },
+}
+
+/// Configuration for PDF type detection.
+pub struct DetectionConfig {
+    pub strategy: ScanStrategy
+    pub min_text_ops_per_page: u32
+    pub text_page_ratio_threshold: f32
+}
+
+pub fn DetectionConfig.default() -> DetectionConfig {
+    DetectionConfig {
+        strategy: .Sample { max_pages: 8 },
+        min_text_ops_per_page: 3,
+        text_page_ratio_threshold: 0.6,
+    }
+}
+
+/// Output policy for Markdown post-processing.
+@derive(Copy, Eq, Show)
+pub enum MarkdownProfile {
+    Fidelity,
+    Compact,
+}
+
+/// Options for markdown conversion.
+pub struct MarkdownOptions {
+    pub profile: MarkdownProfile
+    pub detect_headers: bool
+    pub detect_lists: bool
+    pub detect_code: bool
+    pub base_font_size: Option<f32>
+    pub remove_page_numbers: bool
+    pub format_urls: bool
+    pub fix_hyphenation: bool
+    pub detect_bold: bool
+    pub detect_italic: bool
+    pub detect_underline: bool
+    pub include_images: bool
+    pub include_links: bool
+    pub include_page_numbers: bool
+    pub strip_headers_footers: bool
+}
+
+pub fn MarkdownOptions.default() -> MarkdownOptions {
+    MarkdownOptions {
+        profile: .Fidelity,
+        detect_headers: true,
+        detect_lists: true,
+        detect_code: true,
+        base_font_size: .None,
+        remove_page_numbers: true,
+        format_urls: true,
+        fix_hyphenation: true,
+        detect_bold: true,
+        detect_italic: true,
+        detect_underline: true,
+        include_images: false,
+        include_links: true,
+        include_page_numbers: false,
+        strip_headers_footers: true,
+    }
+}
+
+/// Configuration for process_pdf_with_options and friends.
+pub struct PdfOptions {
+    pub mode: ProcessMode
+    pub detection: DetectionConfig
+    pub markdown: MarkdownOptions
+    pub page_filter: Option<Vec<u32>>
+    pub password: Option<str>
+}
+
+pub fn PdfOptions.default() -> PdfOptions {
+    PdfOptions {
+        mode: .Full,
+        detection: DetectionConfig.default(),
+        markdown: MarkdownOptions.default(),
+        page_filter: .None,
+        password: .None,
+    }
+}
+
+pub fn PdfOptions.new() -> PdfOptions { PdfOptions.default() }
+
+pub fn PdfOptions.detect_only() -> PdfOptions {
+    PdfOptions { mode: .DetectOnly, ..PdfOptions.default() }
+}
+
+pub fn PdfOptions.mode(move o: PdfOptions, move mode: ProcessMode) -> PdfOptions {
+    PdfOptions { mode, ..o }
+}
+
+pub fn PdfOptions.detection(move o: PdfOptions, move detection: DetectionConfig) -> PdfOptions {
+    PdfOptions { detection, ..o }
+}
+
+pub fn PdfOptions.markdown(move o: PdfOptions, move markdown: MarkdownOptions) -> PdfOptions {
+    PdfOptions { markdown, ..o }
+}
+
+pub fn PdfOptions.pages(move o: PdfOptions, move pages: Vec<u32>) -> PdfOptions {
+    PdfOptions { page_filter: .Some(pages), ..o }
+}
+
+pub fn PdfOptions.password(move o: PdfOptions, password: str) -> PdfOptions {
+    PdfOptions { password: .Some(password.clone()), ..o }
+}
+
+/// Type of extracted item.
+@derive(Eq, Show)
+pub enum ItemType {
+    Text,
+    Image,
+    Link { url: str },
+    FormField,
+}
+
+/// Where TextItem.is_bold came from.
+@derive(Copy, Eq, Show)
+pub enum BoldSource {
+    FontName,
+    FontFlags,
+    WeightClass,
+    Painted,
+}
+
+pub fn BoldSource.as_str(s: BoldSource) -> str {
+    match s {
+        .FontName => "font_name",
+        .FontFlags => "font_flags",
+        .WeightClass => "weight_class",
+        .Painted => "painted",
+    }
+}
+
+/// A text item with position information (PDF points, y-up).
+pub struct TextItem {
+    pub text: str
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+    pub rotation: f32
+    pub advance_known: bool
+    pub font: str
+    pub font_tag: str
+    pub legacy_symbol_rewrite: bool
+    pub font_size: f32
+    pub page: u32
+    pub is_bold: bool
+    pub is_italic: bool
+    pub font_weight: Option<u16>
+    pub bold_source: Option<BoldSource>
+    pub fixed_pitch: Option<bool>
+    pub fill_color: Option<[u8; 3]>
+    pub stroke_color: Option<[u8; 3]>
+    pub render_mode: Option<u8>
+    pub is_underline: bool
+    pub is_strikeout: bool
+    pub layout_strikeout: bool
+    pub item_type: ItemType
+    pub mcid: Option<i64>
+    pub baseline_shift: f32
+}
+
+pub fn TextItem.line_y(t: TextItem) -> f32 {
+    t.y - t.baseline_shift
+}
+
+/// A line segment from PDF path operators.
+pub struct PdfLine {
+    pub x1: f32
+    pub y1: f32
+    pub x2: f32
+    pub y2: f32
+    pub page: u32
+}
+
+/// A rectangle from a PDF `re` operator.
+pub struct PdfRect {
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+    pub page: u32
+}
+
+/// A line of text (grouped text items).
+pub struct TextLine {
+    pub items: Vec<TextItem>
+    pub y: f32
+    pub page: u32
+    pub adaptive_threshold: f32
+}
+
+/// Layout complexity analysis result.
+pub struct LayoutComplexity {
+    pub is_complex: bool
+    pub pages_with_tables: Vec<u32>
+    pub pages_with_columns: Vec<u32>
+}
+
+pub fn LayoutComplexity.default() -> LayoutComplexity {
+    LayoutComplexity { is_complex: false, pages_with_tables: [], pages_with_columns: [] }
+}
+
+/// OCR reasons for a single 1-indexed page.
+pub struct PageOcrReasons {
+    pub page: u32
+    pub reasons: Vec<str>
+}
+
+/// A font whose CMap lacked entries for some codes shown through it.
+pub struct FontCMapGaps {
+    pub font: str
+    pub codes: u32
+    pub interpolated: u32
+    pub unmapped: u32
+}
+
+/// High-level PDF processing result.
+pub struct PdfProcessResult {
+    pub pdf_type: PdfType
+    pub markdown: Option<str>
+    pub page_count: u32
+    pub processing_time_ms: u64
+    pub pages_needing_ocr: Vec<u32>
+    pub ocr_reasons_by_page: Vec<PageOcrReasons>
+    pub title: Option<str>
+    pub author: Option<str>
+    pub subject: Option<str>
+    pub keywords: Option<str>
+    pub creator: Option<str>
+    pub producer: Option<str>
+    pub creation_date: Option<str>
+    pub mod_date: Option<str>
+    pub confidence: f32
+    pub layout: LayoutComplexity
+    pub has_encoding_issues: bool
+    pub cmap_gaps: Vec<FontCMapGaps>
+}
+
+/// Lightweight classification result for routing decisions.
+pub struct PdfClassification {
+    pub pdf_type: PdfType
+    pub page_count: u32
+    pub pages_needing_ocr: Vec<u32>
+    pub confidence: f32
+}
+
+/// Detection result.
+pub struct PdfTypeResult {
+    pub pdf_type: PdfType
+    pub page_count: u32
+    pub pages_sampled: u32
+    pub pages_with_text: u32
+    pub confidence: f32
+    pub title: Option<str>
+    pub author: Option<str>
+    pub subject: Option<str>
+    pub keywords: Option<str>
+    pub creator: Option<str>
+    pub producer: Option<str>
+    pub creation_date: Option<str>
+    pub mod_date: Option<str>
+    pub ocr_recommended: bool
+    pub pages_needing_ocr: Vec<u32>
+    pub ocr_reasons_by_page: Vec<PageOcrReasons>
+}
+
+/// Per-page markdown extraction result.
+pub struct PageMarkdown {
+    pub page: u32
+    pub markdown: str
+    pub needs_ocr: bool
+    pub ocr_reason: Option<str>
+}
+
+/// Combined per-page markdown extraction and layout classification result.
+pub struct PagesExtractionResult {
+    pub pages: Vec<PageMarkdown>
+    pub pages_with_tables: Vec<u32>
+    pub pages_with_columns: Vec<u32>
+    pub pages_needing_ocr: Vec<u32>
+    pub ocr_reasons_by_page: Vec<PageOcrReasons>
+    pub is_complex: bool
+}
+
+pub const OCR_REASON_SUSPECTED_GARBLED_TEXT: str = "suspected_garbled_text"
+pub const OCR_REASON_SCANNED: str = "scanned"
+pub const OCR_REASON_NO_TEXT: str = "no_text"
+pub const OCR_REASON_VECTOR_TEXT: str = "vector_text"
+pub const OCR_REASON_INVISIBLE_TEXT_LAYER: str = "invisible_text_layer"

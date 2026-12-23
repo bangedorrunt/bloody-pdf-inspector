@@ -1,0 +1,310 @@
+namespace pdf_inspector
+
+/// A parsed ToUnicode CMap mapping codes to Unicode strings.
+pub struct ToUnicodeCMap {
+    pub char_map: Map<u16, str>
+    pub ranges: Vec<(u16, u16, u32)>
+    pub code_byte_length: u8
+    pub cid_passthrough: bool
+}
+
+pub fn ToUnicodeCMap.new() -> ToUnicodeCMap {
+    ToUnicodeCMap {
+        char_map: Map.new(),
+        ranges: [],
+        code_byte_length: 2,
+        cid_passthrough: false,
+    }
+}
+
+priv fn skip_ws(s: str, pos: u64) -> u64 {
+    let p = pos
+    while p < s.len() {
+        let b = s.byte(p)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0C || b == 0x00 {
+            p += 1
+        } else {
+            break
+        }
+    }
+    p
+}
+
+priv fn read_hex_token(s: str, pos: u64) -> Option<(str, u64)> {
+    let p = skip_ws(s, pos)
+    if p >= s.len() || s.byte(p) != '<' { return .None }
+    let start = p + 1
+    let end = start
+    while end < s.len() && s.byte(end) != '>' { end += 1 }
+    if end >= s.len() { return .None }
+    .Some((s[start..end].clone(), end + 1))
+}
+
+priv fn hex_to_u16(hex: str) -> Option<u16> {
+    let .Some(v) = parse_hex_u32(hex) else { return .None }
+    if v > 0xFFFFu32 { return .None }
+    .Some(v.to_u16())
+}
+
+priv fn hex_to_unicode_string(hex: str) -> Option<str> {
+    let clean: str = ""
+    for i in 0..hex.len() {
+        let b = hex.byte(i)
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' { clean.push(std.text.from_scalar(b.to_u32())) }
+    }
+    if clean.len() == 0 || clean.len() % 2 != 0 { return .None }
+    let out: str = ""
+    let i: u64 = 0
+    while i + 4 <= clean.len() {
+        let .Some(u) = parse_hex_u32(clean[i..(i + 4)]) else { return .None }
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && i + 8 <= clean.len() {
+            let .Some(lo) = parse_hex_u32(clean[(i + 4)..(i + 8)]) else { return .None }
+            if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                let cp = 0x10000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                std.text.push_scalar(mut out, cp)
+                i += 8
+                continue
+            }
+        }
+        if u == 0u32 { i += 4; continue }
+        std.text.push_scalar(mut out, u)
+        i += 4
+    }
+    if i + 2 == clean.len() {
+        let .Some(u) = parse_hex_u32(clean[i..(i + 2)]) else { return .None }
+        if u != 0u32 { std.text.push_scalar(mut out, u) }
+    }
+    .Some(out)
+}
+
+priv fn hex_to_scalar(hex: str) -> Option<u32> {
+    let .Some(v) = parse_hex_u32(hex) else { return .None }
+    .Some(v)
+}
+
+priv fn parse_bfchar_section(mut cmap: ToUnicodeCMap, section: str, mut src_lens: Vec<u64>) {
+    let pos: u64 = 0
+    while pos < section.len() {
+        let .Some((src_hex, p1)) = read_hex_token(section, pos) else { break }
+        src_lens.push(src_hex.len())
+        let .Some((dst_hex, p2)) = read_hex_token(section, p1) else { break }
+        pos = p2
+        let .Some(src) = hex_to_u16(src_hex) else { continue }
+        let .Some(dst) = hex_to_unicode_string(dst_hex) else { continue }
+        cmap.char_map.insert(src, dst)
+    }
+}
+
+priv fn parse_bfrange_section(mut cmap: ToUnicodeCMap, section: str, mut src_lens: Vec<u64>) {
+    let pos: u64 = 0
+    while pos < section.len() {
+        let .Some((start_hex, p1)) = read_hex_token(section, pos) else { break }
+        src_lens.push(start_hex.len())
+        let .Some((end_hex, p2)) = read_hex_token(section, p1) else { break }
+        let p3 = skip_ws(section, p2)
+        if p3 >= section.len() { break }
+        let .Some(start) = hex_to_u16(start_hex) else { pos = p3; continue }
+        let .Some(end) = hex_to_u16(end_hex) else { pos = p3; continue }
+        if section.byte(p3) == '<' {
+            let .Some((base_hex, p4)) = read_hex_token(section, p3) else { break }
+            pos = p4
+            let .Some(base) = hex_to_scalar(base_hex) else { continue }
+            cmap.ranges.push((start, end, base))
+        } else if section.byte(p3) == '[' {
+            let p = p3 + 1
+            let cid = start
+            while p < section.len() {
+                p = skip_ws(section, p)
+                if p >= section.len() { break }
+                if section.byte(p) == ']' { p += 1; break }
+                let .Some((hex, pn)) = read_hex_token(section, p) else { break }
+                p = pn
+                if hex_to_unicode_string(hex) is .Some(dst) {
+                    cmap.char_map.insert(cid, dst)
+                }
+                if cid >= end { break }
+                cid += 1
+            }
+            pos = p
+        } else {
+            break
+        }
+    }
+}
+
+/// Parse a ToUnicode CMap from its decompressed content.
+pub fn parse_cmap(content: [u8]) -> Option<ToUnicodeCMap> {
+    let text = std.text.from_utf8_lossy(content)
+    let cmap = ToUnicodeCMap.new()
+    let src_lens: Vec<u64> = []
+    let codespace_len: Option<u8> = .None
+    if text.contains("begincodespacerange") {
+        let cs_start = text.find("begincodespacerange") ?? 0
+        let section_start = cs_start + 19
+        if section_start < text.len() && text[section_start..].contains("endcodespacerange") {
+            let cs_end = text[section_start..].find("endcodespacerange") ?? 0
+            let section = text[section_start..(section_start + cs_end)]
+            let in_hex = false
+            let hex_len: u64 = 0
+            for c in section.chars() {
+                if c == 60u32 {
+                    in_hex = true
+                    hex_len = 0
+                } else if c == 62u32 {
+                    if in_hex && hex_len > 0 {
+                        codespace_len = .Some(((hex_len + 1) / 2).to_u8())
+                    }
+                    in_hex = false
+                } else if in_hex && is_hex_cp(c) {
+                    hex_len += 1
+                }
+            }
+        }
+    }
+    let pos: u64 = 0
+    while pos < text.len() {
+        let rest = text[pos..]
+        if !rest.contains("beginbfchar") { break }
+        let start = pos + (rest.find("beginbfchar") ?? 0) + 11
+        if start >= text.len() { break }
+        let tail = text[start..]
+        if !tail.contains("endbfchar") { break }
+        let end = start + (tail.find("endbfchar") ?? 0)
+        parse_bfchar_section(mut cmap, text[start..end], mut src_lens)
+        pos = end + 9
+    }
+    pos = 0
+    while pos < text.len() {
+        let rest = text[pos..]
+        if !rest.contains("beginbfrange") { break }
+        let start = pos + (rest.find("beginbfrange") ?? 0) + 12
+        if start >= text.len() { break }
+        let tail = text[start..]
+        if !tail.contains("endbfrange") { break }
+        let end = start + (tail.find("endbfrange") ?? 0)
+        parse_bfrange_section(mut cmap, text[start..end], mut src_lens)
+        pos = end + 10
+    }
+    if cmap.char_map.len() == 0 && cmap.ranges.len() == 0 { return .None }
+    if codespace_len is .Some(cs) {
+        let all_short = src_lens.len() > 0
+        for l in src_lens {
+            if l > 2 { all_short = false }
+        }
+        if cs == 2 && all_short {
+            cmap.code_byte_length = 1
+        } else {
+            cmap.code_byte_length = cs
+        }
+    } else if src_lens.len() > 0 {
+        let max_len: u64 = 0
+        for l in src_lens { if l > max_len { max_len = l } }
+        cmap.code_byte_length = if max_len <= 2 { 1 } else { 2 }
+    }
+    cmap.ranges.sort_by { a, b => a.0.cmp(b.0) }
+    .Some(cmap)
+}
+
+priv fn is_hex_cp(c: u32) -> bool {
+    (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 70u32) || (c >= 97u32 && c <= 102u32)
+}
+
+pub fn ToUnicodeCMap.destination(c: ToUnicodeCMap, cid: u16) -> Option<str> {
+    if c.char_map.lookup(cid) is .Some(s) { return .Some(s.clone()) }
+    // Binary search ranges by start.
+    let lo: u64 = 0
+    let hi: u64 = c.ranges.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let r = c.ranges[mid]
+        if r.0 <= cid {
+            if cid <= r.1 {
+                let cp = r.2 + (cid - r.0).to_u32()
+                if cp <= 0x10FFFFu32 {
+                    let out: str = ""
+                    std.text.push_scalar(mut out, cp)
+                    return .Some(out)
+                }
+                return .None
+            }
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+pub fn ToUnicodeCMap.lookup(c: ToUnicodeCMap, cid: u16) -> Option<str> {
+    let .Some(s) = c.destination(cid) else { return .None }
+    if destination_is_control(s) { return .None }
+    .Some(s)
+}
+
+priv fn destination_is_control(text: str) -> bool {
+    if text.len() == 0 { return false }
+    for c in text.chars() {
+        if c == 0u32 { continue }
+        if !is_control_destination_char(c) { return false }
+    }
+    true
+}
+
+priv fn is_control_destination_char(c: u32) -> bool {
+    (c >= 1u32 && c <= 8u32) || c == 11u32 || c == 12u32 || (c >= 14u32 && c <= 31u32) || c == 127u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct CidDecodeStats {
+    pub codes: u32
+    pub interpolated: u32
+    pub unmapped: u32
+}
+
+pub fn CidDecodeStats.default() -> CidDecodeStats {
+    CidDecodeStats { codes: 0, interpolated: 0, unmapped: 0 }
+}
+
+pub fn CidDecodeStats.has_gaps(s: CidDecodeStats) -> bool {
+    s.interpolated > 0 || s.unmapped > 0
+}
+
+/// Decode bytes through the CMap, returning text and stats.
+pub fn ToUnicodeCMap.decode(c: ToUnicodeCMap, bytes: [u8]) -> (str, CidDecodeStats) {
+    let out: str = ""
+    let stats = CidDecodeStats.default()
+    if c.code_byte_length == 1 {
+        for i in 0..bytes.len() {
+            stats.codes += 1
+            let code = bytes[i].to_u16()
+            if c.lookup(code) is .Some(s) {
+                out.push(s)
+            } else {
+                stats.unmapped += 1
+                if bytes[i] >= 0x20u8 {
+                    std.text.push_scalar(mut out, bytes[i].to_u32())
+                }
+            }
+        }
+    } else {
+        let i: u64 = 0
+        while i + 1 < bytes.len() {
+            let code = bytes[i].to_u16() * 256u16 + bytes[i + 1].to_u16()
+            stats.codes += 1
+            if c.lookup(code) is .Some(s) {
+                out.push(s)
+            } else if c.cid_passthrough {
+                if code >= 0x20u16 && code != 0x7Fu16 {
+                    std.text.push_scalar(mut out, code.to_u32())
+                } else {
+                    stats.unmapped += 1
+                }
+            } else {
+                stats.unmapped += 1
+                std.text.push_scalar(mut out, 0xFFFDu32)
+            }
+            i += 2
+        }
+    }
+    (out, stats)
+}

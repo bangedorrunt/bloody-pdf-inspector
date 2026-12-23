@@ -1,0 +1,5 @@
+namespace pdf_inspector
+
+test "version is set" {
+    assert pdf_inspector.version() == "0.1.0"
+}

@@ -1,0 +1,607 @@
+namespace pdf_inspector.verify.detector_model
+
+/// Abstract detector state: up to two pages, each with one signal profile,
+/// detection config, and the classification output.
+@derive(Eq, Ord, Hash, Copy)
+pub struct DetectorState {
+    pub phase: u8
+    pub has_doc: bool
+    pub has_config: bool
+    pub pages: u8
+    pub p1: u8
+    pub p2: u8
+    pub min_ops: u8
+    pub threshold: u8
+    pub result_type: u8
+    pub confidence_x100: u8
+    pub ocr_mask: u8
+    pub reason1: u8
+    pub reason2: u8
+    pub ocr_recommended: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum DetectorAct {
+    SetDoc { pages: u8, p1: u8, p2: u8 }
+    SetConfig { min_ops: u8, threshold: u8 }
+    Classify
+}
+
+/// `bug` 0 honest; 1 drops OCR pages for scanned/image docs; 2 classifies
+/// scanned as text_based; 3 drops garbled OCR reasons; 4 wrong mixed
+/// confidence; 5 marks all pages OCR for text_based; 6 ignores the text
+/// ratio threshold.
+@derive(Copy)
+pub struct DetectorModel {
+    pub bug: u8,
+}
+
+priv fn initial_state() -> DetectorState {
+    DetectorState {
+        phase: 0, has_doc: false, has_config: false, pages: 0, p1: 0, p2: 0,
+        min_ops: 0, threshold: 0, result_type: 0, confidence_x100: 0,
+        ocr_mask: 0, reason1: 0, reason2: 0, ocr_recommended: false,
+    }
+}
+
+priv fn action_name(a: DetectorAct) -> str {
+    match a {
+        DetectorAct.SetDoc { pages, p1, p2 } => "set-doc ${pages} ${p1} ${p2}",
+        DetectorAct.SetConfig { min_ops, threshold } => "set-config ${min_ops} ${threshold}",
+        DetectorAct.Classify => "classify",
+    }
+}
+
+impl verify.Named<DetectorAct> for DetectorModel {
+    fn action_name(_m: Self, a: DetectorAct) -> str { action_name(a) }
+}
+
+// Page kind profiles: 0 empty, 1 text, 2 scan, 3 vector, 4 invisible, 5 garbled.
+priv fn kind_text_ops(k: u8) -> u8 {
+    if k == 1u8 || k == 4u8 || k == 5u8 { 5u8 } else { 0u8 }
+}
+priv fn kind_unique(k: u8) -> u8 {
+    if k == 1u8 || k == 4u8 || k == 5u8 { 10u8 } else { 0u8 }
+}
+priv fn kind_alphanum(k: u8) -> u8 {
+    if k == 1u8 || k == 4u8 || k == 5u8 { 8u8 } else { 0u8 }
+}
+priv fn kind_images(k: u8) -> bool { k == 2u8 || k == 4u8 }
+priv fn kind_image_count(k: u8) -> u8 { if k == 2u8 || k == 4u8 { 1u8 } else { 0u8 } }
+priv fn kind_template(k: u8) -> bool { k == 2u8 || k == 4u8 }
+priv fn kind_vector(k: u8) -> bool { k == 3u8 }
+priv fn kind_invisible(k: u8) -> bool { k == 4u8 }
+priv fn kind_identity(k: u8) -> bool { k == 5u8 }
+priv fn kind_decodable(k: u8) -> bool { k == 1u8 || k == 4u8 }
+
+priv fn kind_text_page(k: u8, min_ops: u8) -> bool {
+    let ops = kind_text_ops(k)
+    ops >= min_ops && kind_unique(k) >= 5u8 && !kind_vector(k) && !kind_invisible(k)
+}
+
+priv fn kind_template_page(k: u8) -> bool {
+    let alphanum_ok = kind_alphanum(k) < 10u8 && !(kind_decodable(k) && kind_text_ops(k) >= 10u8)
+    (kind_template(k) && kind_image_count(k) <= 1u8 && kind_text_ops(k) < 50u8 && alphanum_ok) || kind_invisible(k)
+}
+
+priv fn page_reason(k: u8) -> u8 {
+    if kind_identity(k) { 5u8 }
+    else if kind_invisible(k) { 4u8 }
+    else if kind_vector(k) { 3u8 }
+    else if kind_images(k) { 1u8 }
+    else { 2u8 }
+}
+
+priv fn all_mask(pages: u8) -> u8 {
+    if pages == 1u8 { 1u8 } else { 3u8 }
+}
+
+priv fn model_classify(s: DetectorState, bug: u8) -> DetectorState {
+    let pages = s.pages
+    let p1 = s.p1
+    let p2 = s.p2
+    let min_ops = s.min_ops
+    let threshold = s.threshold
+    let text_pages: u8 = 0
+    let image_pages: u8 = 0
+    let template_pages: u8 = 0
+    let vector_pages: u8 = 0
+    let total_ops: u8 = 0
+    let garbled_mask: u8 = 0
+    let mixed_ocr_mask: u8 = 0
+    for i in 0..pages {
+        let k = if i == 0u8 { p1 } else { p2 }
+        let bit = if i == 0u8 { 1u8 } else { 2u8 }
+        if kind_text_page(k, min_ops) { text_pages += 1u8 }
+        if kind_images(k) { image_pages += 1u8 }
+        if kind_template_page(k) { template_pages += 1u8 }
+        if kind_vector(k) { vector_pages += 1u8 }
+        total_ops += kind_text_ops(k)
+        if kind_identity(k) { garbled_mask = garbled_mask | bit }
+        if kind_template(k) || kind_vector(k) || kind_invisible(k) { mixed_ocr_mask = mixed_ocr_mask | bit }
+    }
+    let result_type: u8 = 1u8
+    let conf: u8 = 0u8
+    let ocr_mask: u8 = 0u8
+    let ocr_rec: bool = false
+    let text_ratio_ok = text_pages * 100u8 >= threshold * pages
+    if template_pages > 0u8 && text_pages > 0u8 {
+        ocr_rec = true
+        result_type = 4u8
+        conf = 50u8 + (30u8 * (pages - template_pages)) / pages
+    } else if text_ratio_ok {
+        ocr_rec = false
+        result_type = 1u8
+        conf = (text_pages * 100u8) / pages
+    } else if text_pages == 0u8 && (image_pages > 0u8 || vector_pages > 0u8) {
+        ocr_rec = true
+        if total_ops == 0u8 && vector_pages == 0u8 {
+            result_type = 2u8
+            conf = 95u8
+        } else {
+            result_type = 3u8
+            conf = 80u8
+        }
+    } else if text_pages > 0u8 && (image_pages > 0u8 || vector_pages > 0u8) {
+        ocr_rec = true
+        result_type = 4u8
+        conf = 70u8
+    } else if total_ops == 0u8 {
+        ocr_rec = true
+        result_type = 2u8
+        conf = 90u8
+    } else {
+        ocr_rec = false
+        result_type = 1u8
+        let ratio = (text_pages * 100u8) / pages
+        conf = if ratio > 50u8 { ratio } else { 50u8 }
+    }
+    if result_type == 1u8 {
+        ocr_mask = garbled_mask
+    } else if result_type == 2u8 || result_type == 3u8 {
+        ocr_mask = all_mask(pages)
+    } else if result_type == 4u8 {
+        ocr_mask = mixed_ocr_mask | garbled_mask
+    }
+    // Planted bugs.
+    if bug == 1u8 && (result_type == 2u8 || result_type == 3u8) {
+        ocr_mask = 0u8
+    }
+    if bug == 2u8 && result_type == 2u8 {
+        result_type = 1u8
+        conf = 100u8
+        ocr_mask = 0u8
+    }
+    if bug == 4u8 && result_type == 4u8 {
+        conf = 50u8
+    }
+    if bug == 5u8 && result_type == 1u8 {
+        ocr_mask = all_mask(pages)
+    }
+    if bug == 6u8 && text_pages > 0u8 {
+        result_type = 1u8
+        conf = 100u8
+        ocr_mask = 0u8
+    }
+    let reason1: u8 = 0u8
+    let reason2: u8 = 0u8
+    if (ocr_mask & 1u8) != 0u8 { reason1 = page_reason(p1) }
+    if (ocr_mask & 2u8) != 0u8 { reason2 = page_reason(p2) }
+    if bug == 3u8 {
+        if reason1 == 5u8 { reason1 = 0u8 }
+        if reason2 == 5u8 { reason2 = 0u8 }
+    }
+    DetectorState {
+        phase: 2u8, has_doc: true, has_config: true, pages, p1, p2, min_ops, threshold,
+        result_type, confidence_x100: conf, ocr_mask, reason1, reason2, ocr_recommended: ocr_rec,
+    }
+}
+
+priv fn model_step(m: DetectorModel, s: DetectorState, a: DetectorAct) -> Option<DetectorState> {
+    match a {
+        DetectorAct.SetDoc { pages, p1, p2 } => {
+            if s.phase != 0u8 || s.has_doc || pages == 0u8 || pages > 2u8 || p1 > 5u8 || p2 > 5u8 { return .None }
+            .Some(DetectorState { has_doc: true, pages, p1, p2, ..s })
+        },
+        DetectorAct.SetConfig { min_ops, threshold } => {
+            if s.phase != 0u8 || s.has_config || min_ops == 0u8 || min_ops > 3u8 { return .None }
+            if threshold != 50u8 && threshold != 60u8 && threshold != 70u8 { return .None }
+            .Some(DetectorState { has_config: true, min_ops, threshold, ..s })
+        },
+        DetectorAct.Classify => {
+            if s.phase != 0u8 || !s.has_doc || !s.has_config { return .None }
+            .Some(model_classify(s, m.bug))
+        },
+    }
+}
+
+priv fn model_check(s: DetectorState, mut broken: Vec<verify.FailureId>) {
+    if s.phase < 2u8 {
+        if s.result_type != 0u8 || s.ocr_mask != 0u8 || s.confidence_x100 != 0u8 || s.reason1 != 0u8 || s.reason2 != 0u8 {
+            broken.push(verify.FailureId.invariant("idle-clean", verify.FailureKind.Custom("configured-with-output")))
+        }
+        return
+    }
+    if s.result_type == 0u8 {
+        broken.push(verify.FailureId.invariant("result-set", verify.FailureKind.Custom("missing-result")))
+    }
+    if s.confidence_x100 > 100u8 {
+        broken.push(verify.FailureId.invariant("confidence-range", verify.FailureKind.Custom("bad-confidence")))
+    }
+    if s.pages == 1u8 && (s.ocr_mask & 2u8) != 0u8 {
+        broken.push(verify.FailureId.invariant("ocr-mask-bounded", verify.FailureKind.Custom("ocr-beyond-pages")))
+    }
+    let all = all_mask(s.pages)
+    // Count text pages and image/vector pages for invariants.
+    let text_pages: u8 = 0
+    let image_or_vector: u8 = 0
+    let garbled_mask: u8 = 0
+    for i in 0..s.pages {
+        let k = if i == 0u8 { s.p1 } else { s.p2 }
+        let bit = if i == 0u8 { 1u8 } else { 2u8 }
+        if kind_text_page(k, s.min_ops) { text_pages += 1u8 }
+        if kind_images(k) || kind_vector(k) { image_or_vector += 1u8 }
+        if kind_identity(k) { garbled_mask = garbled_mask | bit }
+    }
+    if s.result_type == 1u8 && text_pages == 0u8 {
+        broken.push(verify.FailureId.invariant("scanned-not-text", verify.FailureKind.Custom("scanned-as-text")))
+    }
+    if s.result_type == 1u8 && text_pages * 100u8 < s.threshold * s.pages && image_or_vector > 0u8 {
+        broken.push(verify.FailureId.invariant("threshold-respected", verify.FailureKind.Custom("ignored-threshold")))
+    }
+    if (s.result_type == 2u8 || s.result_type == 3u8) && s.ocr_mask != all {
+        broken.push(verify.FailureId.invariant("ocr-pages-for-image-docs", verify.FailureKind.Custom("missing-ocr-pages")))
+    }
+    if s.result_type == 1u8 && (s.ocr_mask & garbled_mask) != s.ocr_mask {
+        broken.push(verify.FailureId.invariant("text-based-ocr-only-garbled", verify.FailureKind.Custom("extra-ocr-pages")))
+    }
+    if s.result_type == 4u8 {
+        if s.confidence_x100 != 65u8 && s.confidence_x100 != 70u8 {
+            broken.push(verify.FailureId.invariant("mixed-confidence", verify.FailureKind.Custom("wrong-mixed-confidence")))
+        }
+        if s.ocr_mask == 0u8 {
+            broken.push(verify.FailureId.invariant("mixed-ocr-nonempty", verify.FailureKind.Custom("bad-mixed-ocr")))
+        }
+    }
+    if (s.ocr_mask & 1u8) != 0u8 && s.reason1 == 0u8 {
+        broken.push(verify.FailureId.invariant("ocr-pages-have-reasons", verify.FailureKind.Custom("missing-reason")))
+    }
+    if (s.ocr_mask & 1u8) == 0u8 && s.reason1 != 0u8 {
+        broken.push(verify.FailureId.invariant("ocr-pages-have-reasons", verify.FailureKind.Custom("stray-reason")))
+    }
+    if (s.ocr_mask & 2u8) != 0u8 && s.reason2 == 0u8 {
+        broken.push(verify.FailureId.invariant("ocr-pages-have-reasons", verify.FailureKind.Custom("missing-reason")))
+    }
+    if (s.ocr_mask & 2u8) == 0u8 && s.reason2 != 0u8 {
+        broken.push(verify.FailureId.invariant("ocr-pages-have-reasons", verify.FailureKind.Custom("stray-reason")))
+    }
+}
+
+impl verify.Model<DetectorState, DetectorAct> for DetectorModel {
+    fn init(_m: Self, mut out: Vec<DetectorState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(_m: Self, s: DetectorState, mut out: Vec<DetectorAct>) {
+        if s.phase != 0u8 { return }
+        if !s.has_doc {
+            for pages in 1..=2u8 {
+                for p1 in 0..=5u8 {
+                    for p2 in 0..=5u8 {
+                        if pages == 1u8 && p2 != 0u8 { continue }
+                        out.push(DetectorAct.SetDoc { pages, p1, p2 })
+                    }
+                }
+            }
+        }
+        if !s.has_config {
+            for min_ops in 1..=3u8 {
+                for threshold in [50u8, 60u8, 70u8] {
+                    out.push(DetectorAct.SetConfig { min_ops, threshold })
+                }
+            }
+        }
+        if s.has_doc && s.has_config {
+            out.push(DetectorAct.Classify)
+        }
+    }
+
+    fn step(m: Self, s: DetectorState, a: DetectorAct) -> Option<DetectorState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: DetectorState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conformance SUT over the real pure detector classification
+// ---------------------------------------------------------------------------
+
+pub fn analysis_for_kind(k: u8) -> pdf_inspector.PageAnalysis {
+    let a = pdf_inspector.PageAnalysis.default()
+    if k == 1u8 {
+        a.text_operator_count = 5u32
+        a.executed_text_operator_count = 5u32
+        a.unique_text_chars = 10u32
+        a.unique_alphanum_chars = 8u32
+        a.has_decodable_text_fonts = true
+    } else if k == 2u8 {
+        a.has_images = true
+        a.image_count = 1u32
+        a.has_template_image = true
+    } else if k == 3u8 {
+        a.has_vector_text = true
+        a.path_op_count = 1000u32
+    } else if k == 4u8 {
+        a.text_operator_count = 5u32
+        a.executed_text_operator_count = 5u32
+        a.unique_text_chars = 10u32
+        a.unique_alphanum_chars = 8u32
+        a.has_decodable_text_fonts = true
+        a.has_images = true
+        a.image_count = 1u32
+        a.has_template_image = true
+        a.has_invisible_text_layer = true
+        a.invisible_text_operator_count = 5u32
+    } else if k == 5u8 {
+        a.text_operator_count = 5u32
+        a.executed_text_operator_count = 5u32
+        a.unique_text_chars = 10u32
+        a.unique_alphanum_chars = 8u32
+        a.has_identity_h_no_tounicode = true
+    }
+    a
+}
+
+pub struct DetectorSut {
+    pub phase: u8
+    pub has_doc: bool
+    pub has_config: bool
+    pub pages: u8
+    pub p1: u8
+    pub p2: u8
+    pub min_ops: u8
+    pub threshold: u8
+    pub result_type: u8,
+    pub confidence_x100: u8,
+    pub ocr_mask: u8,
+    pub reason1: u8,
+    pub reason2: u8,
+    pub ocr_recommended: bool,
+}
+
+priv fn new_sut() -> DetectorSut {
+    DetectorSut {
+        phase: 0, has_doc: false, has_config: false, pages: 0, p1: 0, p2: 0,
+        min_ops: 0, threshold: 0, result_type: 0, confidence_x100: 0,
+        ocr_mask: 0, reason1: 0, reason2: 0, ocr_recommended: false,
+    }
+}
+
+priv fn type_code(t: pdf_inspector.PdfType) -> u8 {
+    match t {
+        .TextBased => 1u8,
+        .Scanned => 2u8,
+        .ImageBased => 3u8,
+        .Mixed => 4u8,
+    }
+}
+
+priv fn run_real(pages: u8, p1: u8, p2: u8, min_ops: u8, threshold: u8) -> DetectorState {
+    let analyses: Vec<pdf_inspector.PageAnalysis> = []
+    analyses.push(analysis_for_kind(p1))
+    if pages == 2u8 { analyses.push(analysis_for_kind(p2)) }
+    let cfg = pdf_inspector.DetectionConfig {
+        strategy: .Full,
+        min_text_ops_per_page: min_ops.to_u32(),
+        text_page_ratio_threshold: threshold.to_f32() / 100.0,
+    }
+    let (pt, conf, pno, reasons, rec) = pdf_inspector.classify_page_analyses(analyses, cfg)
+    let mask: u8 = 0u8
+    let r1: u8 = 0u8
+    let r2: u8 = 0u8
+    for i in 0..pno.len() {
+        let p = pno[i]
+        if p == 1u32 { mask = mask | 1u8 }
+        if p == 2u32 { mask = mask | 2u8 }
+    }
+    for i in 0..reasons.len() {
+        let pr = reasons[i]
+        let code: u8 = 0u8
+        if pr.reasons.len() > 0u64 {
+            let s = pr.reasons[0]
+            if s == "suspected_garbled_text" { code = 5u8 }
+            else if s == "invisible_text_layer" { code = 4u8 }
+            else if s == "vector_text" { code = 3u8 }
+            else if s == "no_text" { code = 2u8 }
+            else { code = 1u8 }
+        }
+        if pr.page == 1u32 { r1 = code }
+        if pr.page == 2u32 { r2 = code }
+    }
+    DetectorState {
+        phase: 2u8, has_doc: true, has_config: true, pages, p1, p2,
+        min_ops, threshold,
+        result_type: type_code(pt),
+        confidence_x100: (conf * 100.0 + 0.5).to_i64().to_u8(),
+        ocr_mask: mask, reason1: r1, reason2: r2, ocr_recommended: rec,
+    }
+}
+
+impl verify.Sut<DetectorState, DetectorAct> for DetectorSut {
+    fn reset(mut sut: Self) {
+        sut.phase = 0u8
+        sut.has_doc = false
+        sut.has_config = false
+        sut.pages = 0u8
+        sut.p1 = 0u8
+        sut.p2 = 0u8
+        sut.min_ops = 0u8
+        sut.threshold = 0u8
+        sut.result_type = 0u8
+        sut.confidence_x100 = 0u8
+        sut.ocr_mask = 0u8
+        sut.reason1 = 0u8
+        sut.reason2 = 0u8
+        sut.ocr_recommended = false
+    }
+
+    fn apply(mut sut: Self, a: DetectorAct) fails { verify.Refused } {
+        match a {
+            DetectorAct.SetDoc { pages, p1, p2 } => {
+                if sut.phase != 0u8 || sut.has_doc || pages == 0u8 || pages > 2u8 || p1 > 5u8 || p2 > 5u8 { fail verify.Refused {} }
+                sut.has_doc = true
+                sut.pages = pages
+                sut.p1 = p1
+                sut.p2 = p2
+            },
+            DetectorAct.SetConfig { min_ops, threshold } => {
+                if sut.phase != 0u8 || sut.has_config || min_ops == 0u8 || min_ops > 3u8 { fail verify.Refused {} }
+                if threshold != 50u8 && threshold != 60u8 && threshold != 70u8 { fail verify.Refused {} }
+                sut.has_config = true
+                sut.min_ops = min_ops
+                sut.threshold = threshold
+            },
+            DetectorAct.Classify => {
+                if sut.phase != 0u8 || !sut.has_doc || !sut.has_config { fail verify.Refused {} }
+                let st = run_real(sut.pages, sut.p1, sut.p2, sut.min_ops, sut.threshold)
+                sut.phase = 2u8
+                sut.result_type = st.result_type
+                sut.confidence_x100 = st.confidence_x100
+                sut.ocr_mask = st.ocr_mask
+                sut.reason1 = st.reason1
+                sut.reason2 = st.reason2
+                sut.ocr_recommended = st.ocr_recommended
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> DetectorState {
+        DetectorState {
+            phase: sut.phase, has_doc: sut.has_doc, has_config: sut.has_config,
+            pages: sut.pages, p1: sut.p1, p2: sut.p2, min_ops: sut.min_ops, threshold: sut.threshold,
+            result_type: sut.result_type, confidence_x100: sut.confidence_x100,
+            ocr_mask: sut.ocr_mask, reason1: sut.reason1, reason2: sut.reason2,
+            ocr_recommended: sut.ocr_recommended,
+        }
+    }
+}
+
+/// Deliberately broken SUT over the real classifier: `bug` 1 drops OCR pages
+/// for scanned/image docs, 2 misclassifies scanned as text_based, 3 drops
+/// garbled reasons, 4 wrong mixed confidence, 5 marks all pages OCR for
+/// text_based, 6 ignores the threshold.
+pub struct BrokenDetectorSut {
+    pub phase: u8
+    pub has_doc: bool
+    pub has_config: bool
+    pub pages: u8
+    pub p1: u8
+    pub p2: u8
+    pub min_ops: u8
+    pub threshold: u8
+    pub result_type: u8,
+    pub confidence_x100: u8,
+    pub ocr_mask: u8,
+    pub reason1: u8,
+    pub reason2: u8,
+    pub ocr_recommended: bool,
+    pub bug: u8,
+}
+
+impl verify.Sut<DetectorState, DetectorAct> for BrokenDetectorSut {
+    fn reset(mut sut: Self) {
+        sut.phase = 0u8
+        sut.has_doc = false
+        sut.has_config = false
+        sut.pages = 0u8
+        sut.p1 = 0u8
+        sut.p2 = 0u8
+        sut.min_ops = 0u8
+        sut.threshold = 0u8
+        sut.result_type = 0u8
+        sut.confidence_x100 = 0u8
+        sut.ocr_mask = 0u8
+        sut.reason1 = 0u8
+        sut.reason2 = 0u8
+        sut.ocr_recommended = false
+    }
+
+    fn apply(mut sut: Self, a: DetectorAct) fails { verify.Refused } {
+        match a {
+            DetectorAct.SetDoc { pages, p1, p2 } => {
+                if sut.phase != 0u8 || sut.has_doc || pages == 0u8 || pages > 2u8 || p1 > 5u8 || p2 > 5u8 { fail verify.Refused {} }
+                sut.has_doc = true
+                sut.pages = pages
+                sut.p1 = p1
+                sut.p2 = p2
+            },
+            DetectorAct.SetConfig { min_ops, threshold } => {
+                if sut.phase != 0u8 || sut.has_config || min_ops == 0u8 || min_ops > 3u8 { fail verify.Refused {} }
+                if threshold != 50u8 && threshold != 60u8 && threshold != 70u8 { fail verify.Refused {} }
+                sut.has_config = true
+                sut.min_ops = min_ops
+                sut.threshold = threshold
+            },
+            DetectorAct.Classify => {
+                if sut.phase != 0u8 || !sut.has_doc || !sut.has_config { fail verify.Refused {} }
+                let st = run_real(sut.pages, sut.p1, sut.p2, sut.min_ops, sut.threshold)
+                sut.phase = 2u8
+                sut.result_type = st.result_type
+                sut.confidence_x100 = st.confidence_x100
+                sut.ocr_mask = st.ocr_mask
+                sut.reason1 = st.reason1
+                sut.reason2 = st.reason2
+                sut.ocr_recommended = st.ocr_recommended
+                if sut.bug == 1u8 && (sut.result_type == 2u8 || sut.result_type == 3u8) {
+                    sut.ocr_mask = 0u8
+                    sut.reason1 = 0u8
+                    sut.reason2 = 0u8
+                }
+                if sut.bug == 2u8 && sut.result_type == 2u8 {
+                    sut.result_type = 1u8
+                    sut.confidence_x100 = 100u8
+                    sut.ocr_mask = 0u8
+                    sut.reason1 = 0u8
+                    sut.reason2 = 0u8
+                }
+                if sut.bug == 3u8 {
+                    if sut.reason1 == 5u8 { sut.reason1 = 0u8 }
+                    if sut.reason2 == 5u8 { sut.reason2 = 0u8 }
+                }
+                if sut.bug == 4u8 && sut.result_type == 4u8 {
+                    sut.confidence_x100 = 50u8
+                }
+                if sut.bug == 5u8 && sut.result_type == 1u8 {
+                    sut.ocr_mask = if sut.pages == 1u8 { 1u8 } else { 3u8 }
+                }
+                if sut.bug == 6u8 {
+                    let text_pages: u8 = 0u8
+                    for i in 0..sut.pages {
+                        let k = if i == 0u8 { sut.p1 } else { sut.p2 }
+                        if kind_text_page(k, sut.min_ops) { text_pages += 1u8 }
+                    }
+                    if text_pages > 0u8 {
+                        sut.result_type = 1u8
+                        sut.confidence_x100 = 100u8
+                        sut.ocr_mask = 0u8
+                        sut.reason1 = 0u8
+                        sut.reason2 = 0u8
+                    }
+                }
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> DetectorState {
+        DetectorState {
+            phase: sut.phase, has_doc: sut.has_doc, has_config: sut.has_config,
+            pages: sut.pages, p1: sut.p1, p2: sut.p2, min_ops: sut.min_ops, threshold: sut.threshold,
+            result_type: sut.result_type, confidence_x100: sut.confidence_x100,
+            ocr_mask: sut.ocr_mask, reason1: sut.reason1, reason2: sut.reason2,
+            ocr_recommended: sut.ocr_recommended,
+        }
+    }
+}

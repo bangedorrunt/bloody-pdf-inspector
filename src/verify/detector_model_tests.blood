@@ -1,0 +1,123 @@
+namespace pdf_inspector.verify.detector_model
+
+test "detector model: exhaustive exploration and conformance over real classifier" {
+    let model = DetectorModel { bug: 0 }
+    let sp = verify.spec<DetectorModel, DetectorState, DetectorAct>(model)
+    let found = sp.try_explore(.{ name: "detector_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "detector_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "detector model: planted drop-ocr-pages bug is caught" {
+    let mutant = verify.spec<DetectorModel, DetectorState, DetectorAct>(DetectorModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "detector_model_mutant_ocr" }).verdict
+    let verdict = verify.breaks("drop-ocr-pages", proof, op: .Some("ocr-pages-for-image-docs"), kind: .Some(verify.FailureKind.Custom("missing-ocr-pages")))
+    verdict.assert_caught()
+}
+
+test "detector model: planted scanned-as-text bug is caught" {
+    let mutant = verify.spec<DetectorModel, DetectorState, DetectorAct>(DetectorModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "detector_model_mutant_scanned" }).verdict
+    let verdict = verify.breaks("scanned-as-text", proof, op: .Some("scanned-not-text"), kind: .Some(verify.FailureKind.Custom("scanned-as-text")))
+    verdict.assert_caught()
+}
+
+test "detector model: planted drop-garbled-reason bug is caught" {
+    let mutant = verify.spec<DetectorModel, DetectorState, DetectorAct>(DetectorModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "detector_model_mutant_reason" }).verdict
+    let verdict = verify.breaks("drop-garbled-reason", proof, op: .Some("ocr-pages-have-reasons"), kind: .Some(verify.FailureKind.Custom("missing-reason")))
+    verdict.assert_caught()
+}
+
+test "detector model: planted wrong-mixed-confidence bug is caught" {
+    let mutant = verify.spec<DetectorModel, DetectorState, DetectorAct>(DetectorModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "detector_model_mutant_conf" }).verdict
+    let verdict = verify.breaks("wrong-mixed-confidence", proof, op: .Some("mixed-confidence"), kind: .Some(verify.FailureKind.Custom("wrong-mixed-confidence")))
+    verdict.assert_caught()
+}
+
+test "detector model: planted extra-text-ocr bug is caught" {
+    let mutant = verify.spec<DetectorModel, DetectorState, DetectorAct>(DetectorModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "detector_model_mutant_textocr" }).verdict
+    let verdict = verify.breaks("extra-text-ocr", proof, op: .Some("text-based-ocr-only-garbled"), kind: .Some(verify.FailureKind.Custom("extra-ocr-pages")))
+    verdict.assert_caught()
+}
+
+test "detector model: planted ignore-threshold bug is caught" {
+    let mutant = verify.spec<DetectorModel, DetectorState, DetectorAct>(DetectorModel { bug: 6 })
+    let proof = mutant.try_explore(.{ name: "detector_model_mutant_threshold" }).verdict
+    let verdict = verify.breaks("ignore-threshold", proof, op: .Some("threshold-respected"), kind: .Some(verify.FailureKind.Custom("ignored-threshold")))
+    verdict.assert_caught()
+}
+
+test "detector model: honest proof survives the mutation gate" {
+    let honest = verify.spec<DetectorModel, DetectorState, DetectorAct>(DetectorModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "detector_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "detector model: conformance catches a broken SUT that drops OCR pages" {
+    let sp = verify.spec<DetectorModel, DetectorState, DetectorAct>(DetectorModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "detector_model_sut_ocr" })
+    let broken = BrokenDetectorSut {
+        phase: 0, has_doc: false, has_config: false, pages: 0, p1: 0, p2: 0,
+        min_ops: 0, threshold: 0, result_type: 0, confidence_x100: 0,
+        ocr_mask: 0, reason1: 0, reason2: 0, ocr_recommended: false, bug: 1,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "detector_model_sut_ocr" })
+    let verdict = verify.breaks("sut-drop-ocr", proof, op: .Some("classify"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "detector model: conformance catches a broken SUT that ignores the threshold" {
+    let sp = verify.spec<DetectorModel, DetectorState, DetectorAct>(DetectorModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "detector_model_sut_threshold" })
+    let broken = BrokenDetectorSut {
+        phase: 0, has_doc: false, has_config: false, pages: 0, p1: 0, p2: 0,
+        min_ops: 0, threshold: 0, result_type: 0, confidence_x100: 0,
+        ocr_mask: 0, reason1: 0, reason2: 0, ocr_recommended: false, bug: 6,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "detector_model_sut_threshold" })
+    let verdict = verify.breaks("sut-ignore-threshold", proof, op: .Some("classify"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "debug model vs real" {
+    let out = ""
+    for pages in 1..=2u8 {
+        for p1 in 0..=5u8 {
+            for p2 in 0..=5u8 {
+                if pages == 1u8 && p2 != 0u8 { continue }
+                for min_ops in 1..=3u8 {
+                    for threshold in [50u8, 60u8, 70u8] {
+                        let s0 = DetectorState {
+                            phase: 0, has_doc: true, has_config: true, pages, p1, p2,
+                            min_ops, threshold, result_type: 0, confidence_x100: 0,
+                            ocr_mask: 0, reason1: 0, reason2: 0, ocr_recommended: false,
+                        }
+                        let m = model_classify(s0, 0)
+                        let r = run_real(pages, p1, p2, min_ops, threshold)
+                        if m.result_type != r.result_type || m.confidence_x100 != r.confidence_x100 || m.ocr_mask != r.ocr_mask || m.reason1 != r.reason1 || m.reason2 != r.reason2 || m.ocr_recommended != r.ocr_recommended {
+                            out.push("MISMATCH p=${pages} ${p1}/${p2} min=${min_ops} th=${threshold} model=${m.result_type},${m.confidence_x100},${m.ocr_mask},${m.reason1},${m.reason2} real=${r.result_type},${r.confidence_x100},${r.ocr_mask},${r.reason1},${r.reason2}\n")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert out == ""
+}
