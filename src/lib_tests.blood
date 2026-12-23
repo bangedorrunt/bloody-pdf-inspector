@@ -21,3 +21,26 @@ test "layout complexity: two-column fixture reports a column page" {
         assert r.layout.pages_with_columns.len() > 0u64
     }
 }
+
+test "extract_pages_markdown_mem: flagged pages only report pages that yield no text" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/handmade-mixed.pdf")?
+        let pages: Vec<u32> = []
+        pages.push(0u32)
+        pages.push(1u32)
+        let r = extract_pages_markdown_mem(data, .Some(pages))?
+        assert r.pages_needing_ocr.len() == 1u64
+        assert r.pages_needing_ocr[0] == 2u32
+    }
+}
+
+test "process_pdf_mem: mixed fixture classifies image-based with both pages flagged" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/handmade-mixed.pdf")?
+        let r = process_pdf_mem(data)?
+        assert r.pdf_type is .ImageBased
+        assert r.pages_needing_ocr.len() == 2u64
+        assert r.pages_needing_ocr[0] == 1u32
+        assert r.pages_needing_ocr[1] == 2u32
+    }
+}
