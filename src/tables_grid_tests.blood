@@ -1,0 +1,207 @@
+namespace pdf_inspector
+
+fn grid_item(text: str, x: f32, y: f32, font_size: f32) -> TextItem {
+    TextItem {
+        text: text.clone(), x, y, width: 10.0, height: font_size, rotation: 0.0,
+        advance_known: true, font: "F1", font_tag: "", legacy_symbol_rewrite: false,
+        font_size, page: 1, is_bold: false, is_italic: false, font_weight: .None,
+        bold_source: .None, fixed_pitch: .None, fill_color: .None, stroke_color: .None,
+        render_mode: .None, is_underline: false, is_strikeout: false, layout_strikeout: false,
+        item_type: .Text, mcid: .None, baseline_shift: 0.0,
+    }
+}
+
+fn grid_f32s(xs: [f32]) -> Vec<f32> { xs.to_vec() }
+fn grid_u64s(xs: [u64]) -> Vec<u64> { xs.to_vec() }
+fn grid_cells(rows: [[str]]) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for r in rows { out.push(r.to_vec()) }
+    out
+}
+
+test "grid: find_column_index" {
+    let columns = grid_f32s([100.0, 200.0, 300.0])
+    assert find_column_index(columns, 100.0) is .Some(0)
+    assert find_column_index(columns, 200.0) is .Some(1)
+    assert find_column_index(columns, 300.0) is .Some(2)
+    assert find_column_index(columns, 105.0) is .Some(0)
+    assert find_column_index(columns, 195.0) is .Some(1)
+    assert find_column_index(columns, 500.0) is .None
+    let single = grid_f32s([150.0])
+    assert find_column_index(single, 150.0) is .Some(0)
+    assert find_column_index(single, 170.0) is .Some(0)
+    let empty: Vec<f32> = []
+    assert find_column_index(empty, 100.0) is .None
+}
+
+test "grid: find_row_index" {
+    let rows = grid_f32s([500.0, 480.0, 460.0])
+    assert find_row_index(rows, 500.0) is .Some(0)
+    assert find_row_index(rows, 480.0) is .Some(1)
+    assert find_row_index(rows, 505.0) is .Some(0)
+    assert find_row_index(rows, 475.0) is .Some(1)
+    assert find_row_index(rows, 400.0) is .None
+    let single = grid_f32s([500.0])
+    assert find_row_index(single, 500.0) is .Some(0)
+    assert find_row_index(single, 510.0) is .Some(0)
+}
+
+test "grid: find_column_boundaries empty and single item" {
+    let empty: Vec<TextItem> = []
+    let no_idx: Vec<u64> = []
+    assert find_column_boundaries(empty, no_idx, .SmallFont).len() == 0
+    let items = [grid_item("Solo", 100.0, 500.0, 10.0)]
+    let idx = grid_u64s([0])
+    assert find_column_boundaries(items, idx, .SmallFont).len() == 0
+}
+
+test "grid: find_column_boundaries two clusters" {
+    let items: Vec<TextItem> = []
+    for i in 0..10 {
+        let x = if i % 2 == 0 { 100.0 } else { 200.0 }
+        items.push(grid_item("Cell", x, 500.0 - i.to_f32() * 20.0, 10.0))
+    }
+    let idx = grid_u64s([0,1,2,3,4,5,6,7,8,9])
+    let cols = find_column_boundaries(items, idx, .SmallFont)
+    assert cols.len() == 2
+}
+
+test "grid: find_column_boundaries body font paragraph rejection" {
+    let items: Vec<TextItem> = []
+    for i in 0..10 { items.push(grid_item("Text", 100.0, 500.0 - i.to_f32() * 20.0, 10.0)) }
+    let idx = grid_u64s([0,1,2,3,4,5,6,7,8,9])
+    let cols = find_column_boundaries(items, idx, .BodyFont)
+    assert cols.len() == 0
+}
+
+test "grid: find_column_boundaries min items filter" {
+    let items: Vec<TextItem> = []
+    for i in 0..10 { items.push(grid_item("Cell", 100.0, 500.0 - i.to_f32() * 20.0, 10.0)) }
+    items.push(grid_item("Lone", 300.0, 500.0, 10.0))
+    let idx = grid_u64s([0,1,2,3,4,5,6,7,8,9,10])
+    let cols = find_column_boundaries(items, idx, .SmallFont)
+    assert cols.len() <= 1
+}
+
+test "grid: find_row_boundaries" {
+    let empty: Vec<TextItem> = []
+    let no_idx: Vec<u64> = []
+    assert find_row_boundaries(empty, no_idx).len() == 0
+    let items = [
+        grid_item("A", 100.0, 500.0, 10.0),
+        grid_item("B", 100.0, 480.0, 10.0),
+        grid_item("C", 100.0, 460.0, 10.0),
+    ]
+    let rows = find_row_boundaries(items, grid_u64s([0,1,2]))
+    assert rows.len() == 3
+    assert rows[0] > rows[1] && rows[1] > rows[2]
+    let clustered = [
+        grid_item("A", 100.0, 500.0, 10.0),
+        grid_item("B", 200.0, 501.0, 10.0),
+        grid_item("C", 100.0, 480.0, 10.0),
+    ]
+    let rows2 = find_row_boundaries(clustered, grid_u64s([0,1,2]))
+    assert rows2.len() == 2
+    let single = [grid_item("A", 100.0, 500.0, 10.0)]
+    let rows3 = find_row_boundaries(single, grid_u64s([0]))
+    assert rows3.len() == 1 && std.f32.abs(rows3[0] - 500.0) < 0.01
+    let same = [
+        grid_item("A", 100.0, 500.0, 10.0),
+        grid_item("B", 200.0, 500.0, 10.0),
+        grid_item("C", 300.0, 500.0, 10.0),
+    ]
+    assert find_row_boundaries(same, grid_u64s([0,1,2])).len() == 1
+}
+
+test "grid: recover_header_row prepends header" {
+    let all_items = [
+        grid_item("Col1", 100.0, 520.0, 12.0),
+        grid_item("Col2", 200.0, 520.0, 12.0),
+        grid_item("A", 100.0, 500.0, 8.0),
+        grid_item("B", 200.0, 500.0, 8.0),
+    ]
+    let table = Table { columns: grid_f32s([100.0, 200.0]), rows: grid_f32s([500.0, 480.0]), cells: grid_cells([["A", "B"], ["C", "D"]]), item_indices: grid_u64s([2, 3]), kind: .Data }
+    recover_header_row(mut table, all_items, 9.0)
+    assert table.cells.len() == 3
+    assert table.cells[0][0] == "Col1" && table.cells[0][1] == "Col2"
+}
+
+test "grid: recover_header_row no candidates and too far above" {
+    let all_items = [
+        grid_item("A", 100.0, 500.0, 8.0),
+        grid_item("B", 200.0, 500.0, 8.0),
+    ]
+    let table = Table { columns: grid_f32s([100.0, 200.0]), rows: grid_f32s([500.0]), cells: grid_cells([["A", "B"]]), item_indices: grid_u64s([0, 1]), kind: .Data }
+    let rows_before = table.rows.len()
+    recover_header_row(mut table, all_items, 9.0)
+    assert table.rows.len() == rows_before
+    let far_items = [
+        grid_item("Col1", 100.0, 600.0, 12.0),
+        grid_item("Col2", 200.0, 600.0, 12.0),
+        grid_item("A", 100.0, 500.0, 8.0),
+        grid_item("B", 200.0, 500.0, 8.0),
+    ]
+    let table2 = Table { columns: grid_f32s([100.0, 200.0]), rows: grid_f32s([500.0, 480.0]), cells: grid_cells([["A", "B"], ["C", "D"]]), item_indices: grid_u64s([2, 3]), kind: .Data }
+    recover_header_row(mut table2, far_items, 9.0)
+    assert table2.rows.len() == 2
+}
+
+test "grid: recover_header_row skips strikeout candidates" {
+    let old1 = grid_item("Old Col1", 100.0, 520.0, 12.0)
+    old1.is_strikeout = true
+    let old2 = grid_item("Old Col2", 200.0, 520.0, 12.0)
+    old2.is_strikeout = true
+    let all_items = [old1, old2, grid_item("A", 100.0, 500.0, 8.0), grid_item("B", 200.0, 500.0, 8.0)]
+    let table = Table { columns: grid_f32s([100.0, 200.0]), rows: grid_f32s([500.0, 480.0]), cells: grid_cells([["A", "B"], ["C", "D"]]), item_indices: grid_u64s([2, 3]), kind: .Data }
+    recover_header_row(mut table, all_items, 9.0)
+    assert table.rows.len() == 2
+    assert table.cells[0][0] == "A"
+}
+
+test "grid: recover_header_row single column and empty table" {
+    let all_items = [
+        grid_item("OnlyCol1", 100.0, 520.0, 12.0),
+        grid_item("A", 100.0, 500.0, 8.0),
+        grid_item("B", 200.0, 500.0, 8.0),
+    ]
+    let table = Table { columns: grid_f32s([100.0, 200.0]), rows: grid_f32s([500.0]), cells: grid_cells([["A", "B"]]), item_indices: grid_u64s([1, 2]), kind: .Data }
+    recover_header_row(mut table, all_items, 9.0)
+    assert table.rows.len() == 1
+    let empty_items = [grid_item("Col1", 100.0, 520.0, 12.0)]
+    let empty_table = Table { columns: [], rows: [], cells: [], item_indices: [], kind: .Data }
+    recover_header_row(mut empty_table, empty_items, 9.0)
+    assert empty_table.cells.len() == 0
+}
+
+test "grid: find_column_boundaries dense schedule" {
+    let items: Vec<TextItem> = []
+    let idx: Vec<u64> = []
+    let rng_offset: f32 = 0.0
+    for col in 0..24 {
+        let base_x = 50.0 + col.to_f32() * 26.0
+        for row in 0..50 {
+            rng_offset = (rng_offset + 0.7) % 4.0
+            let x = base_x + rng_offset - 2.0
+            let y = 700.0 - row.to_f32() * 12.0
+            idx.push(items.len())
+            items.push(grid_item("0", x, y, 7.0))
+        }
+    }
+    let cols = find_column_boundaries(items, idx, .SmallFont)
+    assert cols.len() >= 22 && cols.len() <= 26
+}
+
+test "grid: find_column_boundaries wide spacing" {
+    let items: Vec<TextItem> = []
+    let idx: Vec<u64> = []
+    for col in 0..4 {
+        let base_x = 50.0 + col.to_f32() * 120.0
+        for row in 0..10 {
+            idx.push(items.len())
+            items.push(grid_item("cell", base_x + row.to_f32() * 0.3, 700.0 - row.to_f32() * 15.0, 10.0))
+        }
+    }
+    let cols = find_column_boundaries(items, idx, .BodyFont)
+    assert cols.len() == 4
+}
+

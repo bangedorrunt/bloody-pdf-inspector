@@ -1,0 +1,1811 @@
+namespace pdf_inspector
+
+// Heuristic table detection and validation.
+
+pub fn tables_contains_u64(xs: [u64], x: u64) -> bool {
+    for i in 0..xs.len() { if xs[i] == x { return true } }
+    false
+}
+
+pub fn merge_adjacent_items_preserving(items: [TextItem], preserved_indices: [u64]) -> (Vec<TextItem>, Vec<Vec<u64>>) {
+    if items.len() == 0 { return ([], []) }
+    let y_tolerance = 5.0
+    let line_groups: Vec<(f32, Vec<u64>)> = []
+    for idx in 0..items.len() {
+        let item = items[idx]
+        let found: Option<u64> = .None
+        for gi in 0..line_groups.len() {
+            if std.f32.abs(item.y - line_groups[gi].0) < y_tolerance { found = .Some(gi); break }
+        }
+        if found is .Some(gi) {
+            line_groups[gi].1.push(idx)
+        } else {
+            let group: Vec<u64> = []
+            group.push(idx)
+            line_groups.push((item.y, group))
+        }
+    }
+    for gi in 0..line_groups.len() {
+        line_groups[gi].1.sort_by { a, b => if items[a].x < items[b].x { .Less } else if items[a].x > items[b].x { .Greater } else { .Equal } }
+    }
+    line_groups.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    let merged_items: Vec<TextItem> = []
+    let index_map: Vec<Vec<u64>> = []
+    for gi in 0..line_groups.len() {
+        let group = line_groups[gi].1
+        let i: u64 = 0
+        while i < group.len() {
+            let first_idx = group[i]
+            let first_item = items[first_idx]
+            let text = first_item.text.clone()
+            let end_x = first_item.x + first_item.width
+            let box_right = first_item.x + first_item.width
+            let indices: Vec<u64> = []
+            indices.push(first_idx)
+            let x_gap_max = first_item.font_size * 0.5
+            let j = i + 1
+            while j < group.len() {
+                let next_idx = group[j]
+                let next_item = items[next_idx]
+                if std.f32.abs(next_item.font_size - first_item.font_size) > first_item.font_size * 0.20 { break }
+                if !is_upright_item(first_item) || !is_upright_item(next_item) { break }
+                if first_item.advance_known != next_item.advance_known { break }
+                let decoration_changes = false
+                for k in 0..indices.len() {
+                    let merged_item = items[indices[k]]
+                    if next_item.is_underline != merged_item.is_underline || next_item.is_strikeout != merged_item.is_strikeout {
+                        decoration_changes = true
+                        break
+                    }
+                }
+                if decoration_changes {
+                    let preserved = tables_contains_u64(preserved_indices, next_idx)
+                    if !preserved {
+                        for k in 0..indices.len() {
+                            if tables_contains_u64(preserved_indices, indices[k]) { preserved = true; break }
+                        }
+                    }
+                    if preserved { break }
+                }
+                let gap = next_item.x - end_x
+                if gap > x_gap_max { break }
+                if gap < -first_item.font_size * 0.5 { break }
+                if gap > first_item.font_size * 0.08 { text.push(" ") }
+                text.push(next_item.text)
+                end_x = next_item.x + next_item.width
+                if next_item.x + next_item.width > box_right { box_right = next_item.x + next_item.width }
+                indices.push(next_idx)
+                j += 1
+            }
+            let legacy = false
+            for k in 0..indices.len() {
+                if items[indices[k]].legacy_symbol_rewrite { legacy = true; break }
+            }
+            let same_shift = true
+            for k in 0..indices.len() {
+                if items[indices[k]].baseline_shift != first_item.baseline_shift { same_shift = false; break }
+            }
+            let width = if first_item.advance_known { end_x - first_item.x } else { box_right - first_item.x }
+            merged_items.push(TextItem {
+                text: text.clone(),
+                x: first_item.x,
+                y: first_item.y,
+                width,
+                height: first_item.height,
+                font: first_item.font.clone(),
+                font_tag: first_item.font_tag.clone(),
+                legacy_symbol_rewrite: legacy,
+                font_size: first_item.font_size,
+                page: first_item.page,
+                is_bold: first_item.is_bold,
+                is_italic: first_item.is_italic,
+                font_weight: first_item.font_weight,
+                bold_source: first_item.bold_source,
+                fixed_pitch: first_item.fixed_pitch,
+                fill_color: first_item.fill_color,
+                stroke_color: first_item.stroke_color,
+                render_mode: first_item.render_mode,
+                is_underline: first_item.is_underline,
+                is_strikeout: first_item.is_strikeout,
+                layout_strikeout: first_item.layout_strikeout,
+                rotation: first_item.rotation,
+                advance_known: first_item.advance_known,
+                item_type: first_item.item_type.clone(),
+                mcid: first_item.mcid,
+                baseline_shift: if same_shift { first_item.baseline_shift } else { 0.0 },
+            })
+            index_map.push(indices)
+            i = j
+        }
+    }
+    (merged_items, index_map)
+}
+
+pub fn merge_adjacent_items(items: [TextItem]) -> (Vec<TextItem>, Vec<Vec<u64>>) {
+    let none: Vec<u64> = []
+    merge_adjacent_items_preserving(items, none)
+}
+
+pub fn expand_consolidated_items(items: [TextItem]) -> (Vec<TextItem>, Vec<u64>) {
+    let expanded: Vec<TextItem> = []
+    let index_map: Vec<u64> = []
+    for orig_idx in 0..items.len() {
+        let item = items[orig_idx]
+        if try_split_financial_item(item) is .Some(sub_items) {
+            for sub in sub_items {
+                expanded.push(sub.clone())
+                index_map.push(orig_idx)
+            }
+        } else {
+            expanded.push(item.clone())
+            index_map.push(orig_idx)
+        }
+    }
+    (expanded, index_map)
+}
+
+pub struct RedlineEditRegion {
+    pub x_ranges: Vec<(f32, f32)>,
+    pub y_min: f32,
+    pub y_max: f32,
+    pub spans_page_width: bool,
+}
+
+@derive(Copy)
+pub struct UnderlinedTableColumn {
+    pub x_min: f32,
+    pub x_max: f32,
+}
+
+pub fn content_width(items: [TextItem]) -> f32 {
+    if items.len() == 0 { return 1.0 }
+    let x_min: f32 = 1.0e30
+    let x_max: f32 = -1.0e30
+    for item in items {
+        if item.x < x_min { x_min = item.x }
+        if item.x + item.width > x_max { x_max = item.x + item.width }
+    }
+    std.f32.max(x_max - x_min, 1.0)
+}
+
+pub fn redline_edit_regions(items: [TextItem], page_width: f32) -> Vec<RedlineEditRegion> {
+    let row_dedup_tolerance = 8.0
+    let max_cluster_gap = 64.0
+    let y_padding = 36.0
+    let x_padding = 12.0
+    let page_width_ratio = 0.35
+    let max_horizontal_gap_ratio = 0.20
+    let strikeouts: Vec<u64> = []
+    for idx in 0..items.len() {
+        if items[idx].is_strikeout { strikeouts.push(idx) }
+    }
+    strikeouts.sort_by { a, b => if items[a].y < items[b].y { .Less } else if items[a].y > items[b].y { .Greater } else { .Equal } }
+    let rows: Vec<(f32, Vec<(f32, f32)>)> = []
+    for idx in strikeouts {
+        let item = items[idx]
+        let placed = false
+        if rows.len() > 0 {
+            let last = rows.len() - 1
+            if std.f32.abs(item.y - rows[last].0) <= row_dedup_tolerance {
+                rows[last].1.push((item.x, item.x + item.width))
+                placed = true
+            }
+        }
+        if !placed {
+            let ranges: Vec<(f32, f32)> = []
+            ranges.push((item.x, item.x + item.width))
+            rows.push((item.y, ranges))
+        }
+    }
+    let regions: Vec<RedlineEditRegion> = []
+    let start: u64 = 0
+    while start < rows.len() {
+        let end = start + 1
+        while end < rows.len() && rows[end].0 - rows[end - 1].0 <= max_cluster_gap { end += 1 }
+        if end - start >= 2 {
+            let x_ranges: Vec<(f32, f32)> = []
+            for ri in start..end {
+                for r in rows[ri].1 { x_ranges.push(r) }
+            }
+            x_ranges.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+            let merged_ranges: Vec<(f32, f32)> = []
+            for r in x_ranges {
+                let merged = false
+                if merged_ranges.len() > 0 {
+                    let last = merged_ranges.len() - 1
+                    if r.0 - merged_ranges[last].1 <= page_width * max_horizontal_gap_ratio {
+                        if r.1 > merged_ranges[last].1 { merged_ranges[last].1 = r.1 }
+                        merged = true
+                    }
+                }
+                if !merged { merged_ranges.push(r) }
+            }
+            let covered_width: f32 = 0.0
+            for r in merged_ranges { covered_width += r.1 - r.0 }
+            for i in 0..merged_ranges.len() {
+                merged_ranges[i].0 -= x_padding
+                merged_ranges[i].1 += x_padding
+            }
+            regions.push(RedlineEditRegion {
+                x_ranges: merged_ranges,
+                y_min: rows[start].0 - y_padding,
+                y_max: rows[end - 1].0 + y_padding,
+                spans_page_width: covered_width >= page_width * page_width_ratio,
+            })
+        }
+        start = end
+    }
+    for index in 1..regions.len() {
+        let prev = index - 1
+        if regions[prev].y_max >= regions[index].y_min {
+            let boundary = (regions[prev].y_max + regions[index].y_min) / 2.0
+            regions[prev].y_max = boundary
+            regions[index].y_min = boundary
+        }
+    }
+    regions
+}
+
+pub fn overlaps_redline_x(item: TextItem, reg: RedlineEditRegion) -> bool {
+    let range_index: u64 = 0
+    while range_index < reg.x_ranges.len() && reg.x_ranges[range_index].1 < item.x { range_index += 1 }
+    if range_index < reg.x_ranges.len() {
+        item.x + item.width >= reg.x_ranges[range_index].0
+    } else { false }
+}
+
+pub fn has_distinct_rows(items: [TextItem], indices: [u64], underlined_only: bool, required: u64, tolerance: f32) -> bool {
+    let rows: Vec<f32> = []
+    for k in 0..indices.len() {
+        let item = items[indices[k]]
+        if underlined_only && !item.is_underline { continue }
+        let distinct = true
+        for r in rows {
+            if std.f32.abs(item.y - r) <= tolerance { distinct = false; break }
+        }
+        if distinct {
+            rows.push(item.y)
+            if rows.len() == required { return true }
+        }
+    }
+    false
+}
+
+pub fn underlined_table_columns(items: [TextItem], redline_regions: [RedlineEditRegion]) -> Vec<Vec<UnderlinedTableColumn>> {
+    let x_alignment_tolerance = 4.0
+    let row_dedup_tolerance = 8.0
+    let live_items: Vec<u64> = []
+    for idx in 0..items.len() {
+        if !items[idx].is_strikeout { live_items.push(idx) }
+    }
+    live_items.sort_by { a, b => if items[a].x < items[b].x { .Less } else if items[a].x > items[b].x { .Greater } else { .Equal } }
+    let candidates_by_region: Vec<Vec<u64>> = []
+    for _ in 0..redline_regions.len() { candidates_by_region.push([]) }
+    for idx in live_items {
+        let item = items[idx]
+        if redline_region_at_y(redline_regions, item.y) is .Some(ri) {
+            if overlaps_redline_x(item, redline_regions[ri]) {
+                candidates_by_region[ri].push(idx)
+            }
+        }
+    }
+    let columns_by_region: Vec<Vec<UnderlinedTableColumn>> = []
+    for ri in 0..redline_regions.len() {
+        let reg = redline_regions[ri]
+        let candidates = candidates_by_region[ri]
+        let columns: Vec<UnderlinedTableColumn> = []
+        let start: u64 = 0
+        while start < candidates.len() {
+            let end = start + 1
+            while end < candidates.len() && items[candidates[end]].x - items[candidates[start]].x <= x_alignment_tolerance { end += 1 }
+            let aligned = candidates[start..end]
+            let enough_live_rows = has_distinct_rows(items, aligned, false, 3, row_dedup_tolerance)
+            let required_underlined_rows = if reg.spans_page_width { 2u64 } else { 1u64 }
+            let enough_underlined_rows = has_distinct_rows(items, aligned, true, required_underlined_rows, row_dedup_tolerance)
+            if enough_live_rows && enough_underlined_rows {
+                let x_min = items[candidates[start]].x - x_alignment_tolerance
+                let x_max = items[candidates[end - 1]].x + x_alignment_tolerance
+                let merged = false
+                if columns.len() > 0 {
+                    let last = columns.len() - 1
+                    if columns[last].x_max >= x_min {
+                        if x_max > columns[last].x_max { columns[last].x_max = x_max }
+                        merged = true
+                    }
+                }
+                if !merged { columns.push(UnderlinedTableColumn { x_min, x_max }) }
+            }
+            start = end
+        }
+        columns_by_region.push(columns)
+    }
+    columns_by_region
+}
+
+pub fn redline_region_at_y(redline_regions: [RedlineEditRegion], y: f32) -> Option<u64> {
+    let i: u64 = 0
+    while i < redline_regions.len() {
+        if redline_regions[i].y_max >= y {
+            if y >= redline_regions[i].y_min { return .Some(i) }
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn is_heuristic_table_evidence(item: TextItem, redline_regions: [RedlineEditRegion], underlined_table_columns: [Vec<UnderlinedTableColumn>]) -> bool {
+    if item.is_strikeout { return false }
+    let ri = redline_region_at_y(redline_regions, item.y) ?? return true
+    let reg = redline_regions[ri]
+    let columns = underlined_table_columns[ri]
+    if reg.spans_page_width && columns.len() == 0 { return false }
+    let overlaps_x = overlaps_redline_x(item, reg)
+    !overlaps_x || is_revised_table_cell(item, columns)
+}
+
+pub fn is_revised_table_cell(item: TextItem, underlined_table_columns: [UnderlinedTableColumn]) -> bool {
+    let i: u64 = 0
+    while i < underlined_table_columns.len() {
+        if underlined_table_columns[i].x_max >= item.x {
+            return item.x >= underlined_table_columns[i].x_min
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn revised_table_cell_indices(items: [TextItem], redline_regions: [RedlineEditRegion], underlined_table_columns: [Vec<UnderlinedTableColumn>]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for idx in 0..items.len() {
+        let item = items[idx]
+        if redline_region_at_y(redline_regions, item.y) is .Some(ri) {
+            let reg = redline_regions[ri]
+            if item.is_underline && overlaps_redline_x(item, reg) && is_revised_table_cell(item, underlined_table_columns[ri]) {
+                out.push(idx)
+            }
+        }
+    }
+    out
+}
+
+pub struct ScriptBodyIndex {
+    pub by_y: Vec<u64>,
+    pub max_window: f32,
+}
+
+pub fn ScriptBodyIndex.new(items: [TextItem]) -> ScriptBodyIndex {
+    let by_y: Vec<u64> = []
+    for idx in 0..items.len() {
+        if items[idx].font_size >= 6.0 * 1.2 { by_y.push(idx) }
+    }
+    by_y.sort_by { a, b => if items[a].y < items[b].y { .Less } else if items[a].y > items[b].y { .Greater } else { .Equal } }
+    let max_window: f32 = 0.0
+    for idx in by_y {
+        let w = items[idx].font_size * 0.8
+        if w > max_window { max_window = w }
+    }
+    ScriptBodyIndex { by_y, max_window }
+}
+
+pub fn ScriptBodyIndex.is_script_attachment(index: ScriptBodyIndex, items: [TextItem], small_idx: u64, min_anchor_size: f32) -> bool {
+    let small = items[small_idx]
+    let attach_gap = std.f32.max(small.font_size, 4.0) * 0.6
+    let lo_y = small.y - index.max_window
+    let hi_y = small.y + index.max_window
+    let lo: u64 = 0
+    while lo < index.by_y.len() && items[index.by_y[lo]].y < lo_y { lo += 1 }
+    let k = lo
+    while k < index.by_y.len() {
+        let body = items[index.by_y[k]]
+        if body.y > hi_y { break }
+        let dy = std.f32.abs(small.y - body.y)
+        if body.font_size >= small.font_size * 1.2 && body.font_size >= min_anchor_size
+            && dy > body.font_size * 0.05 && dy <= body.font_size * 0.8
+        {
+            let gap_after_body = small.x - (body.x + body.width)
+            let gap_before_body = body.x - (small.x + small.width)
+            if (gap_after_body >= -attach_gap && gap_after_body <= attach_gap)
+                || (gap_before_body >= -attach_gap && gap_before_body <= attach_gap)
+            {
+                return true
+            }
+        }
+        k += 1
+    }
+    false
+}
+
+pub fn detect_tables(items: [TextItem], base_font_size: f32, skip_body_font: bool) -> Vec<Table> {
+    detect_tables_with_page_width(items, base_font_size, skip_body_font, content_width(items))
+}
+
+pub fn detect_tables_with_page_width(items: [TextItem], base_font_size: f32, skip_body_font: bool, page_width: f32) -> Vec<Table> {
+    if items.len() < 6 { return [] }
+    let work_items: Vec<TextItem> = []
+    for item in items {
+        work_items.push(TextItem {
+            text: item.text.clone(),
+            x: item.x,
+            y: item.y,
+            width: item.width,
+            height: item.height,
+            rotation: item.rotation,
+            advance_known: item.advance_known,
+            font: item.font.clone(),
+            font_tag: item.font_tag.clone(),
+            legacy_symbol_rewrite: item.legacy_symbol_rewrite,
+            font_size: item.font_size,
+            page: item.page,
+            is_bold: item.is_bold,
+            is_italic: item.is_italic,
+            font_weight: item.font_weight,
+            bold_source: item.bold_source,
+            fixed_pitch: item.fixed_pitch,
+            fill_color: item.fill_color,
+            stroke_color: item.stroke_color,
+            render_mode: item.render_mode,
+            is_underline: item.is_underline,
+            is_strikeout: item.layout_strikeout,
+            layout_strikeout: item.layout_strikeout,
+            item_type: item.item_type.clone(),
+            mcid: item.mcid,
+            baseline_shift: item.baseline_shift,
+        })
+    }
+    let redline_regions = redline_edit_regions(work_items, page_width)
+    let underlined_cols = underlined_table_columns(work_items, redline_regions)
+    let source_evidence: Vec<bool> = []
+    for idx in 0..work_items.len() {
+        source_evidence.push(is_heuristic_table_evidence(work_items[idx], redline_regions, underlined_cols))
+    }
+    let revised_cells = revised_table_cell_indices(work_items, redline_regions, underlined_cols)
+    let (merged_items, merge_map) = merge_adjacent_items_preserving(work_items, revised_cells)
+    let (expanded_items, expand_map) = expand_consolidated_items(merged_items)
+    let expanded_evidence: Vec<bool> = []
+    for ei in 0..expanded_items.len() {
+        let merged_index = expand_map[ei]
+        let all_ok = true
+        for src in merge_map[merged_index] {
+            if !source_evidence[src] { all_ok = false; break }
+        }
+        expanded_evidence.push(all_ok)
+    }
+    let items = expanded_items
+    let tables: Vec<Table> = []
+    let claimed_indices: Vec<u64> = []
+    let table_font_threshold = base_font_size * 0.90
+    let script_index = ScriptBodyIndex.new(items)
+    let script_flags: Vec<bool> = []
+    let body_script_flags: Vec<bool> = []
+    for idx in 0..items.len() {
+        script_flags.push(script_index.is_script_attachment(items, idx, 0.0))
+        body_script_flags.push(script_index.is_script_attachment(items, idx, base_font_size * 1.15))
+    }
+    let table_candidates: Vec<u64> = []
+    for idx in 0..items.len() {
+        let item = items[idx]
+        if expanded_evidence[idx] && item.font_size <= table_font_threshold && item.font_size >= 6.0 {
+            table_candidates.push(idx)
+        }
+    }
+    if table_candidates.len() >= 6 {
+        let region_evidence: Vec<u64> = []
+        for idx in table_candidates {
+            if !script_flags[idx] { region_evidence.push(idx) }
+        }
+        let regions = find_table_regions(items, region_evidence)
+        for reg in regions {
+            let y_min = reg.0
+            let y_max = reg.1
+            let region_items: Vec<u64> = []
+            for idx in table_candidates {
+                let item = items[idx]
+                if item.y >= y_min && item.y <= y_max { region_items.push(idx) }
+            }
+            if region_items.len() < 6 { continue }
+            if detect_table_in_region(items, region_items, .SmallFont, script_flags) is .Some(table) {
+                recover_header_row(mut table, items, table_font_threshold)
+                try_add_label_column(mut table, items, table_candidates, claimed_indices, y_min, y_max)
+                for idx in table.item_indices { claimed_indices.push(idx) }
+                tables.push(table)
+            }
+        }
+    }
+    if !skip_body_font {
+        let body_font_low = base_font_size * 0.85
+        let body_font_high = base_font_size * 1.05
+        let body_candidates: Vec<u64> = []
+        for idx in 0..items.len() {
+            let item = items[idx]
+            if !tables_contains_u64(claimed_indices, idx) && expanded_evidence[idx]
+                && item.font_size >= body_font_low && item.font_size <= body_font_high && item.font_size >= 6.0
+            {
+                body_candidates.push(idx)
+            }
+        }
+        if body_candidates.len() >= 6 {
+            let region_evidence: Vec<u64> = []
+            for idx in body_candidates {
+                if !body_script_flags[idx] { region_evidence.push(idx) }
+            }
+            let regions = find_table_regions_strict(items, region_evidence)
+            for reg in regions {
+                let y_min = reg.0
+                let y_max = reg.1
+                let region_items: Vec<u64> = []
+                for idx in body_candidates {
+                    let item = items[idx]
+                    if item.y >= y_min && item.y <= y_max { region_items.push(idx) }
+                }
+                if region_items.len() < 6 { continue }
+                if detect_table_in_region(items, region_items, .BodyFont, body_script_flags) is .Some(table) {
+                    tables.push(table)
+                }
+            }
+        }
+    }
+    for ti in 0..tables.len() {
+        let original_indices: Vec<u64> = []
+        for exp_idx in tables[ti].item_indices {
+            let merged_idx = expand_map[exp_idx]
+            for src in merge_map[merged_idx] {
+                if !tables_contains_u64(original_indices, src) { original_indices.push(src) }
+            }
+        }
+        original_indices.sort()
+        original_indices.dedup()
+        tables[ti].item_indices = original_indices
+    }
+    tables
+}
+
+pub fn find_table_regions(items: [TextItem], indices: [u64]) -> Vec<(f32, f32)> {
+    if indices.len() == 0 { return [] }
+    let y_positions: Vec<f32> = []
+    for k in 0..indices.len() { y_positions.push(items[indices[k]].y) }
+    y_positions.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let regions: Vec<(f32, f32)> = []
+    let gap_threshold = 30.0
+    let region_start = y_positions[0]
+    let region_end = y_positions[0]
+    let region_count: u64 = 1
+    for i in 1..y_positions.len() {
+        let y = y_positions[i]
+        if y - region_end > gap_threshold {
+            if region_count >= 4 { regions.push((region_start - 5.0, region_end + 5.0)) }
+            region_start = y
+            region_end = y
+            region_count = 1
+        } else {
+            region_end = y
+            region_count += 1
+        }
+    }
+    if region_count >= 4 { regions.push((region_start - 5.0, region_end + 5.0)) }
+    regions
+}
+
+pub fn find_table_regions_strict(items: [TextItem], indices: [u64]) -> Vec<(f32, f32, f32, f32)> {
+    if indices.len() == 0 { return [] }
+    let row_groups: Vec<(f32, Vec<f32>)> = []
+    for k in 0..indices.len() {
+        let item = items[indices[k]]
+        let found: Option<u64> = .None
+        for gi in 0..row_groups.len() {
+            if std.f32.abs(item.y - row_groups[gi].0) < 8.0 { found = .Some(gi); break }
+        }
+        if found is .Some(gi) {
+            row_groups[gi].1.push(item.x)
+        } else {
+            let xs: Vec<f32> = []
+            xs.push(item.x)
+            row_groups.push((item.y, xs))
+        }
+    }
+    let qualifying_rows: Vec<(f32, Vec<f32>)> = []
+    for gi in 0..row_groups.len() {
+        let sorted_xs = row_groups[gi].1.clone()
+        sorted_xs.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        if sorted_xs.len() == 0 { continue }
+        let cluster_starts: Vec<f32> = []
+        cluster_starts.push(sorted_xs[0])
+        let last_x = sorted_xs[0]
+        for i in 1..sorted_xs.len() {
+            let x = sorted_xs[i]
+            if x - last_x > 20.0 {
+                cluster_starts.push(x)
+                last_x = x
+            }
+        }
+        if cluster_starts.len() >= 2 { qualifying_rows.push((row_groups[gi].0, cluster_starts)) }
+    }
+    if qualifying_rows.len() < 3 { return [] }
+    qualifying_rows.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let max_gap = if qualifying_rows.len() >= 3 {
+        let gaps: Vec<f32> = []
+        for i in 0..(qualifying_rows.len() - 1) {
+            gaps.push(std.f32.abs(qualifying_rows[i + 1].0 - qualifying_rows[i].0))
+        }
+        gaps.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        let median_gap = gaps[gaps.len() / 2]
+        std.f32.max(median_gap * 3.0, 25.0)
+    } else { 25.0 }
+    let candidate_regions: Vec<Vec<u64>> = []
+    let current_region: Vec<u64> = []
+    current_region.push(0)
+    for row in 1..qualifying_rows.len() {
+        let prev_y = qualifying_rows[current_region[current_region.len() - 1]].0
+        if qualifying_rows[row].0 - prev_y > max_gap {
+            if current_region.len() >= 3 { candidate_regions.push(current_region.clone()) }
+            current_region.clear()
+            current_region.push(row)
+        } else {
+            current_region.push(row)
+        }
+    }
+    if current_region.len() >= 3 { candidate_regions.push(current_region.clone()) }
+    let regions: Vec<(f32, f32, f32, f32)> = []
+    for region_rows in candidate_regions {
+        let num_rows = region_rows.len()
+        let total_score: f32 = 0.0
+        let pair_count: u64 = 0
+        let tolerance = 10.0
+        for i in 0..num_rows {
+            for j in (i + 1)..num_rows {
+                let centers_a = qualifying_rows[region_rows[i]].1
+                let centers_b = qualifying_rows[region_rows[j]].1
+                let matches_a: u64 = 0
+                for a in centers_a {
+                    let hit = false
+                    for b in centers_b { if std.f32.abs(a - b) < tolerance { hit = true; break } }
+                    if hit { matches_a += 1 }
+                }
+                let matches_b: u64 = 0
+                for b in centers_b {
+                    let hit = false
+                    for a in centers_a { if std.f32.abs(a - b) < tolerance { hit = true; break } }
+                    if hit { matches_b += 1 }
+                }
+                let max_len = if centers_a.len() > centers_b.len() { centers_a.len() } else { centers_b.len() }
+                if max_len > 0 {
+                    total_score += (matches_a + matches_b).to_f32() / (2 * max_len).to_f32()
+                    pair_count += 1
+                }
+            }
+        }
+        let avg_score = if pair_count > 0 { total_score / pair_count.to_f32() } else { 0.0 }
+        if avg_score >= 0.5 {
+            let y_min = qualifying_rows[region_rows[0]].0
+            let y_max = qualifying_rows[region_rows[num_rows - 1]].0
+            let x_min: f32 = 1.0e30
+            let x_max: f32 = -1.0e30
+            for ri in region_rows {
+                for x in qualifying_rows[ri].1 {
+                    if x < x_min { x_min = x }
+                    if x > x_max { x_max = x }
+                }
+            }
+            regions.push((y_min - 5.0, y_max + 5.0, x_min - 15.0, x_max + 50.0))
+        }
+    }
+    regions
+}
+
+pub fn is_leader_char(c: std.text.Char) -> bool {
+    c == 46u32 || c == 0x2024u32 || c == 0x00B7u32 || c == 0x2026u32 || c == 32u32
+}
+
+pub fn strip_leader(title: str) -> str {
+    let end = title.len()
+    loop {
+        if end == 0 { break }
+        if title[0..end].ends_with(" ") { end -= 1 }
+        else if title[0..end].ends_with("\u{2024}") { end -= 3 }
+        else if title[0..end].ends_with("\u{00B7}") { end -= 2 }
+        else if title[0..end].ends_with("\u{2026}") { end -= 3 }
+        else { break }
+    }
+    let kept = title[0..end]
+    let run = title[end..]
+    let dots: u64 = 0
+    for c in run.chars() {
+        if !std.text.is_whitespace(c) { dots += 1 }
+    }
+    dots += 2 * std.text.count(run, "\u{2026}")
+    if dots >= 3 { kept.trim_end().clone() } else { title.trim_end().clone() }
+}
+
+pub fn page_item(items: [TextItem], row: [u64]) -> Option<u64> {
+    let k = row.len()
+    while k > 0 {
+        let idx = k - 1
+        if !is_script_item(items[row[idx]]) { return .Some(row[idx]) }
+        k -= 1
+    }
+    .None
+}
+
+priv fn tables_is_section_number(token: str) -> bool {
+    if token.len() > 10 { return false }
+    let has_digit = false
+    for c in token.chars() {
+        if c >= 48u32 && c <= 57u32 { has_digit = true }
+        else if c == 46u32 || c == 58u32 || c == 41u32 || c == 40u32 {}
+        else { return false }
+    }
+    if !has_digit { return false }
+    let group_len: u64 = 0
+    for c in token.chars() {
+        if c >= 48u32 && c <= 57u32 { group_len += 1 }
+        else {
+            if group_len > 3 { return false }
+            group_len = 0
+        }
+    }
+    group_len <= 3
+}
+
+pub fn detect_contents_list(items: [TextItem], indices: [u64]) -> Option<Table> {
+    let rows = find_row_boundaries(items, indices)
+    if rows.len() < 4 { return .None }
+    let row_items: Vec<Vec<u64>> = []
+    for _ in 0..rows.len() { row_items.push([]) }
+    for k in 0..indices.len() {
+        let idx = indices[k]
+        if find_row_index(rows, items[idx].line_y()) is .Some(row) {
+            row_items[row].push(idx)
+        }
+    }
+    for ri in 0..row_items.len() {
+        row_items[ri].sort_by { a, b => if items[a].x < items[b].x { .Less } else if items[a].x > items[b].x { .Greater } else { .Equal } }
+    }
+    let numbered: Vec<Option<f32>> = []
+    for row in row_items {
+        let result: Option<f32> = .None
+        let page_at_opt = page_item(items, row)
+        if page_at_opt is .Some(page_at) {
+            let last = items[row[page_at]]
+            let title: Vec<u64> = []
+            for k in 0..row.len() { if k != page_at { title.push(row[k]) } }
+            let text_items: Vec<u64> = []
+            for idx in title { if !is_script_item(items[idx]) { text_items.push(idx) } }
+            let title_end: f32 = -1.0e30
+            for idx in text_items {
+                let e = items[idx].x + items[idx].width
+                if e > title_end { title_end = e }
+            }
+            let ok = true
+            if last.x < title_end - 1.0 { ok = false }
+            if ok {
+                let sizes: Vec<f32> = []
+                for idx in text_items { sizes.push(items[idx].font_size) }
+                sizes.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+                if sizes.len() > 0 {
+                    let median = sizes[sizes.len() / 2]
+                    if last.font_size < median * 0.75 { ok = false }
+                }
+            }
+            if ok && page_number_value(last.text.trim()) is .None { ok = false }
+            if ok {
+                let text = ""
+                for idx in text_items {
+                    let t = items[idx].text.trim()
+                    if t.len() > 0 {
+                        if text.len() > 0 { text.push(" ") }
+                        text.push(t)
+                    }
+                }
+                let words = text.split_whitespace()
+                let body = if words.len() >= 2 && tables_is_section_number(words[0]) {
+                    let b = ""
+                    for wi in 1..words.len() {
+                        if b.len() > 0 { b.push(" ") }
+                        b.push(words[wi])
+                    }
+                    b
+                } else { text.clone() }
+                let letters: u64 = 0
+                let digits: u64 = 0
+                for c in body.chars() {
+                    if std.text.is_alphabetic(c) { letters += 1 }
+                    if c >= 48u32 && c <= 57u32 { digits += 1 }
+                }
+                let has_title = letters > digits
+                let breaks: Vec<u64> = []
+                for k in 0..(text_items.len() - 1) {
+                    let gap = items[text_items[k + 1]].x - (items[text_items[k]].x + items[text_items[k]].width)
+                    if gap > 20.0 { breaks.push(k) }
+                }
+                let compact = breaks.len() == 0 || (breaks.len() == 1 && breaks[0] == 0 && std.text.char_count(items[text_items[0]].text.trim()) <= 6)
+                if has_title && compact { result = .Some(last.x + last.width) }
+            }
+        }
+        numbered.push(result)
+    }
+    let year_led: u64 = 0
+    for ri in 0..row_items.len() {
+        if numbered[ri] is .Some(_) && row_items[ri].len() > 0 {
+            let t = items[row_items[ri][0]].text.trim()
+            let digits = ""
+            for c in t.chars() {
+                if c >= 48u32 && c <= 57u32 { digits.push_char(c) } else { break }
+            }
+            if digits.len() == 4 && (digits.starts_with("1") || digits.starts_with("2")) { year_led += 1 }
+        }
+    }
+    let interior_numbers: Vec<u32> = []
+    for row in row_items {
+        let text = ""
+        for idx in row {
+            let t = items[idx].text.trim()
+            if t.len() > 0 {
+                if text.len() > 0 { text.push(" ") }
+                text.push(t)
+            }
+        }
+        let tokens = text.split_whitespace()
+        let found: Option<u32> = .None
+        for k in 1..tokens.len() {
+            if k + 1 >= tokens.len() { break }
+            let p0 = tokens[k]
+            let p1 = tokens[k + 1]
+            let all_digits = p0.len() > 0
+            for c in p0.chars() { if !(c >= 48u32 && c <= 57u32) { all_digits = false; break } }
+            if all_digits {
+                if page_number_value(p0) is .Some(value) {
+                    let first_upper = false
+                    for c in p1.chars() { first_upper = tables_is_upper_char(c); break }
+                    if first_upper { found = .Some(value); break }
+                }
+            }
+        }
+        if found is .Some(v) { interior_numbers.push(v) }
+    }
+    let chapter_labels = true
+    for i in 0..(interior_numbers.len() - 1) {
+        if interior_numbers[i + 1] != interior_numbers[i] + 1 { chapter_labels = false; break }
+    }
+    if interior_numbers.len() >= 3 && !chapter_labels {
+        let non_decreasing = true
+        for i in 0..(interior_numbers.len() - 1) {
+            if interior_numbers[i + 1] < interior_numbers[i] { non_decreasing = false; break }
+        }
+        if non_decreasing { return .None }
+    }
+    let right_edges: Vec<f32> = []
+    for n in numbered { if n is .Some(v) { right_edges.push(v) } }
+    if year_led * 2 > right_edges.len() { return .None }
+    let first_opt: Option<u64> = .None
+    let last_opt: Option<u64> = .None
+    for i in 0..numbered.len() {
+        if numbered[i] is .Some(_) {
+            if first_opt is .None { first_opt = .Some(i) }
+            last_opt = .Some(i)
+        }
+    }
+    if first_opt is .None || last_opt is .None { return .None }
+    let first = first_opt ?? 0
+    let last = last_opt ?? 0
+    let span_rows = last - first + 1
+    if right_edges.len() < 4 || right_edges.len() * 5 < span_rows * 2 { return .None }
+    let values: Vec<u32> = []
+    for ri in 0..row_items.len() {
+        if numbered[ri] is .Some(_) {
+            if page_item(items, row_items[ri]) is .Some(pa) {
+                if page_number_value(items[row_items[ri][pa]].text.trim()) is .Some(v) { values.push(v) }
+            }
+        }
+    }
+    if values.len() == 0 { return .None }
+    let first_value = values[0]
+    let last_value = values[values.len() - 1]
+    let raw_values = values.clone()
+    values.sort()
+    values.dedup()
+    if values.len() < 3 || last_value <= first_value { return .None }
+    right_edges.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let median_edge = right_edges[right_edges.len() / 2]
+    let aligned: u64 = 0
+    for e in right_edges { if std.f32.abs(e - median_edge) <= 8.0 { aligned += 1 } }
+    if aligned * 5 < right_edges.len() * 4 { return .None }
+    let sorted_vals = raw_values.clone()
+    sorted_vals.sort()
+    sorted_vals.dedup()
+    let dense_consecutive = sorted_vals.len() == raw_values.len()
+        && sorted_vals.len() > 0
+        && (sorted_vals[sorted_vals.len() - 1] - sorted_vals[0] + 1) == sorted_vals.len().to_u32()
+    if dense_consecutive && first > 0 {
+        let number_left: f32 = 1.0e30
+        for ri in first..=last {
+            if numbered[ri] is .Some(_) {
+                if page_item(items, row_items[ri]) is .Some(pa) {
+                    let x = items[row_items[ri][pa]].x
+                    if x < number_left { number_left = x }
+                }
+            }
+        }
+        let header_over_numbers = false
+        for idx in row_items[first - 1] {
+            let it = items[idx]
+            if !is_script_item(it) && it.x <= median_edge + 2.0 && it.x + it.width >= number_left - 2.0 {
+                header_over_numbers = true
+                break
+            }
+        }
+        if header_over_numbers { return .None }
+    }
+    let cells: Vec<Vec<str>> = []
+    let item_indices: Vec<u64> = []
+    let title_x: f32 = 1.0e30
+    let number_x: Vec<f32> = []
+    for ri in first..=last {
+        let row = row_items[ri]
+        let title_items: Vec<u64> = []
+        let page = ""
+        if numbered[ri] is .Some(_) {
+            let pa = page_item(items, row) ?? return .None
+            let number = items[row[pa]]
+            number_x.push(number.x)
+            for k in 0..row.len() { if k != pa { title_items.push(row[k]) } }
+            page = number.text.trim().clone()
+        } else {
+            for idx in row { title_items.push(idx) }
+        }
+        let joined = ""
+        for idx in title_items {
+            let t = items[idx].text.trim()
+            if t.len() == 0 { continue }
+            let all_leader = true
+            for c in t.chars() { if !is_leader_char(c) { all_leader = false; break } }
+            if all_leader { continue }
+            if joined.len() > 0 { joined.push(" ") }
+            joined.push(t)
+        }
+        let title = strip_leader(joined)
+        if title_items.len() > 0 {
+            let x = items[title_items[0]].x
+            if x < title_x { title_x = x }
+        }
+        for idx in row { item_indices.push(idx) }
+        let cell_row: Vec<str> = []
+        cell_row.push(title)
+        cell_row.push(page)
+        cells.push(cell_row)
+    }
+    number_x.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let columns: Vec<f32> = []
+    columns.push(title_x)
+    columns.push(number_x[number_x.len() / 2])
+    let table_rows: Vec<f32> = []
+    for ri in first..=last { table_rows.push(rows[ri]) }
+    let table = Table.new(columns, table_rows, cells, item_indices)
+    if !(table.kind is .Toc) { return .None }
+    .Some(table)
+}
+
+pub fn detect_table_in_region(items: [TextItem], indices: [u64], mode: TableDetectionMode, is_script: [bool]) -> Option<Table> {
+    let geometry_items: Vec<u64> = []
+    for idx in indices {
+        if !is_script[idx] { geometry_items.push(idx) }
+    }
+    if geometry_items.len() == 0 { return .None }
+    if detect_contents_list(items, indices) is .Some(table) { return .Some(table) }
+    let columns = find_column_boundaries(items, geometry_items, mode)
+    if columns.len() < 2 || columns.len() > 25 { return .None }
+    let rows = find_row_boundaries(items, geometry_items)
+    if rows.len() < 2 { return .None }
+    let col_alignment = check_column_alignment(items, indices, columns, mode)
+    let min_alignment = if mode is .SmallFont { 0.5 } else { 0.7 }
+    if col_alignment < min_alignment { return .None }
+    let cell_items: Vec<Vec<Vec<u64>>> = []
+    for _ in 0..rows.len() {
+        let row_cells: Vec<Vec<u64>> = []
+        for _ in 0..columns.len() { row_cells.push([]) }
+        cell_items.push(row_cells)
+    }
+    let item_indices: Vec<u64> = []
+    for idx in indices {
+        let item = items[idx]
+        let col = find_column_index(columns, item.x)
+        let row = find_row_index(rows, item.line_y())
+        if crosses_other_rows(item, rows, row) { continue }
+        if col is .Some(c) && row is .Some(r) {
+            cell_items[r][c].push(idx)
+            item_indices.push(idx)
+        }
+    }
+    let (first_table_row, excluded_items) = find_first_table_row(items, cell_items, rows, indices)
+    let filtered_indices: Vec<u64> = []
+    for idx in item_indices {
+        if !tables_contains_u64(excluded_items, idx) { filtered_indices.push(idx) }
+    }
+    let work_rows = rows.clone()
+    let work_cell_items = cell_items.clone()
+    if first_table_row > 0 {
+        work_rows = rows.slice(first_table_row, rows.len())
+        work_cell_items = cell_items.slice(first_table_row, cell_items.len())
+    }
+    let cells: Vec<Vec<str>> = []
+    for ri in 0..work_cell_items.len() {
+        let row_cells: Vec<str> = []
+        for ci in 0..work_cell_items[ri].len() {
+            let col_items = work_cell_items[ri][ci].clone()
+            let rtl = is_rtl_text_indices(items, col_items)
+            if rtl {
+                sort_rtl_cell_items(items, mut col_items)
+            } else {
+                col_items.sort_by { a, b => if items[a].x < items[b].x { .Less } else if items[a].x > items[b].x { .Greater } else { .Equal } }
+            }
+            row_cells.push(join_cell_items(items, col_items))
+        }
+        cells.push(row_cells)
+    }
+    if mode is .SmallFont {
+        let nonempty_cells: Vec<str> = []
+        for row in cells {
+            for c in row { if c.len() > 0 { nonempty_cells.push(c.clone()) } }
+        }
+        if work_rows.len() <= 2 && nonempty_cells.len() > 0 {
+            let all_tiny = true
+            for c in nonempty_cells {
+                if c.len() > 2 { all_tiny = false; break }
+                for ch in c.chars() { if !(ch >= 48u32 && ch <= 57u32) { all_tiny = false; break } }
+                if !all_tiny { break }
+            }
+            if all_tiny { return .None }
+        }
+    }
+    let rows_with_first_col: u64 = 0
+    for row in cells {
+        if row.len() > 0 && row[0].len() > 0 { rows_with_first_col += 1 }
+    }
+    let is_narrow_toc = columns.len() <= 5 && is_table_of_contents(cells)
+    if rows_with_first_col < work_rows.len() / 4 && !is_narrow_toc { return .None }
+    let rows_with_multi_cols: u64 = 0
+    for row in cells {
+        let n: u64 = 0
+        for c in row { if c.len() > 0 { n += 1 } }
+        if n >= 2 { rows_with_multi_cols += 1 }
+    }
+    let multi_col_threshold = if mode is .SmallFont {
+        let t = work_rows.len() / 3
+        if t > 1 { t } else { 1 }
+    } else {
+        let t = work_rows.len() / 2
+        if t > 1 { t } else { 1 }
+    }
+    if rows_with_multi_cols < multi_col_threshold { return .None }
+    if work_rows.len() > 200 { return .None }
+    let total_filled: u64 = 0
+    for row in cells {
+        for c in row { if c.len() > 0 { total_filled += 1 } }
+    }
+    let avg_cells_per_row = total_filled.to_f32() / work_rows.len().to_f32()
+    if avg_cells_per_row < 1.5 { return .None }
+    if is_key_value_layout(cells) { return .None }
+    if !has_consistent_columns(cells) { return .None }
+    if !has_table_like_content(cells, mode) { return .None }
+    if is_paragraph_content(cells) && !is_narrow_toc { return .None }
+    if is_inline_leader_index(cells) { return .None }
+    .Some(Table.new(columns, work_rows, cells, filtered_indices))
+}
+
+pub fn is_key_value_layout(cells: [Vec<str>]) -> bool {
+    if cells.len() == 0 { return false }
+    let num_cols = cells[0].len()
+    let label_like_first_col: u64 = 0
+    let rows_with_two_or_less: u64 = 0
+    for row in cells {
+        let filled_count: u64 = 0
+        for c in row { if c.len() > 0 { filled_count += 1 } }
+        if filled_count <= 2 { rows_with_two_or_less += 1 }
+        let first = if row.len() > 0 { row[0].trim() } else { "" }
+        let all_caps = first.len() > 3
+        if all_caps {
+            for c in first.chars() {
+                if !(tables_is_upper_char(c) || std.text.is_whitespace(c) || c == 40u32 || c == 41u32) { all_caps = false; break }
+            }
+        }
+        if first.ends_with(":") || all_caps { label_like_first_col += 1 }
+    }
+    let pct_two_or_less = rows_with_two_or_less.to_f32() / cells.len().to_f32()
+    let pct_label_like = label_like_first_col.to_f32() / cells.len().to_f32()
+    pct_two_or_less > 0.7 && pct_label_like > 0.5 && num_cols <= 6
+}
+
+pub fn has_consistent_columns(cells: [Vec<str>]) -> bool {
+    if cells.len() < 3 { return true }
+    let filled_counts: Vec<u64> = []
+    for row in cells {
+        let n: u64 = 0
+        for c in row { if c.len() > 0 { n += 1 } }
+        filled_counts.push(n)
+    }
+    let counts: Vec<(u64, u64)> = []
+    for c in filled_counts {
+        let found = false
+        for i in 0..counts.len() {
+            if counts[i].0 == c { counts[i].1 += 1; found = true; break }
+        }
+        if !found { counts.push((c, 1)) }
+    }
+    let most_common_count: u64 = 0
+    let best_freq: u64 = 0
+    for pair in counts {
+        if pair.1 > best_freq || (pair.1 == best_freq && pair.0 > most_common_count) {
+            best_freq = pair.1
+            most_common_count = pair.0
+        }
+    }
+    let num_cols = cells[0].len()
+    let tolerance = if num_cols > 15 { num_cols / 4 } else { 2 }
+    let consistent_rows: u64 = 0
+    for c in filled_counts {
+        let lo = if most_common_count > tolerance { most_common_count - tolerance } else { 0 }
+        if c >= lo && c <= most_common_count + tolerance { consistent_rows += 1 }
+    }
+    let min_ratio = if num_cols > 15 { 0.25 } else { 0.40 }
+    consistent_rows.to_f32() / cells.len().to_f32() > min_ratio
+}
+
+pub fn has_table_like_content(cells: [Vec<str>], mode: TableDetectionMode) -> bool {
+    let data_like_cells: u64 = 0
+    let total_cells: u64 = 0
+    for ri in 1..cells.len() {
+        for cell in cells[ri] {
+            let trimmed = cell.trim()
+            if trimmed.len() > 0 {
+                total_cells += 1
+                if looks_like_table_data(trimmed) { data_like_cells += 1 }
+            }
+        }
+    }
+    if total_cells == 0 { return false }
+    let pct_data = data_like_cells.to_f32() / total_cells.to_f32()
+    let num_cols = if cells.len() > 0 { cells[0].len() } else { 0 }
+    let min_pct = if mode is .SmallFont { 0.2 } else { 0.3 }
+    if pct_data > min_pct || num_cols >= 3 { return true }
+    if num_cols == 2 && mode is .BodyFont {
+        let non_empty: Vec<u64> = []
+        for ri in 1..cells.len() {
+            for c in cells[ri] {
+                let t = c.trim()
+                if t.len() > 0 { non_empty.push(t.len()) }
+            }
+        }
+        if non_empty.len() > 0 {
+            let sum: u64 = 0
+            for l in non_empty { sum += l }
+            let avg_len = sum / non_empty.len()
+            return avg_len <= 25
+        }
+    }
+    false
+}
+
+pub fn looks_like_table_data(s: str) -> bool {
+    let t = s.trim()
+    if t.len() == 0 { return false }
+    if looks_like_number(t) { return true }
+    if t.len() <= 10 {
+        let digits: u64 = 0
+        for c in t.chars() { if c >= 48u32 && c <= 57u32 { digits += 1 } }
+        if digits >= 4 && (t.contains("/") || t.contains("-")) {
+            let ok = true
+            for c in t.chars() {
+                if !(c >= 48u32 && c <= 57u32 || c == 47u32 || c == 45u32) { ok = false; break }
+            }
+            if ok { return true }
+        }
+    }
+    if t.len() <= 10 {
+        let all_alnum = true
+        let any_digit = false
+        for c in t.chars() {
+            if !std.text.is_alphanumeric(c) { all_alnum = false; break }
+            if c >= 48u32 && c <= 57u32 { any_digit = true }
+        }
+        if all_alnum && any_digit { return true }
+    }
+    let has_number = tables_contains_ascii_digit(t)
+    let has_unit = t.contains("°") || t.contains("V") || t.contains("A") || t.contains("Hz")
+        || t.contains("mA") || t.contains("µ") || t.contains("pin") || t.contains("MHz") || t.contains("kHz")
+    if has_number && has_unit { return true }
+    if t.contains("(") && t.contains(")") && tables_contains_ascii_digit(t) { return true }
+    if (t.contains("°C") || t.contains("°F")) && t.contains("to") { return true }
+    false
+}
+
+pub fn looks_like_number(s: str) -> bool {
+    let t = s.trim()
+    if t.len() == 0 { return false }
+    let has_digit = false
+    for c in t.chars() {
+        if c >= 48u32 && c <= 57u32 { has_digit = true }
+        else if c == 46u32 || c == 44u32 || c == 45u32 || c == 43u32 {}
+        else { return false }
+    }
+    has_digit
+}
+
+pub fn is_table_of_contents(cells: [Vec<str>]) -> bool {
+    is_dot_leader_toc(cells) || is_tabular_toc(cells) || is_page_number_toc(cells)
+}
+
+pub fn page_number_value(token: str) -> Option<u32> {
+    let t = token.trim()
+    if t.len() == 0 { return .None }
+    let all_digits = true
+    for c in t.chars() { if !(c >= 48u32 && c <= 57u32) { all_digits = false; break } }
+    if all_digits && t.len() <= 4 {
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(t)?) } catch { _ => .None }
+        if parsed is .Some(v) { return .Some(v.to_u32()) }
+        return .None
+    }
+    canonical_roman_value(t)
+}
+
+priv fn tables_clean_page_cell(cell: str, has_leader_dots: bool) -> str {
+    if !has_leader_dots { return cell.trim().clone() }
+    let i: u64 = 0
+    while i < cell.len() {
+        let b = cell.byte(i)
+        if b == 46u8 || b == 32u8 { i += 1 }
+        else if cell[i..].starts_with("\u{2026}") { i += 3 }
+        else { break }
+    }
+    cell[i..].trim().clone()
+}
+
+pub fn is_page_number_toc(cells: [Vec<str>]) -> bool {
+    let num_cols = if cells.len() > 0 { cells[0].len() } else { 0 }
+    if !(num_cols >= 2 && num_cols <= 3) || cells.len() < 2 { return false }
+    let page_col = num_cols - 1
+    let has_leader_dots = false
+    for row in cells {
+        if row.len() > page_col {
+            let t = row[page_col].trim()
+            if t.starts_with("..") || t.starts_with("\u{2026}") { has_leader_dots = true; break }
+        }
+        for c in row {
+            let t = c.trim()
+            if t.len() >= 2 {
+                let all_dots = true
+                for ch in t.chars() {
+                    if !(ch == 46u32 || ch == 0x2026u32) { all_dots = false; break }
+                }
+                if all_dots { has_leader_dots = true; break }
+            }
+        }
+        if has_leader_dots { break }
+    }
+    if cells.len() < 5 {
+        let last_col = num_cols - 1
+        let vals: Vec<u32> = []
+        for row in cells {
+            let cell = if row.len() > last_col { row[last_col] } else { "" }
+            if page_number_value(tables_clean_page_cell(cell, has_leader_dots)) is .Some(v) { vals.push(v) }
+        }
+        let titles: Vec<str> = []
+        for row in cells {
+            if row.len() > 0 {
+                let t = row[0].trim()
+                if t.len() > 0 { titles.push(t.clone()) }
+            }
+        }
+        let titles_ok = titles.len() >= 2
+        if titles_ok {
+            for t in titles {
+                if t.split_whitespace().len() < 2 { titles_ok = false; break }
+                let has_alpha = false
+                for ch in t.chars() { if std.text.is_alphabetic(ch) { has_alpha = true; break } }
+                if !has_alpha { titles_ok = false; break }
+            }
+        }
+        if !has_leader_dots {
+            for t in titles {
+                if !tables_section_numbered_title(t) { return false }
+            }
+        }
+        if vals.len() != cells.len() || !titles_ok { return false }
+        for i in 0..(vals.len() - 1) {
+            if !(vals[i + 1] > vals[i]) { return false }
+        }
+        return true
+    }
+    let last = num_cols - 1
+    let first_last = if cells[0].len() > last { cells[0][last].trim() } else { "" }
+    if page_number_value(tables_clean_page_cell(first_last, has_leader_dots)) is .None { return false }
+    let filled: u64 = 0
+    let page_vals: Vec<u32> = []
+    for row in cells {
+        let cell = if row.len() > last { row[last].trim() } else { "" }
+        if cell.len() == 0 { continue }
+        filled += 1
+        if page_number_value(tables_clean_page_cell(cell, has_leader_dots)) is .Some(v) { page_vals.push(v) }
+    }
+    if filled < 4 || page_vals.len().to_f32() < 0.7 * filled.to_f32() { return false }
+    let text_first: u64 = 0
+    for row in cells {
+        if row.len() > 0 {
+            let has_alpha = false
+            for ch in row[0].chars() { if std.text.is_alphabetic(ch) { has_alpha = true; break } }
+            if has_alpha { text_first += 1 }
+        }
+    }
+    if text_first.to_f32() < 0.6 * cells.len().to_f32() { return false }
+    if page_vals.len() < 2 { return false }
+    let non_decreasing: u64 = 0
+    for i in 0..(page_vals.len() - 1) {
+        if page_vals[i + 1] >= page_vals[i] { non_decreasing += 1 }
+    }
+    if non_decreasing.to_f32() < 0.7 * (page_vals.len() - 1).to_f32() { return false }
+    let min_v = page_vals[0]
+    let max_v = page_vals[0]
+    for v in page_vals {
+        if v < min_v { min_v = v }
+        if v > max_v { max_v = v }
+    }
+    let span = max_v - min_v
+    if span > page_vals.len().to_u32() { return true }
+    let sorted = page_vals.clone()
+    sorted.sort()
+    sorted.dedup()
+    let dense_consecutive = (span + 1) == page_vals.len().to_u32() && sorted.len() == page_vals.len()
+    if !dense_consecutive { return true }
+    let total_words: u64 = 0
+    let titled_rows: u64 = 0
+    for row in cells {
+        if row.len() > 0 {
+            let c = row[0]
+            let has_alpha = false
+            for ch in c.chars() { if std.text.is_alphabetic(ch) { has_alpha = true; break } }
+            if has_alpha {
+                titled_rows += 1
+                for t in c.split_whitespace() {
+                    for ch in t.chars() { if std.text.is_alphabetic(ch) { total_words += 1; break } }
+                }
+            }
+        }
+    }
+    titled_rows > 0 && total_words.to_f32() / titled_rows.to_f32() >= 1.8
+}
+
+priv fn tables_section_numbered_title(title: str) -> bool {
+    let words = title.split_whitespace()
+    let first = if words.len() > 0 { words[0] } else { "" }
+    let leading_ordinal = first.len() <= 4 && (first.ends_with(".") || first.ends_with(")"))
+        && first.len() > 1 && {
+            let prefix = first[0..first.len() - 1]
+            let all_digits = prefix.len() > 0
+            for c in prefix.chars() { if !(c >= 48u32 && c <= 57u32) { all_digits = false; break } }
+            all_digits
+        }
+    if leading_ordinal { return true }
+    for tok_raw in words {
+        let tok = tables_trim_end_any_pub(tok_raw, [58u8, 46u8])
+        let groups = tok.split(".")
+        if groups.len() >= 2 {
+            let all_ok = true
+            for g in groups {
+                if g.len() == 0 || g.len() > 3 { all_ok = false; break }
+                for c in g.chars() { if !(c >= 48u32 && c <= 57u32) { all_ok = false; break } }
+                if !all_ok { break }
+            }
+            if all_ok { return true }
+        }
+    }
+    false
+}
+
+pub fn tables_trim_end_any_pub(s: str, chars: [u8]) -> str {
+    let end = s.len()
+    while end > 0 {
+        let b = s.byte(end - 1)
+        let cut = false
+        for i in 0..chars.len() { if b == chars[i] { cut = true; break } }
+        if !cut { break }
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+pub fn is_dot_leader_toc(cells: [Vec<str>]) -> bool {
+    has_structural_dot_leader(cells) || is_inline_leader_index(cells)
+}
+
+pub fn has_structural_dot_leader(cells: [Vec<str>]) -> bool {
+    if cells.len() == 0 { return false }
+    let structural_rows: u64 = 0
+    for row in cells { if row_has_dot_leader(row) { structural_rows += 1 } }
+    structural_rows.to_f32() / cells.len().to_f32() >= 0.3
+}
+
+pub fn is_inline_leader_index(cells: [Vec<str>]) -> bool {
+    let inline_cells: u64 = 0
+    let total_nonempty: u64 = 0
+    for row in cells {
+        for cell in row {
+            let trimmed = cell.trim()
+            if trimmed.len() == 0 { continue }
+            total_nonempty += 1
+            if cell_is_inline_leader(trimmed) { inline_cells += 1 }
+        }
+    }
+    total_nonempty >= 4 && inline_cells.to_f32() / total_nonempty.to_f32() >= 0.25
+}
+
+pub fn row_has_dot_leader(row: [str]) -> bool {
+    let has_page_number = false
+    for c in row { if row_cell_is_page_number(c) { has_page_number = true; break } }
+    for ci in 0..row.len() {
+        let trimmed = row[ci].trim()
+        let dot_count: u64 = 0
+        for c in trimmed.chars() { if c == 46u32 { dot_count += 1 } }
+        let is_mostly_dots = dot_count >= 3 && dot_count > trimmed.len() / 2
+        if is_mostly_dots {
+            for c in trimmed.chars() {
+                if !(c == 46u32 || std.text.is_whitespace(c)) { is_mostly_dots = false; break }
+            }
+        }
+        if is_mostly_dots {
+            let has_label_left = false
+            for k in 0..ci {
+                let t = row[k].trim()
+                if t.len() > 0 {
+                    for ch in t.chars() { if std.text.is_alphabetic(ch) { has_label_left = true; break } }
+                }
+                if has_label_left { break }
+            }
+            if has_label_left && has_page_number { return true }
+            continue
+        }
+        if has_page_number && cell_has_trailing_leader(trimmed) { return true }
+    }
+    false
+}
+
+pub fn cell_has_trailing_leader(cell: str) -> bool {
+    let trimmed = cell.trim_end()
+    if !trimmed.ends_with(".") { return false }
+    let without_dots = tables_trim_end_any_pub(trimmed, [46u8])
+    let dot_run = trimmed.len() - without_dots.len()
+    if dot_run < 3 { return false }
+    if !without_dots.ends_with(" ") { return false }
+    for c in without_dots.trim().chars() { if std.text.is_alphabetic(c) { return true } }
+    false
+}
+
+pub fn row_cell_is_page_number(cell: str) -> bool {
+    let t = cell.trim()
+    if t.len() == 0 { return false }
+    if looks_like_section_page_id(t) { return true }
+    let parts = t.split(", ")
+    for p in parts {
+        if p.len() == 0 || p.len() > 4 { return false }
+        for c in p.chars() { if !(c >= 48u32 && c <= 57u32) { return false } }
+    }
+    true
+}
+
+pub fn cell_is_inline_leader(cell: str) -> bool {
+    let c = cell.trim()
+    let idx_opt: Option<u64> = try { .Some(c.find("...")?) } catch { NotFound { .. } => .None }
+    if idx_opt is .None { return false }
+    let idx = idx_opt ?? 0
+    let before = c[0..idx].clone()
+    let after_dots = c[idx + 3..].clone()
+    let after = tables_trim_leader_start_pub(after_dots)
+    let before_ok = before.len() == 0 || before.ends_with(" ")
+    let after_ok = after.starts_with(" ") || after.len() == 0
+    if !before_ok || !after_ok { return false }
+    let after_trim = after.trim()
+    if after_trim.len() == 0 { return false }
+    let tail_numeric = true
+    let has_digit = false
+    for ch in after_trim.chars() {
+        if ch >= 48u32 && ch <= 57u32 { has_digit = true }
+        else if ch == 44u32 || ch == 32u32 || ch == 46u32 || ch == 45u32 || ch == 36u32 {}
+        else { tail_numeric = false; break }
+    }
+    if !tail_numeric || !has_digit { return false }
+    let before_alpha = false
+    for ch in before.chars() { if std.text.is_alphabetic(ch) { before_alpha = true; break } }
+    before_alpha || before.trim().len() == 0
+}
+
+priv fn tables_trim_leader_start_pub(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == 46u8 { i += 1 }
+    s[i..].clone()
+}
+
+pub fn is_tabular_toc(cells: [Vec<str>]) -> bool {
+    if cells.len() == 0 { return false }
+    let num_cols = cells[0].len()
+    if num_cols < 2 || cells.len() < 4 { return false }
+    let section_rows: u64 = 0
+    for row in cells {
+        let first = ""
+        for c in row {
+            let t = c.trim()
+            if t.len() > 0 { first = t; break }
+        }
+        if first.len() > 0 && starts_with_section_number(first) { section_rows += 1 }
+    }
+    let last_col = num_cols - 1
+    let last_filled: u64 = 0
+    let last_page_num: u64 = 0
+    for row in cells {
+        let cell = if row.len() > last_col { row[last_col].trim() } else { "" }
+        if cell.len() == 0 { continue }
+        last_filled += 1
+        let is_page_nums = true
+        for tok in cell.split_whitespace() {
+            if tok.len() == 0 { is_page_nums = false; break }
+            for c in tok.chars() { if !(c >= 48u32 && c <= 57u32) { is_page_nums = false; break } }
+            if !is_page_nums { break }
+        }
+        if is_page_nums { last_page_num += 1 }
+    }
+    let section_ratio = section_rows.to_f32() / cells.len().to_f32()
+    let page_num_last_ratio = if last_filled > 0 { last_page_num.to_f32() / last_filled.to_f32() } else { 0.0 }
+    section_ratio >= 0.6 && last_filled >= 3 && page_num_last_ratio >= 0.7
+}
+
+pub fn looks_like_section_page_id(s: str) -> bool {
+    let has_digit = false
+    for c in s.chars() {
+        if c >= 48u32 && c <= 57u32 { has_digit = true }
+        else if c >= 65u32 && c <= 90u32 {}
+        else if c == 45u32 {}
+        else { return false }
+    }
+    has_digit
+}
+
+pub fn starts_with_section_number(s: str) -> bool {
+    let words = s.split_whitespace()
+    if words.len() == 0 { return false }
+    let first = tables_trim_end_any_pub(words[0], [46u8])
+    let parts = first.split(".")
+    if parts.len() < 2 || parts.len() > 6 { return false }
+    for p in parts {
+        if p.len() == 0 || p.len() > 3 { return false }
+        for c in p.chars() { if !(c >= 48u32 && c <= 57u32) { return false } }
+    }
+    true
+}
+
+pub fn is_paragraph_content(cells: [Vec<str>]) -> bool {
+    if cells.len() == 0 { return false }
+    let num_cols = cells[0].len()
+    let total_cells = cells.len() * num_cols
+    if total_cells == 0 { return false }
+    let filled: Vec<str> = []
+    for row in cells {
+        for c in row {
+            let t = c.trim()
+            if t.len() > 0 { filled.push(t.clone()) }
+        }
+    }
+    let total_filled = filled.len()
+    if total_filled < 4 { return false }
+    let empty_ratio = 1.0 - total_filled.to_f32() / total_cells.to_f32()
+    let hyphen_breaks: u64 = 0
+    for c in filled {
+        if c.ends_with("-") && c.len() > 1 {
+            let prev: std.text.Char = 32u32
+            let last: std.text.Char = 32u32
+            for ch in c.chars() { prev = last; last = ch }
+            if std.text.is_alphabetic(prev) { hyphen_breaks += 1 }
+        }
+    }
+    let hyphen_ratio = hyphen_breaks.to_f32() / total_filled.to_f32()
+    if hyphen_ratio > 0.03 { return true }
+    if empty_ratio > 0.55 && cells.len() > 10 { return true }
+    let letter_spaced: u64 = 0
+    for c in filled {
+        let chars: Vec<std.text.Char> = []
+        for ch in c.chars() { chars.push(ch) }
+        if chars.len() >= 9 {
+            let all = true
+            for i in 0..(chars.len() - 3) {
+                let w0 = chars[i]
+                let w1 = chars[i + 1]
+                let w2 = chars[i + 2]
+                let w3 = chars[i + 3]
+                let p1 = std.text.is_alphabetic(w0) && w1 == 32u32 && std.text.is_alphabetic(w2) && w3 == 32u32
+                let p2 = w0 == 32u32 && std.text.is_alphabetic(w1) && w2 == 32u32 && std.text.is_alphabetic(w3)
+                if !(p1 || p2) { all = false; break }
+            }
+            if all { letter_spaced += 1 }
+        }
+    }
+    if letter_spaced > 0 && letter_spaced.to_f32() / total_filled.to_f32() > 0.08 { return true }
+    let long_cells: u64 = 0
+    let total_len: u64 = 0
+    for c in filled {
+        total_len += c.len()
+        if c.len() > 60 { long_cells += 1 }
+    }
+    let long_ratio = long_cells.to_f32() / total_filled.to_f32()
+    let avg_len = total_len.to_f32() / total_filled.to_f32()
+    if avg_len > 40.0 && long_ratio > 0.2 { return true }
+    if long_ratio > 0.3 { return true }
+    false
+}
+
+pub fn check_column_alignment(items: [TextItem], indices: [u64], columns: [f32], mode: TableDetectionMode) -> f32 {
+    let tolerance = if mode is .SmallFont { 40.0 } else { 30.0 }
+    let aligned: u64 = 0
+    for idx in indices {
+        let item = items[idx]
+        let hit = false
+        for col in columns { if std.f32.abs(item.x - col) < tolerance { hit = true; break } }
+        if hit { aligned += 1 }
+    }
+    aligned.to_f32() / indices.len().to_f32()
+}
+
+pub fn find_first_table_row(items: [TextItem], cell_items: [Vec<Vec<u64>>], rows: [f32], original_items: [u64]) -> (u64, Vec<u64>) {
+    let excluded_items: Vec<u64> = []
+    let cells: Vec<Vec<str>> = []
+    for row in cell_items {
+        let row_cells: Vec<str> = []
+        for col in row { row_cells.push(join_cell_items(items, col)) }
+        cells.push(row_cells)
+    }
+    if cells.len() == 0 { return (0, excluded_items) }
+    let total_cols = cells[0].len()
+    let first_table_row: u64 = 0
+    for row_idx in 0..cells.len() {
+        let row = cells[row_idx]
+        let filled_cells: Vec<str> = []
+        for c in row {
+            let t = c.trim()
+            if t.len() > 0 { filled_cells.push(t.clone()) }
+        }
+        let filled_count = filled_cells.len()
+        let fill_ratio = filled_count.to_f32() / total_cols.to_f32()
+        let form_cell_count: u64 = 0
+        for c in filled_cells {
+            let text = c.trim()
+            if (text.ends_with(":") && text.len() > 1) || (text.contains(": ") && !looks_like_number(text)) {
+                form_cell_count += 1
+            }
+        }
+        let has_form_patterns = form_cell_count > 0 && (form_cell_count * 2 >= filled_count || fill_ratio < 0.3)
+        let numeric_count: u64 = 0
+        for c in filled_cells { if looks_like_number(c.trim()) { numeric_count += 1 } }
+        let has_data = numeric_count >= 2
+        if has_form_patterns { continue }
+        if filled_count >= 2 && !has_data {
+            let texts: Vec<str> = []
+            for c in filled_cells { texts.push(c.trim().clone()) }
+            let has_duplicates = false
+            for i in 0..texts.len() {
+                let count: u64 = 0
+                for j in 0..texts.len() { if texts[j] == texts[i] { count += 1 } }
+                if count >= 2 { has_duplicates = true; break }
+            }
+            if has_duplicates {
+                let has_better_below = false
+                let limit = if row_idx + 4 < cells.len() { row_idx + 4 } else { cells.len() }
+                for ri in (row_idx + 1)..limit {
+                    let r = cells[ri]
+                    let next_filled: u64 = 0
+                    let next_numeric: u64 = 0
+                    for c in r {
+                        let t = c.trim()
+                        if t.len() > 0 { next_filled += 1 }
+                        if looks_like_number(t) { next_numeric += 1 }
+                    }
+                    let next_fill = next_filled.to_f32() / total_cols.to_f32()
+                    if next_fill >= 0.4 || next_numeric >= 2 { has_better_below = true; break }
+                }
+                if has_better_below { continue }
+            }
+        }
+        if has_data { first_table_row = row_idx; break }
+        if fill_ratio >= 0.4 { first_table_row = row_idx; break }
+        if fill_ratio < 0.3 { continue }
+        if row_idx + 1 < cells.len() {
+            let next_row = cells[row_idx + 1]
+            let next_filled: u64 = 0
+            let next_numeric: u64 = 0
+            let next_has_form = false
+            for c in next_row {
+                let text = c.trim()
+                if text.len() > 0 { next_filled += 1 }
+                if looks_like_number(text) { next_numeric += 1 }
+                if (text.ends_with(":") && text.len() > 1) || (text.contains(": ") && !looks_like_number(text)) {
+                    next_has_form = true
+                }
+            }
+            let next_fill_ratio = next_filled.to_f32() / total_cols.to_f32()
+            if (next_fill_ratio >= 0.4 || next_numeric >= 2) && !next_has_form {
+                first_table_row = row_idx
+                break
+            }
+        }
+    }
+    if first_table_row > 0 {
+        let y_tolerance = 15.0
+        for idx in original_items {
+            let item = items[idx]
+            for ri in 0..first_table_row {
+                if std.f32.abs(item.y - rows[ri]) < y_tolerance {
+                    excluded_items.push(idx)
+                    break
+                }
+            }
+        }
+    }
+    (first_table_row, excluded_items)
+}
+
+pub fn try_add_label_column(mut table: Table, items: [TextItem], all_candidates: [u64], claimed_indices: [u64], y_min: f32, y_max: f32) {
+    if table.columns.len() < 2 || table.columns.len() > 3 || table.rows.len() < 5 { return }
+    let numeric_cells: u64 = 0
+    let total_non_empty: u64 = 0
+    for row in table.cells {
+        for cell in row {
+            let text = cell.trim()
+            if text.len() == 0 { continue }
+            total_non_empty += 1
+            let data_chars: u64 = 0
+            let total_chars: u64 = 0
+            for c in text.chars() {
+                total_chars += 1
+                if (c >= 48u32 && c <= 57u32) || c == 44u32 || c == 46u32 || c == 45u32 || c == 43u32
+                    || c == 37u32 || c == 0x20ACu32 || c == 36u32 || c == 0xA3u32 || c == 0xA5u32
+                    || c == 40u32 || c == 41u32
+                {
+                    data_chars += 1
+                }
+            }
+            if total_chars > 0 && data_chars.to_f32() / total_chars.to_f32() >= 0.6 { numeric_cells += 1 }
+        }
+    }
+    if total_non_empty == 0 || numeric_cells.to_f32() / total_non_empty.to_f32() < 0.7 { return }
+    let table_x_min = if table.columns.len() > 0 { table.columns[0] } else { 1.0e30 }
+    let y_tol = 5.0
+    let label_items_per_row: Vec<Vec<u64>> = []
+    let found_count: u64 = 0
+    for row_y in table.rows {
+        let row_labels: Vec<u64> = []
+        for idx in all_candidates {
+            let item = items[idx]
+            if !tables_contains_u64(claimed_indices, idx) && !tables_contains_u64(table.item_indices, idx)
+                && std.f32.abs(item.y - row_y) < y_tol && item.x < table_x_min - 10.0
+                && item.y >= y_min && item.y <= y_max
+            {
+                row_labels.push(idx)
+            }
+        }
+        row_labels.sort_by { a, b => if items[a].x < items[b].x { .Less } else if items[a].x > items[b].x { .Greater } else { .Equal } }
+        if row_labels.len() > 0 { found_count += 1 }
+        label_items_per_row.push(row_labels)
+    }
+    if found_count < table.rows.len() * 2 / 5 { return }
+    let label_col_x: f32 = 1.0e30
+    for row_labels in label_items_per_row {
+        for idx in row_labels {
+            let x = items[idx].x
+            if x < label_col_x { label_col_x = x }
+        }
+    }
+    table.columns.insert(0, label_col_x) ?? ()
+    for row_idx in 0..label_items_per_row.len() {
+        let row_labels = label_items_per_row[row_idx]
+        let label_text = ""
+        let last: Option<u64> = .None
+        for idx in row_labels {
+            push_cell_item(mut label_text, mut last, items, idx, items[idx].text)
+        }
+        table.cells[row_idx].insert(0, label_text) ?? ()
+        for idx in row_labels { table.item_indices.push(idx) }
+    }
+}
