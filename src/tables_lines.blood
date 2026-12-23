@@ -1,0 +1,1543 @@
+namespace pdf_inspector
+
+// Line-based table detection.
+
+pub const RULE_Y_TOLERANCE: f32 = 2.0
+pub const RULE_JOIN_GAP: f32 = 6.0
+pub const RULE_SPAN_TOLERANCE: f32 = 8.0
+pub const TEXT_ROW_TOLERANCE: f32 = 2.5
+pub const DENSE_CHART_MIN_VERTICAL_EDGES: u64 = 27
+pub const DENSE_CHART_LABEL_PAD: f32 = 20.0
+pub const DENSE_CHART_MAX_SHARED_PANEL_GRIDS: u64 = 4
+
+pub struct TextAnchorTable {
+    pub table: Table,
+    pub x_left: f32,
+    pub x_right: f32,
+    pub y_bottom: f32,
+    pub y_top: f32,
+}
+
+pub fn dense_chart_grids_are_co_located(left: (f32, f32, f32, f32), right: (f32, f32, f32, f32)) -> bool {
+    let left_width = left.2 - left.0
+    let right_width = right.2 - right.0
+    let left_height = left.3 - left.1
+    let right_height = right.3 - right.1
+    let horizontal_overlap = std.f32.max(std.f32.min(left.2, right.2) - std.f32.max(left.0, right.0), 0.0)
+    let vertical_overlap = std.f32.max(std.f32.min(left.3, right.3) - std.f32.max(left.1, right.1), 0.0)
+    let horizontal_gap = std.f32.max(std.f32.max(left.0, right.0) - std.f32.min(left.2, right.2), 0.0)
+    let vertical_gap = std.f32.max(std.f32.max(left.1, right.1) - std.f32.min(left.3, right.3), 0.0)
+    (vertical_overlap >= std.f32.min(left_height, right_height) * 0.5
+        && horizontal_gap <= std.f32.min(left_width, right_width) * 0.5)
+        || (horizontal_overlap >= std.f32.min(left_width, right_width) * 0.5
+            && vertical_gap <= std.f32.min(left_height, right_height) * 0.5)
+}
+
+pub fn merge_horizontal_segments(horizontals: [ (f32, f32, f32) ]) -> Vec<(f32, f32, f32)> {
+    let sorted: Vec<(f32, f32, f32)> = []
+    for r in horizontals { sorted.push(r) }
+    sorted.sort_by { left, right =>
+        if right.0 > left.0 { .Less }
+        else if right.0 < left.0 { .Greater }
+        else if left.1 < right.1 { .Less }
+        else if left.1 > right.1 { .Greater }
+        else { .Equal }
+    }
+    let y_groups: Vec<Vec<(f32, f32, f32)>> = []
+    for rule in sorted {
+        let placed = false
+        if y_groups.len() > 0 {
+            let last = y_groups.len() - 1
+            if y_groups[last].len() > 0 && std.f32.abs(y_groups[last][0].0 - rule.0) <= RULE_Y_TOLERANCE {
+                y_groups[last].push(rule)
+                placed = true
+            }
+        }
+        if !placed {
+            let group: Vec<(f32, f32, f32)> = []
+            group.push(rule)
+            y_groups.push(group)
+        }
+    }
+    let merged: Vec<(f32, f32, f32)> = []
+    for gi in 0..y_groups.len() {
+        let group = y_groups[gi]
+        group.sort_by { left, right => if left.1 < right.1 { .Less } else if left.1 > right.1 { .Greater } else { .Equal } }
+        let y_sum: f32 = 0.0
+        for rule in group { y_sum += rule.0 }
+        let y = y_sum / group.len().to_f32()
+        let current = (y, group[0].1, group[0].2)
+        for i in 1..group.len() {
+            let rule = group[i]
+            if rule.1 <= current.2 + RULE_JOIN_GAP {
+                if rule.2 > current.2 { current.2 = rule.2 }
+            } else {
+                merged.push(current)
+                current = (y, rule.1, rule.2)
+            }
+        }
+        merged.push(current)
+    }
+    merged.sort_by { left, right => if right.0 > left.0 { .Less } else if right.0 < left.0 { .Greater } else { .Equal } }
+    merged
+}
+
+pub fn group_rules_by_span(rules: [(f32, f32, f32)]) -> Vec<Vec<(f32, f32, f32)>> {
+    let groups: Vec<Vec<(f32, f32, f32)>> = []
+    for rule in rules {
+        let best_group: Option<u64> = .None
+        let best_error: f32 = 1.0e30
+        for gi in 0..groups.len() {
+            let first = groups[gi][0]
+            if std.f32.abs(first.1 - rule.1) <= RULE_SPAN_TOLERANCE && std.f32.abs(first.2 - rule.2) <= RULE_SPAN_TOLERANCE {
+                let err = std.f32.abs(first.1 - rule.1) + std.f32.abs(first.2 - rule.2)
+                if err < best_error { best_error = err; best_group = .Some(gi) }
+            }
+        }
+        if best_group is .Some(gi) {
+            groups[gi].push(rule)
+        } else {
+            let group: Vec<(f32, f32, f32)> = []
+            group.push(rule)
+            groups.push(group)
+        }
+    }
+    for gi in 0..groups.len() {
+        groups[gi].sort_by { left, right => if right.0 > left.0 { .Less } else if right.0 < left.0 { .Greater } else { .Equal } }
+    }
+    groups
+}
+
+pub fn numbered_table_caption(text: str) -> bool {
+    let lower = text.trim().lower()
+    if !lower.starts_with("table ") { return false }
+    let rest = lower[7..]
+    let words = rest.split_whitespace()
+    if words.len() == 0 { return false }
+    let token = words[0]
+    let digits = ""
+    for c in token.chars() {
+        if c >= 48u32 && c <= 57u32 { digits.push_char(c) }
+    }
+    if digits.len() == 0 { return false }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(digits)?) } catch { _ => .None }
+    parsed is .Some(_)
+}
+
+pub fn split_independent_rule_runs(rules: [(f32, f32, f32)], items: [TextItem], page: u32) -> Vec<Vec<(f32, f32, f32)>> {
+    if rules.len() == 0 { return [] }
+    let groups: Vec<Vec<(f32, f32, f32)>> = []
+    let current: Vec<(f32, f32, f32)> = []
+    current.push(rules[0])
+    for index in 0..(rules.len() - 1) {
+        let pair0 = rules[index]
+        let pair1 = rules[index + 1]
+        let y_min = std.f32.min(pair0.0, pair1.0)
+        let y_max = std.f32.max(pair0.0, pair1.0)
+        let has_caption = false
+        for item in items {
+            if item.page == page && item.y > y_min && item.y < y_max && numbered_table_caption(item.text) {
+                has_caption = true
+                break
+            }
+        }
+        let can_form_two_runs = index + 1 >= 2 && rules.len() - (index + 1) >= 2
+        let rule_gap = y_max - y_min
+        let has_empty_separator = false
+        if can_form_two_runs && rule_gap >= 36.0 {
+            let x_min = std.f32.min(pair0.1, pair1.1) - RULE_JOIN_GAP
+            let x_max = std.f32.max(pair0.2, pair1.2) + RULE_JOIN_GAP
+            let occupied_y: Vec<f32> = []
+            for item in items {
+                if item.page == page && is_text_layout_item(item) && item.text.trim().len() > 0
+                    && item.y > y_min && item.y < y_max
+                    && item.x + std.f32.max(item.width, 0.0) >= x_min && item.x <= x_max
+                {
+                    occupied_y.push(item.y)
+                }
+            }
+            occupied_y.push(y_min)
+            occupied_y.push(y_max)
+            occupied_y.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+            let deduped: Vec<f32> = []
+            for y in occupied_y {
+                if deduped.len() == 0 || std.f32.abs(deduped[deduped.len() - 1] - y) > TEXT_ROW_TOLERANCE {
+                    deduped.push(y)
+                }
+            }
+            let largest_empty_gap: f32 = 0.0
+            for i in 0..(deduped.len() - 1) {
+                let gap = deduped[i + 1] - deduped[i]
+                if gap > largest_empty_gap { largest_empty_gap = gap }
+            }
+            has_empty_separator = largest_empty_gap >= std.f32.max(36.0, rule_gap * 0.45)
+        }
+        if has_caption || has_empty_separator {
+            groups.push(current.clone())
+            current.clear()
+            current.push(pair1)
+        } else {
+            current.push(pair1)
+        }
+    }
+    groups.push(current.clone())
+    groups
+}
+
+pub fn collect_anchored_rows(items: [TextItem], rules: [(f32, f32, f32)], page: u32) -> Vec<(f32, Vec<u64>)> {
+    let y_top: f32 = std.f32.NEG_INFINITY
+    let y_bottom: f32 = std.f32.INFINITY
+    let x_min: f32 = std.f32.INFINITY
+    let x_max: f32 = std.f32.NEG_INFINITY
+    for rule in rules {
+        if rule.0 > y_top { y_top = rule.0 }
+        if rule.0 < y_bottom { y_bottom = rule.0 }
+        if rule.1 < x_min { x_min = rule.1 }
+        if rule.2 > x_max { x_max = rule.2 }
+    }
+    let selected: Vec<u64> = []
+    for idx in 0..items.len() {
+        let item = items[idx]
+        if item.page == page && is_text_layout_item(item) && item.text.trim().len() > 0
+            && item.y >= y_bottom - RULE_Y_TOLERANCE && item.y <= y_top + RULE_Y_TOLERANCE
+            && item.x + std.f32.max(item.width, 0.0) >= x_min - RULE_JOIN_GAP
+            && item.x <= x_max + RULE_JOIN_GAP
+        {
+            selected.push(idx)
+        }
+    }
+    selected.sort_by { left, right =>
+        if items[right].y > items[left].y { .Less }
+        else if items[right].y < items[left].y { .Greater }
+        else if items[left].x < items[right].x { .Less }
+        else if items[left].x > items[right].x { .Greater }
+        else { .Equal }
+    }
+    let rows: Vec<(f32, Vec<u64>)> = []
+    for index in selected {
+        let item = items[index]
+        let placed = false
+        if rows.len() > 0 {
+            let last = rows.len() - 1
+            if std.f32.abs(rows[last].0 - item.y) <= TEXT_ROW_TOLERANCE {
+                rows[last].1.push(index)
+                placed = true
+            }
+        }
+        if !placed {
+            let row: Vec<u64> = []
+            row.push(index)
+            rows.push((item.y, row))
+        }
+    }
+    for ri in 0..rows.len() {
+        rows[ri].1.sort_by { left, right => if items[left].x < items[right].x { .Less } else if items[left].x > items[right].x { .Greater } else { .Equal } }
+    }
+    rows
+}
+
+pub fn rules_are_uniform_grid(rules: [(f32, f32, f32)]) -> bool {
+    if rules.len() < 5 { return false }
+    let spacings: Vec<f32> = []
+    for i in 0..(rules.len() - 1) {
+        spacings.push(std.f32.abs(rules[i].0 - rules[i + 1].0))
+    }
+    let sum: f32 = 0.0
+    for s in spacings { sum += s }
+    let mean = sum / spacings.len().to_f32()
+    if mean <= 0.1 { return false }
+    let var_sum: f32 = 0.0
+    for s in spacings {
+        let d = s - mean
+        var_sum += d * d
+    }
+    let variance = var_sum / spacings.len().to_f32()
+    std.f32.sqrt(variance) / mean < 0.02
+}
+
+pub fn build_stacked_token_table(items: [TextItem], rows: [(f32, Vec<u64>)], rules: [(f32, f32, f32)]) -> Option<Table> {
+    if rules.len() != 3 || rows.len() < 5 { return .None }
+    for row in rows { if row.1.len() != 1 { return .None } }
+    let anchor_x = items[rows[0].1[0]].x
+    for row in rows {
+        if std.f32.abs(items[row.1[0]].x - anchor_x) > RULE_JOIN_GAP { return .None }
+    }
+    let body = rows[1..]
+    let token_rows: u64 = 0
+    for row in body {
+        let text = items[row.1[0]].text.trim()
+        if text.split_whitespace().len() == 1 {
+            let has_mark = false
+            for c in text.chars() { if c == 95u32 || c == 58u32 { has_mark = true; break } }
+            if has_mark { token_rows += 1 }
+        }
+    }
+    if token_rows * 4 < body.len() * 3 { return .None }
+    let header_item = items[rows[0].1[0]]
+    let header = cell_fragment(header_item, header_item.text.trim())
+    let value = ""
+    for row in body {
+        let it = items[row.1[0]]
+        let frag = cell_fragment(it, it.text.trim())
+        if value.len() > 0 { value.push(" ") }
+        value.push(frag)
+    }
+    let item_indices: Vec<u64> = []
+    for row in rows {
+        for idx in row.1 { item_indices.push(idx) }
+    }
+    item_indices.sort()
+    item_indices.dedup()
+    let x_min: f32 = std.f32.INFINITY
+    let x_max: f32 = std.f32.NEG_INFINITY
+    for rule in rules {
+        if rule.1 < x_min { x_min = rule.1 }
+        if rule.2 > x_max { x_max = rule.2 }
+    }
+    let split = x_min + (x_max - x_min) * 0.35
+    let columns: Vec<f32> = []
+    columns.push(x_min)
+    columns.push(split)
+    columns.push(x_max)
+    let table_rows: Vec<f32> = []
+    table_rows.push(rows[0].0)
+    let cell_row: Vec<str> = []
+    cell_row.push(header)
+    cell_row.push(value)
+    let cells: Vec<Vec<str>> = []
+    cells.push(cell_row)
+    .Some(Table.new(columns, table_rows, cells, item_indices))
+}
+
+pub fn build_text_anchor_table(items: [TextItem], rules: [(f32, f32, f32)], page: u32) -> Option<Table> {
+    if rules.len() < 2 || rules_are_uniform_grid(rules) { return .None }
+    let rows = collect_anchored_rows(items, rules, page)
+    if rows.len() < 2 { return .None }
+    let anchors: Vec<f32> = []
+    for idx in rows[0].1 {
+        let x = items[idx].x
+        if anchors.len() == 0 || std.f32.abs(x - anchors[anchors.len() - 1]) > RULE_JOIN_GAP {
+            anchors.push(x)
+        }
+    }
+    if anchors.len() == 1 { return build_stacked_token_table(items, rows, rules) }
+    if !(anchors.len() >= 2 && anchors.len() <= 25) || anchors[anchors.len() - 1] - anchors[0] < 30.0 { return .None }
+    let numeric_header_cells: u64 = 0
+    let header_has_alpha = false
+    for idx in rows[0].1 {
+        let text = items[idx].text.trim()
+        let has_digit = false
+        let has_alpha = false
+        for c in text.chars() {
+            if c >= 48u32 && c <= 57u32 { has_digit = true }
+            if std.text.is_alphabetic(c) { has_alpha = true }
+        }
+        if has_alpha { header_has_alpha = true }
+        if has_digit && !has_alpha { numeric_header_cells += 1 }
+    }
+    if !header_has_alpha || numeric_header_cells * 2 > rows[0].1.len() { return .None }
+    for ri in 1..rows.len() {
+        for idx in rows[ri].1 {
+            if items[idx].x < anchors[0] - RULE_JOIN_GAP { return .None }
+        }
+    }
+    if rules.len() == 2 {
+        let response_form = rows.len() >= 5 && anchors.len() <= 4
+        if response_form {
+            for ri in 1..rows.len() {
+                let row = rows[ri].1
+                if row.len() == 0 || row.len() >= anchors.len() { response_form = false; break }
+                for idx in row {
+                    let item = items[idx]
+                    if item.text.split_whitespace().len() > 4 || std.f32.abs(item.x - anchors[0]) > RULE_JOIN_GAP {
+                        response_form = false
+                        break
+                    }
+                }
+                if !response_form { break }
+            }
+        }
+        if !response_form { return .None }
+    } else if anchors.len() == 2 && (rules.len() < 5 || rows.len() > rules.len() + 2) {
+        return .None
+    }
+    if anchors.len() > 2 && rules.len() > 3 { return .None }
+    let x_min_rule: f32 = std.f32.INFINITY
+    let x_max_rule: f32 = std.f32.NEG_INFINITY
+    for rule in rules {
+        if rule.1 < x_min_rule { x_min_rule = rule.1 }
+        if rule.2 > x_max_rule { x_max_rule = rule.2 }
+    }
+    let x_min = std.f32.min(x_min_rule, anchors[0])
+    let x_max = std.f32.max(x_max_rule, anchors[anchors.len() - 1])
+    if x_max - x_min < 50.0 { return .None }
+    let columns: Vec<f32> = []
+    columns.push(x_min)
+    for i in 0..(anchors.len() - 1) { columns.push((anchors[i] + anchors[i + 1]) / 2.0) }
+    columns.push(x_max)
+    let cells: Vec<Vec<str>> = []
+    let last_items: Vec<Vec<Option<u64>>> = []
+    for _ in 0..rows.len() {
+        let row_cells: Vec<str> = []
+        let row_last: Vec<Option<u64>> = []
+        for _ in 0..anchors.len() { row_cells.push(""); row_last.push(.None) }
+        cells.push(row_cells)
+        last_items.push(row_last)
+    }
+    let item_indices: Vec<u64> = []
+    let wide_items: u64 = 0
+    let measured_items: u64 = 0
+    let row_baselines: Vec<f32> = []
+    for row in rows { row_baselines.push(row.0) }
+    for row_index in 0..rows.len() {
+        let row = rows[row_index].1
+        for item_index in row {
+            let item = items[item_index]
+            if crosses_other_rows(item, row_baselines, .Some(row_index)) { continue }
+            let column = nearest_anchor_column(item, anchors) ?? return .None
+            let column_width = columns[column + 1] - columns[column]
+            if column_width > 0.0 {
+                measured_items += 1
+                if std.f32.max(item.width, 0.0) > column_width * 0.72 { wide_items += 1 }
+            }
+            push_cell_item(mut cells[row_index][column], mut last_items[row_index][column], items, item_index, item.text.trim())
+            item_indices.push(item_index)
+        }
+    }
+    item_indices.sort()
+    item_indices.dedup()
+    let occupied_rows: u64 = 0
+    for row in cells {
+        let any = false
+        for c in row { if c.len() > 0 { any = true; break } }
+        if any { occupied_rows += 1 }
+    }
+    let occupied_columns: u64 = 0
+    for col in 0..anchors.len() {
+        let any = false
+        for row in cells { if row[col].len() > 0 { any = true; break } }
+        if any { occupied_columns += 1 }
+    }
+    if occupied_rows < 2 || occupied_columns < 2 { return .None }
+    let body_cells: Vec<str> = []
+    for ri in 1..cells.len() {
+        for c in cells[ri] { if c.len() > 0 { body_cells.push(c.clone()) } }
+    }
+    let prose_like_body_cells: u64 = 0
+    for cell in body_cells {
+        let alpha_words: u64 = 0
+        for word in cell.split_whitespace() {
+            for ch in word.chars() { if std.text.is_alphabetic(ch) { alpha_words += 1; break } }
+        }
+        if alpha_words >= 3 && std.text.char_count(cell) >= 12 { prose_like_body_cells += 1 }
+    }
+    let sustained_sparse_prose = rules.len() <= 4 && rows.len() > rules.len() * 2 + 2
+        && body_cells.len() > 0 && prose_like_body_cells * 2 >= body_cells.len()
+    if sustained_sparse_prose || (anchors.len() >= 3 && rows.len() >= 4 && measured_items > 0 && wide_items * 3 >= measured_items) {
+        return .None
+    }
+    let nonempty_cells: Vec<str> = []
+    for row in cells {
+        for c in row { if c.len() > 0 { nonempty_cells.push(c.clone()) } }
+    }
+    let long_cells: u64 = 0
+    let any_huge = false
+    for cell in nonempty_cells {
+        let n = std.text.char_count(cell)
+        if n > 100 { long_cells += 1 }
+        if n > 240 { any_huge = true }
+    }
+    if any_huge || (long_cells >= 2 && long_cells * 5 >= nonempty_cells.len()) { return .None }
+    let table_rows: Vec<f32> = []
+    for row in rows { table_rows.push(row.0) }
+    .Some(Table.new(columns, table_rows, cells, item_indices))
+}
+
+pub fn detect_text_anchor_rule_tables(items: [TextItem], horizontals: [(f32, f32, f32)], verticals: [(f32, f32, f32)], path_lines: [PdfLine], page: u32) -> Vec<TextAnchorTable> {
+    let logical_rules = merge_horizontal_segments(horizontals)
+    let tables: Vec<TextAnchorTable> = []
+    let span_groups = group_rules_by_span(logical_rules)
+    for span_group in span_groups {
+        let rule_runs = split_independent_rule_runs(span_group, items, page)
+        for rules in rule_runs {
+            let y_top: f32 = std.f32.NEG_INFINITY
+            let y_bottom: f32 = std.f32.INFINITY
+            let x_left: f32 = std.f32.INFINITY
+            let x_right: f32 = std.f32.NEG_INFINITY
+            for rule in rules {
+                if rule.0 > y_top { y_top = rule.0 }
+                if rule.0 < y_bottom { y_bottom = rule.0 }
+                if rule.1 < x_left { x_left = rule.1 }
+                if rule.2 > x_right { x_right = rule.2 }
+            }
+            let dense_path_count: u64 = 0
+            for line in path_lines {
+                if line.page == page
+                    && std.f32.max(line.x1, line.x2) >= x_left - RULE_JOIN_GAP
+                    && std.f32.min(line.x1, line.x2) <= x_right + RULE_JOIN_GAP
+                    && std.f32.max(line.y1, line.y2) >= y_bottom - RULE_Y_TOLERANCE
+                    && std.f32.min(line.y1, line.y2) <= y_top + RULE_Y_TOLERANCE
+                {
+                    dense_path_count += 1
+                    if dense_path_count >= 200 { break }
+                }
+            }
+            if dense_path_count >= 200 { continue }
+            let band_verticals: Vec<(f32, f32, f32)> = []
+            for v in verticals {
+                if v.0 >= x_left - RULE_JOIN_GAP && v.0 <= x_right + RULE_JOIN_GAP
+                    && v.2 >= y_bottom - RULE_Y_TOLERANCE && v.1 <= y_top + RULE_Y_TOLERANCE
+                {
+                    band_verticals.push(v)
+                }
+            }
+            let spanning_xs: Vec<f32> = []
+            let band_xs: Vec<f32> = []
+            for v in band_verticals {
+                band_xs.push(v.0)
+                if v.1 <= y_bottom + RULE_Y_TOLERANCE && v.2 >= y_top - RULE_Y_TOLERANCE {
+                    spanning_xs.push(v.0)
+                }
+            }
+            if snap_edges(spanning_xs, 3.0).len() >= 3 || snap_edges(band_xs, 3.0).len() >= 6 { continue }
+            if build_text_anchor_table(items, rules, page) is .Some(table) {
+                tables.push(TextAnchorTable { table, x_left, x_right, y_bottom, y_top })
+            }
+        }
+    }
+    tables.sort_by { left, right =>
+        let ly = if left.table.rows.len() > 0 { left.table.rows[0] } else { 0.0 }
+        let ry = if right.table.rows.len() > 0 { right.table.rows[0] } else { 0.0 }
+        if ry > ly { .Less } else if ry < ly { .Greater } else { .Equal }
+    }
+    tables
+}
+
+pub fn line_overlaps_text_anchor_band(line: PdfLine, table: TextAnchorTable) -> bool {
+    let line_x_min = std.f32.min(line.x1, line.x2)
+    let line_x_max = std.f32.max(line.x1, line.x2)
+    let line_y_min = std.f32.min(line.y1, line.y2)
+    let line_y_max = std.f32.max(line.y1, line.y2)
+    line_x_max >= table.x_left - RULE_JOIN_GAP && line_x_min <= table.x_right + RULE_JOIN_GAP
+        && line_y_max >= table.y_bottom - RULE_Y_TOLERANCE && line_y_min <= table.y_top + RULE_Y_TOLERANCE
+}
+
+pub fn combine_non_overlapping_tables(primary: Vec<Table>, secondary: Vec<Table>) -> Vec<Table> {
+    let claimed_items: Vec<u64> = []
+    let out: Vec<Table> = []
+    for table in primary {
+        for idx in table.item_indices { claimed_items.push(idx) }
+        out.push(table.clone())
+    }
+    for table in secondary {
+        let ok = true
+        for idx in table.item_indices {
+            if tables_contains_u64(claimed_items, idx) { ok = false; break }
+        }
+        if ok { out.push(table.clone()) }
+    }
+    out.sort_by { left, right =>
+        let ly = if left.rows.len() > 0 { left.rows[0] } else { 0.0 }
+        let ry = if right.rows.len() > 0 { right.rows[0] } else { 0.0 }
+        if ry > ly { .Less } else if ry < ly { .Greater } else { .Equal }
+    }
+    out
+}
+
+pub fn logical_row_anchors(items: [TextItem], row: [u64]) -> Vec<f32> {
+    let spans: Vec<(f32, f32)> = []
+    for idx in row {
+        let item = items[idx]
+        spans.push((item.x, item.x + std.f32.max(item.width, 0.0)))
+    }
+    spans.sort_by { left, right => if left.0 < right.0 { .Less } else if left.0 > right.0 { .Greater } else { .Equal } }
+    let anchors: Vec<f32> = []
+    let current_right: f32 = std.f32.NEG_INFINITY
+    for span in spans {
+        if anchors.len() == 0 || span.0 > current_right + RULE_JOIN_GAP {
+            anchors.push(span.0)
+            current_right = span.1
+        } else {
+            if span.1 > current_right { current_right = span.1 }
+        }
+    }
+    anchors
+}
+
+pub fn nearest_anchor_column(item: TextItem, anchors: [f32]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_dist: f32 = 1.0e30
+    for i in 0..anchors.len() {
+        let d = std.f32.abs(anchors[i] - item.x)
+        if d < best_dist { best_dist = d; best = .Some(i) }
+    }
+    best
+}
+
+pub fn matched_anchor_column_count(items: [TextItem], row: [u64], anchors: [f32]) -> u64 {
+    let seen: Vec<u64> = []
+    for idx in row {
+        if nearest_anchor_column(items[idx], anchors) is .Some(col) {
+            if !tables_contains_u64(seen, col) { seen.push(col) }
+        }
+    }
+    seen.len()
+}
+
+pub fn build_dense_row_anchor_table(items: [TextItem], horizontals: [(f32, f32, f32)], verticals: [(f32, f32, f32)], page: u32) -> Option<Table> {
+    let rules = merge_horizontal_segments(horizontals)
+    if rules.len() < 4 || rules_are_uniform_grid(rules) { return .None }
+    let distinct_rule_ys: Vec<f32> = []
+    for rule in rules { distinct_rule_ys.push(rule.0) }
+    distinct_rule_ys.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    let dedup_ys: Vec<f32> = []
+    for y in distinct_rule_ys {
+        if dedup_ys.len() == 0 || std.f32.abs(dedup_ys[dedup_ys.len() - 1] - y) > RULE_Y_TOLERANCE {
+            dedup_ys.push(y)
+        }
+    }
+    let rule_gaps: Vec<f32> = []
+    for i in 0..(dedup_ys.len() - 1) { rule_gaps.push(dedup_ys[i] - dedup_ys[i + 1]) }
+    rule_gaps.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    if rule_gaps.len() > 0 {
+        let median_gap = rule_gaps[rule_gaps.len() / 2]
+        if median_gap > 0.0 && rule_gaps[rule_gaps.len() - 1] > median_gap * 2.5 { return .None }
+    }
+    let has_uniform_run = false
+    if dedup_ys.len() >= 4 {
+        for i in 0..(dedup_ys.len() - 3) {
+            let s0 = dedup_ys[i] - dedup_ys[i + 1]
+            let s1 = dedup_ys[i + 1] - dedup_ys[i + 2]
+            let s2 = dedup_ys[i + 2] - dedup_ys[i + 3]
+            let mean = (s0 + s1 + s2) / 3.0
+            if mean > 0.1 {
+                let d0 = s0 - mean
+                let d1 = s1 - mean
+                let d2 = s2 - mean
+                let variance = (d0 * d0 + d1 * d1 + d2 * d2) / 3.0
+                if std.f32.sqrt(variance) / mean < 0.02 { has_uniform_run = true; break }
+            }
+        }
+    }
+    if has_uniform_run { return .None }
+    let x_min: f32 = std.f32.INFINITY
+    let x_max: f32 = std.f32.NEG_INFINITY
+    for rule in rules {
+        if rule.1 < x_min { x_min = rule.1 }
+        if rule.2 > x_max { x_max = rule.2 }
+    }
+    let table_width = x_max - x_min
+    if table_width < 100.0 { return .None }
+    if dedup_ys.len() == 0 { return .None }
+    let y_top = dedup_ys[0]
+    let y_bottom = dedup_ys[dedup_ys.len() - 1]
+    let band_vertical_xs: Vec<f32> = []
+    for v in verticals {
+        if v.0 >= x_min - RULE_JOIN_GAP && v.0 <= x_max + RULE_JOIN_GAP
+            && v.2 >= y_bottom - RULE_Y_TOLERANCE && v.1 <= y_top + RULE_Y_TOLERANCE
+        {
+            band_vertical_xs.push(v.0)
+        }
+    }
+    if snap_edges(band_vertical_xs, 3.0).len() >= 2 { return .None }
+    let spanning_rules: u64 = 0
+    for rule in rules { if rule.2 - rule.1 >= table_width * 0.8 { spanning_rules += 1 } }
+    if spanning_rules < 2 { return .None }
+    let rows = collect_anchored_rows(items, rules, page)
+    if rows.len() < 3 || rows.len() > 30 { return .None }
+    if rows.len() > dedup_ys.len() * 2 + 2 { return .None }
+    let anchors: Vec<f32> = []
+    for row in rows {
+        let a = logical_row_anchors(items, row.1)
+        if a.len() > anchors.len() {
+            anchors.clear()
+            for x in a { anchors.push(x) }
+        }
+    }
+    if anchors.len() < 4 || anchors.len() > 25 || anchors[anchors.len() - 1] - anchors[0] < table_width * 0.6 { return .None }
+    let dense_threshold = (anchors.len() * 3 + 3) / 4
+    let dense_rows: u64 = 0
+    for row in rows {
+        if matched_anchor_column_count(items, row.1, anchors) >= dense_threshold { dense_rows += 1 }
+    }
+    if dense_rows < 2 { return .None }
+    let columns: Vec<f32> = []
+    columns.push(std.f32.min(x_min, anchors[0]))
+    for i in 0..(anchors.len() - 1) { columns.push((anchors[i] + anchors[i + 1]) / 2.0) }
+    columns.push(std.f32.max(x_max, anchors[anchors.len() - 1]))
+    let cells: Vec<Vec<str>> = []
+    let last_items: Vec<Vec<Option<u64>>> = []
+    for _ in 0..rows.len() {
+        let row_cells: Vec<str> = []
+        let row_last: Vec<Option<u64>> = []
+        for _ in 0..anchors.len() { row_cells.push(""); row_last.push(.None) }
+        cells.push(row_cells)
+        last_items.push(row_last)
+    }
+    let item_indices: Vec<u64> = []
+    let row_baselines: Vec<f32> = []
+    for row in rows { row_baselines.push(row.0) }
+    for row_index in 0..rows.len() {
+        let row = rows[row_index].1
+        for item_index in row {
+            let item = items[item_index]
+            if crosses_other_rows(item, row_baselines, .Some(row_index)) { continue }
+            let column = nearest_anchor_column(item, anchors) ?? return .None
+            push_cell_item(mut cells[row_index][column], mut last_items[row_index][column], items, item_index, item.text.trim())
+            item_indices.push(item_index)
+        }
+    }
+    item_indices.sort()
+    item_indices.dedup()
+    let numeric_cells: u64 = 0
+    let nonempty_body_cells: u64 = 0
+    for ri in 1..cells.len() {
+        for cell in cells[ri] {
+            if cell.len() > 0 {
+                nonempty_body_cells += 1
+                for c in cell.chars() {
+                    if c >= 48u32 && c <= 57u32 { numeric_cells += 1; break }
+                }
+            }
+        }
+    }
+    let min_numeric = if anchors.len() < 3 { anchors.len() } else { 3 }
+    if numeric_cells < min_numeric || numeric_cells * 4 < if nonempty_body_cells > 1u64 { nonempty_body_cells } else { 1u64 } { return .None }
+    let table_rows: Vec<f32> = []
+    for row in rows { table_rows.push(row.0) }
+    .Some(Table.new(columns, table_rows, cells, item_indices))
+}
+
+pub fn tables_contains_rule(rules: [(f32, f32, f32)], rule: (f32, f32, f32)) -> bool {
+    for r in rules {
+        if r.0 == rule.0 && r.1 == rule.1 && r.2 == rule.2 { return true }
+    }
+    false
+}
+
+pub fn build_open_edge_grid_table_for_rules(items: [TextItem], logical_rules: [(f32, f32, f32)], rules: [(f32, f32, f32)], verticals: [(f32, f32, f32)], page: u32) -> Option<Table> {
+    let x_min: f32 = std.f32.INFINITY
+    let x_max: f32 = std.f32.NEG_INFINITY
+    let y_top: f32 = std.f32.NEG_INFINITY
+    let y_bottom: f32 = std.f32.INFINITY
+    for rule in rules {
+        if rule.1 < x_min { x_min = rule.1 }
+        if rule.2 > x_max { x_max = rule.2 }
+        if rule.0 > y_top { y_top = rule.0 }
+        if rule.0 < y_bottom { y_bottom = rule.0 }
+    }
+    let width = x_max - x_min
+    let height = y_top - y_bottom
+    if width < 100.0 || height < 20.0 { return .None }
+    let scoped_vertical_xs: Vec<f32> = []
+    for v in verticals {
+        if v.0 > x_min + RULE_JOIN_GAP && v.0 < x_max - RULE_JOIN_GAP
+            && v.1 <= y_bottom + RULE_Y_TOLERANCE && v.2 >= y_top - RULE_Y_TOLERANCE
+            && v.2 - v.1 >= height * 0.8
+        {
+            scoped_vertical_xs.push(v.0)
+        }
+    }
+    let interior_edges = snap_edges(scoped_vertical_xs, 3.0)
+    if interior_edges.len() < 1 || interior_edges.len() > 24 { return .None }
+    let col_edges: Vec<f32> = []
+    col_edges.push(x_min)
+    for x in interior_edges { col_edges.push(x) }
+    col_edges.push(x_max)
+    let row_y_values: Vec<f32> = []
+    for rule in rules { row_y_values.push(rule.0) }
+    let row_edges = snap_edges(row_y_values, 3.0)
+    row_edges.sort_by { left, right => if right > left { .Less } else if right < left { .Greater } else { .Equal } }
+    if row_edges.len() < 3 { return .None }
+    let (body_cells, item_indices) = assign_items_to_grid(items, col_edges, row_edges, page)
+    let column_count = col_edges.len() - 1
+    let occupied_body_rows: u64 = 0
+    for row in body_cells {
+        let any = false
+        for cell in row { if cell.len() > 0 { any = true; break } }
+        if any { occupied_body_rows += 1 }
+    }
+    let occupied_body_columns: u64 = 0
+    for col in 0..column_count {
+        let any = false
+        for row in body_cells { if row[col].len() > 0 { any = true; break } }
+        if any { occupied_body_columns += 1 }
+    }
+    if occupied_body_rows < 2 || occupied_body_columns != column_count { return .None }
+    let header_band: Vec<(f32, f32, f32)> = []
+    header_band.push((y_top + 30.0, x_min, x_max))
+    header_band.push((y_top + RULE_Y_TOLERANCE, x_min, x_max))
+    let header_rows = collect_anchored_rows(items, header_band, page)
+    if header_rows.len() == 0 { return .None }
+    let header_y = header_rows[0].0
+    let header_cells: Vec<str> = []
+    let header_last: Vec<Option<u64>> = []
+    for _ in 0..column_count { header_cells.push(""); header_last.push(.None) }
+    let header_indices: Vec<u64> = []
+    for header_row in header_rows {
+        for item_index in header_row.1 {
+            let item = items[item_index]
+            let center_x = item.x + item.width / 2.0
+            let column: Option<u64> = .None
+            for index in 0..column_count {
+                if center_x >= col_edges[index] && center_x <= col_edges[index + 1] { column = .Some(index); break }
+            }
+            if column is .None { return .None }
+            let ci = column ?? 0
+            push_cell_item(mut header_cells[ci], mut header_last[ci], items, item_index, item.text.trim())
+            header_indices.push(item_index)
+        }
+    }
+    let mixed_rule_span_in_band = false
+    for rule in logical_rules {
+        if rule.0 >= y_bottom - RULE_Y_TOLERANCE && rule.0 <= y_top + RULE_Y_TOLERANCE
+            && rule.2 >= x_min - RULE_JOIN_GAP && rule.1 <= x_max + RULE_JOIN_GAP
+            && !tables_contains_rule(rules, rule)
+        {
+            mixed_rule_span_in_band = true
+            break
+        }
+    }
+    let header_tail_empty = false
+    for ci in 1..header_cells.len() { if header_cells[ci].len() == 0 { header_tail_empty = true; break } }
+    if header_tail_empty || (header_cells[0].len() > 0 && mixed_rule_span_in_band) { return .None }
+    let cells: Vec<Vec<str>> = []
+    cells.push(header_cells)
+    for row in body_cells { cells.push(row.clone()) }
+    let all_indices = item_indices
+    for idx in header_indices { all_indices.push(idx) }
+    all_indices.sort()
+    all_indices.dedup()
+    let rows: Vec<f32> = []
+    rows.push(header_y)
+    for i in 0..(row_edges.len() - 1) { rows.push(row_edges[i]) }
+    .Some(Table.new(col_edges, rows, cells, all_indices))
+}
+
+pub fn build_open_edge_grid_tables(items: [TextItem], horizontals: [(f32, f32, f32)], verticals: [(f32, f32, f32)], page: u32) -> Vec<Table> {
+    let logical_rules = merge_horizontal_segments(horizontals)
+    let tables: Vec<Table> = []
+    let span_groups = group_rules_by_span(logical_rules)
+    for span_group in span_groups {
+        let rule_runs = split_independent_rule_runs(span_group, items, page)
+        for rules in rule_runs {
+            if rules.len() < 3 { continue }
+            if build_open_edge_grid_table_for_rules(items, logical_rules, rules, verticals, page) is .Some(table) {
+                tables.push(table)
+            }
+        }
+    }
+    tables
+}
+
+pub fn table_evidence_score(table: Table) -> u64 {
+    let filled_cells: u64 = 0
+    let occupied_rows: u64 = 0
+    for row in table.cells {
+        let any = false
+        for cell in row {
+            if cell.len() > 0 { filled_cells += 1; any = true }
+        }
+        if any { occupied_rows += 1 }
+    }
+    let column_count = if table.cells.len() > 0 { table.cells[0].len() } else { 0 }
+    let occupied_columns: u64 = 0
+    for col in 0..column_count {
+        let any = false
+        for row in table.cells {
+            if col < row.len() && row[col].len() > 0 { any = true; break }
+        }
+        if any { occupied_columns += 1 }
+    }
+    let empty_cells = table.cells.len() * column_count - filled_cells
+    let positive = table.item_indices.len() * 100 + filled_cells * 25 + occupied_columns * 60 + occupied_rows * 20
+    let penalty = empty_cells * 4
+    if positive > penalty { positive - penalty } else { 0 }
+}
+
+pub fn select_non_overlapping_hypotheses(candidates: Vec<Table>) -> Vec<Table> {
+    let sorted = candidates.clone()
+    sorted.sort_by { left, right =>
+        let ls = table_evidence_score(left)
+        let rs = table_evidence_score(right)
+        if rs > ls { .Less }
+        else if rs < ls { .Greater }
+        else if right.item_indices.len() > left.item_indices.len() { .Less }
+        else if right.item_indices.len() < left.item_indices.len() { .Greater }
+        else { .Equal }
+    }
+    let selected: Vec<Table> = []
+    let claimed_items: Vec<u64> = []
+    for table in candidates {
+        let overlaps = false
+        for idx in table.item_indices {
+            if tables_contains_u64(claimed_items, idx) { overlaps = true; break }
+        }
+        if overlaps { continue }
+        for idx in table.item_indices { claimed_items.push(idx) }
+        selected.push(table.clone())
+    }
+    selected.sort_by { left, right =>
+        let ly = if left.rows.len() > 0 { left.rows[0] } else { 0.0 }
+        let ry = if right.rows.len() > 0 { right.rows[0] } else { 0.0 }
+        if ry > ly { .Less } else if ry < ly { .Greater } else { .Equal }
+    }
+    selected
+}
+
+pub fn tables_share_items(left: Table, right: Table) -> bool {
+    for idx in left.item_indices {
+        if tables_contains_u64(right.item_indices, idx) { return true }
+    }
+    false
+}
+
+pub fn overlaps_multiple_tables(candidate: Table, tables: [Table]) -> bool {
+    let count: u64 = 0
+    for table in tables {
+        if tables_share_items(candidate, table) {
+            count += 1
+            if count > 1 { return true }
+        }
+    }
+    false
+}
+
+pub fn select_table_hypothesis(legacy: Vec<Table>, alternatives: Vec<Table>, page: u32) -> Vec<Table> {
+    if alternatives.len() == 0 { return legacy.clone() }
+    if legacy.len() == 0 { return select_non_overlapping_hypotheses(alternatives) }
+    let candidates = legacy.clone()
+    for alt in alternatives { candidates.push(alt.clone()) }
+    select_non_overlapping_hypotheses(candidates)
+}
+
+pub fn derive_columns_from_horizontal_segments(horizontals: [(f32, f32, f32)]) -> Option<Vec<f32>> {
+    if horizontals.len() < 3 { return .None }
+    let endpoints: Vec<f32> = []
+    for h in horizontals { endpoints.push(h.1); endpoints.push(h.2) }
+    let clusters = snap_edges(endpoints, 5.0)
+    if clusters.len() < 3 { return .None }
+    let unique_rows: Vec<i32> = []
+    for h in horizontals {
+        let key = std.f32.round(h.0 * 10.0).to_i32()
+        if !unique_rows.contains(key) { unique_rows.push(key) }
+    }
+    if unique_rows.len() < 2 { return .None }
+    let min_rows = (unique_rows.len() + 1) / 2
+    let qualifying: Vec<f32> = []
+    for cluster_x in clusters {
+        let rows_touched: Vec<i32> = []
+        for h in horizontals {
+            if std.f32.abs(h.1 - cluster_x) < 5.0 || std.f32.abs(h.2 - cluster_x) < 5.0 {
+                let key = std.f32.round(h.0 * 10.0).to_i32()
+                if !rows_touched.contains(key) { rows_touched.push(key) }
+            }
+        }
+        if rows_touched.len() >= min_rows { qualifying.push(cluster_x) }
+    }
+    if qualifying.len() < 3 { return .None }
+    .Some(qualifying)
+}
+
+pub fn build_independent_segment_grid_tables(items: [TextItem], horizontals: [(f32, f32, f32)], page: u32) -> Vec<Table> {
+    let logical_rules = merge_horizontal_segments(horizontals)
+    let rule_runs: Vec<Vec<(f32, f32, f32)>> = []
+    let span_groups = group_rules_by_span(logical_rules)
+    for span_group in span_groups {
+        let runs = split_independent_rule_runs(span_group, items, page)
+        for rules in runs {
+            if rules.len() >= 3 { rule_runs.push(rules.clone()) }
+        }
+    }
+    if rule_runs.len() < 2 { return [] }
+    let scopes: Vec<(f32, f32, f32, f32)> = []
+    for rules in rule_runs {
+        let x_left: f32 = std.f32.INFINITY
+        let y_bottom: f32 = std.f32.INFINITY
+        let x_right: f32 = std.f32.NEG_INFINITY
+        let y_top: f32 = std.f32.NEG_INFINITY
+        for rule in rules {
+            if rule.1 < x_left { x_left = rule.1 }
+            if rule.0 < y_bottom { y_bottom = rule.0 }
+            if rule.2 > x_right { x_right = rule.2 }
+            if rule.0 > y_top { y_top = rule.0 }
+        }
+        scopes.push((x_left, y_bottom, x_right, y_top))
+    }
+    let use_scoped_density = true
+    for i in 0..scopes.len() {
+        for j in (i + 1)..scopes.len() {
+            let left = scopes[i]
+            let right = scopes[j]
+            if std.f32.min(left.3, right.3) - std.f32.max(left.1, right.1) > RULE_Y_TOLERANCE {
+                use_scoped_density = false
+                break
+            }
+        }
+        if !use_scoped_density { break }
+    }
+    let tables: Vec<Table> = []
+    for ri in 0..rule_runs.len() {
+        let rules = rule_runs[ri]
+        let scope = scopes[ri]
+        let x_left = scope.0
+        let y_bottom = scope.1
+        let x_right = scope.2
+        let y_top = scope.3
+        let scoped_lines: Vec<PdfLine> = []
+        for h in horizontals {
+            if h.0 >= y_bottom - RULE_Y_TOLERANCE && h.0 <= y_top + RULE_Y_TOLERANCE
+                && h.1 >= x_left - RULE_JOIN_GAP && h.2 <= x_right + RULE_JOIN_GAP
+            {
+                scoped_lines.push(PdfLine { x1: h.1, y1: h.0, x2: h.2, y2: h.0, page })
+            }
+        }
+        let detected = if use_scoped_density {
+            detect_segment_grid_in_scope(items, scoped_lines, page, scope)
+        } else {
+            detect_tables_from_lines_inner(items, scoped_lines, page, false, false)
+        }
+        for table in detected {
+            let refined = refine_segment_grid_text_rows(items, rules, page, table)
+            if refined is .Some(t) { tables.push(t.clone()) } else { tables.push(table.clone()) }
+        }
+    }
+    let selected = select_non_overlapping_hypotheses(tables)
+    if selected.len() < 2 { return [] }
+    selected
+}
+
+pub fn detect_segment_grid_in_scope(items: [TextItem], lines: [PdfLine], page: u32, scope: (f32, f32, f32, f32)) -> Vec<Table> {
+    let x_left = scope.0
+    let y_bottom = scope.1
+    let x_right = scope.2
+    let y_top = scope.3
+    let scoped_indices: Vec<u64> = []
+    for idx in 0..items.len() {
+        let item = items[idx]
+        let center_x = item.x + std.f32.max(item.width, 0.0) / 2.0
+        if item.page == page && center_x >= x_left - RULE_JOIN_GAP && center_x <= x_right + RULE_JOIN_GAP
+            && item.y >= y_bottom - RULE_Y_TOLERANCE && item.y <= y_top + RULE_Y_TOLERANCE
+        {
+            scoped_indices.push(idx)
+        }
+    }
+    let scoped_items: Vec<TextItem> = []
+    for idx in scoped_indices { scoped_items.push(items[idx].clone()) }
+    let tables = detect_tables_from_lines_inner(scoped_items, lines, page, false, false)
+    for ti in 0..tables.len() {
+        for k in 0..tables[ti].item_indices.len() {
+            let local = tables[ti].item_indices[k]
+            tables[ti].item_indices[k] = scoped_indices[local]
+        }
+    }
+    tables
+}
+
+pub fn refine_segment_grid_text_rows(items: [TextItem], rules: [(f32, f32, f32)], page: u32, table: Table) -> Option<Table> {
+    let column_count = table.columns.len() - 1
+    if column_count < 2 { return .None }
+    let anchored_rows = collect_anchored_rows(items, rules, page)
+    if anchored_rows.len() <= table.cells.len() || anchored_rows.len() > 80 { return .None }
+    let cell_items: Vec<Vec<Vec<u64>>> = []
+    for _ in 0..anchored_rows.len() {
+        let row: Vec<Vec<u64>> = []
+        for _ in 0..column_count { row.push([]) }
+        cell_items.push(row)
+    }
+    let item_indices: Vec<u64> = []
+    for row_index in 0..anchored_rows.len() {
+        let row_items = anchored_rows[row_index].1
+        for item_index in row_items {
+            let item = items[item_index]
+            let center_x = item.x + std.f32.max(item.width, 0.0) / 2.0
+            let column: Option<u64> = .None
+            for index in 0..column_count {
+                if center_x >= table.columns[index] - RULE_Y_TOLERANCE && center_x <= table.columns[index + 1] + RULE_Y_TOLERANCE {
+                    column = .Some(index); break
+                }
+            }
+            if column is .Some(ci) {
+                cell_items[row_index][ci].push(item_index)
+                item_indices.push(item_index)
+            }
+        }
+    }
+    let cells: Vec<Vec<str>> = []
+    for ri in 0..cell_items.len() {
+        let row_cells: Vec<str> = []
+        for ci in 0..column_count {
+            let col_items = cell_items[ri][ci].clone()
+            let rtl = is_rtl_text_indices(items, col_items)
+            if rtl {
+                sort_rtl_cell_items(items, mut col_items)
+            } else {
+                col_items.sort_by { left, right => if items[left].x < items[right].x { .Less } else if items[left].x > items[right].x { .Greater } else { .Equal } }
+            }
+            row_cells.push(join_cell_items(items, col_items))
+        }
+        cells.push(row_cells)
+    }
+    let min_dense_columns = if (column_count + 1) / 2 > 2 { (column_count + 1) / 2 } else { 2 }
+    let dense_rows: u64 = 0
+    for row in cells {
+        let n: u64 = 0
+        for cell in row { if cell.len() > 0 { n += 1 } }
+        if n >= min_dense_columns { dense_rows += 1 }
+    }
+    if dense_rows < 3 || dense_rows * 2 < cells.len() { return .None }
+    item_indices.sort()
+    item_indices.dedup()
+    let table_rows: Vec<f32> = []
+    for row in anchored_rows { table_rows.push(row.0) }
+    .Some(Table.new(table.columns.clone(), table_rows, cells, item_indices))
+}
+
+pub fn detect_dense_line_chart_regions(lines: [PdfLine], rects: [PdfRect], page: u32) -> Vec<(f32, f32, f32, f32)> {
+    let angle_tolerance = 0.035
+    let min_grid_line_length = 40.0
+    let extent_tolerance = 6.0
+    let verticals: Vec<(f32, f32, f32)> = []
+    let horizontals: Vec<(f32, f32, f32)> = []
+    for line in lines {
+        if line.page != page { continue }
+        let dx = std.f32.abs(line.x2 - line.x1)
+        let dy = std.f32.abs(line.y2 - line.y1)
+        let length = std.f32.hypot(dx, dy)
+        if length < min_grid_line_length { continue }
+        if dy > 0.01 && dx / dy <= angle_tolerance {
+            verticals.push(((line.x1 + line.x2) / 2.0, std.f32.min(line.y1, line.y2), std.f32.max(line.y1, line.y2)))
+        } else if dx > 0.01 && dy / dx <= angle_tolerance {
+            horizontals.push(((line.y1 + line.y2) / 2.0, std.f32.min(line.x1, line.x2), std.f32.max(line.x1, line.x2)))
+        }
+    }
+    if verticals.len() < DENSE_CHART_MIN_VERTICAL_EDGES || horizontals.len() < 3 { return [] }
+    let extent_buckets: Vec<((i32, i32), Vec<(f32, f32, f32)>)> = []
+    for v in verticals {
+        let key = (std.f32.round(v.1 / extent_tolerance).to_i32(), std.f32.round(v.2 / extent_tolerance).to_i32())
+        let found = false
+        for bi in 0..extent_buckets.len() {
+            if extent_buckets[bi].0 == key {
+                extent_buckets[bi].1.push(v)
+                found = true
+                break
+            }
+        }
+        if !found {
+            let bucket: Vec<(f32, f32, f32)> = []
+            bucket.push(v)
+            extent_buckets.push((key, bucket))
+        }
+    }
+    let grid_regions: Vec<(f32, f32, f32, f32)> = []
+    let bucket_keys: Vec<(i32, i32)> = []
+    for b in extent_buckets { bucket_keys.push(b.0) }
+    for key in bucket_keys {
+        let anchor_family: Vec<(f32, f32, f32)> = []
+        for b in extent_buckets {
+            if b.0 == key {
+                for v in b.1 { anchor_family.push(v) }
+                break
+            }
+        }
+        let anchor_bottom: f32 = 0.0
+        let anchor_top: f32 = 0.0
+        for v in anchor_family {
+            anchor_bottom += v.1
+            anchor_top += v.2
+        }
+        anchor_bottom /= anchor_family.len().to_f32()
+        anchor_top /= anchor_family.len().to_f32()
+        let family: Vec<(f32, f32, f32)> = []
+        let offsets: [i32] = [-1, 0, 1]
+        for bo in 0..3 {
+            for to in 0..3 {
+                let bottom_offset = offsets[bo]
+                let top_offset = offsets[to]
+                let want = (key.0 + bottom_offset, key.1 + top_offset)
+                for b in extent_buckets {
+                    if b.0 == want {
+                        for v in b.1 {
+                            if std.f32.abs(v.1 - anchor_bottom) <= extent_tolerance && std.f32.abs(v.2 - anchor_top) <= extent_tolerance {
+                                family.push(v)
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        let family_xs: Vec<f32> = []
+        for v in family { family_xs.push(v.0) }
+        let xs = snap_edges(family_xs, 3.0)
+        if xs.len() < DENSE_CHART_MIN_VERTICAL_EDGES { continue }
+        let grid_bottom: f32 = 0.0
+        let grid_top: f32 = 0.0
+        for v in family {
+            grid_bottom += v.1
+            grid_top += v.2
+        }
+        grid_bottom /= family.len().to_f32()
+        grid_top /= family.len().to_f32()
+        if grid_top - grid_bottom < 60.0 { continue }
+        let supported_spans: Vec<((u64, u64), Vec<f32>)> = []
+        for h in horizontals {
+            let y = h.0
+            let line_left = h.1
+            let line_right = h.2
+            if y < grid_bottom - extent_tolerance || y > grid_top + extent_tolerance { continue }
+            let start: u64 = 0
+            while start < xs.len() && xs[start] < line_left - extent_tolerance { start += 1 }
+            let end: u64 = start
+            while end < xs.len() && xs[end] <= line_right + extent_tolerance { end += 1 }
+            if end - start < DENSE_CHART_MIN_VERTICAL_EDGES { continue }
+            let gaps: Vec<f32> = []
+            for i in start..(end - 1) { gaps.push(xs[i + 1] - xs[i]) }
+            gaps.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+            let dense_gap = gaps[gaps.len() / 4]
+            let run_break = std.f32.max(dense_gap * 3.0, 12.0)
+            let locally_dense_gap_limit = std.f32.max(dense_gap * 1.5, 6.0)
+            let locally_dense_gaps: u64 = 0
+            for gap in gaps { if gap <= locally_dense_gap_limit { locally_dense_gaps += 1 } }
+            let run_start: u64 = start
+            let retained_dense_run = false
+            for index in start..(end - 1) {
+                if xs[index + 1] - xs[index] <= run_break { continue }
+                let run_end = index + 1
+                if run_end - run_start >= DENSE_CHART_MIN_VERTICAL_EDGES && xs[run_end - 1] - xs[run_start] >= 120.0 {
+                    let span_key = (run_start, run_end)
+                    let found = false
+                    for si in 0..supported_spans.len() {
+                        if supported_spans[si].0 == span_key { supported_spans[si].1.push(y); found = true; break }
+                    }
+                    if !found {
+                        let ys: Vec<f32> = []
+                        ys.push(y)
+                        supported_spans.push((span_key, ys))
+                    }
+                    retained_dense_run = true
+                }
+                run_start = run_end
+            }
+            if end - run_start >= DENSE_CHART_MIN_VERTICAL_EDGES && xs[end - 1] - xs[run_start] >= 120.0 {
+                let span_key = (run_start, end)
+                let found = false
+                for si in 0..supported_spans.len() {
+                    if supported_spans[si].0 == span_key { supported_spans[si].1.push(y); found = true; break }
+                }
+                if !found {
+                    let ys: Vec<f32> = []
+                    ys.push(y)
+                    supported_spans.push((span_key, ys))
+                }
+                retained_dense_run = true
+            }
+            let span_width = xs[end - 1] - xs[start]
+            let expected_dense_width = dense_gap * (end - start - 1).to_f32()
+            if !retained_dense_run && span_width >= 120.0 && span_width <= expected_dense_width * 1.35
+                && gaps.len() - locally_dense_gaps <= 2
+            {
+                let span_key = (start, end)
+                let found = false
+                for si in 0..supported_spans.len() {
+                    if supported_spans[si].0 == span_key { supported_spans[si].1.push(y); found = true; break }
+                }
+                if !found {
+                    let ys: Vec<f32> = []
+                    ys.push(y)
+                    supported_spans.push((span_key, ys))
+                }
+            }
+        }
+        for span in supported_spans {
+            let start = span.0.0
+            let end = span.0.1
+            if snap_edges(span.1, 3.0).len() >= 3 {
+                grid_regions.push((xs[start], grid_bottom, xs[end - 1], grid_top))
+            }
+        }
+    }
+    grid_regions.sort_by { left, right =>
+        let la = (left.2 - left.0) * (left.3 - left.1)
+        let ra = (right.2 - right.0) * (right.3 - right.1)
+        if la < ra { .Less } else if la > ra { .Greater } else { .Equal }
+    }
+    let selected_regions: Vec<(f32, f32, f32, f32)> = []
+    for reg in grid_regions {
+        let area = (reg.2 - reg.0) * (reg.3 - reg.1)
+        let duplicates_existing = false
+        for existing in selected_regions {
+            let overlap_width = std.f32.max(std.f32.min(reg.2, existing.2) - std.f32.max(reg.0, existing.0), 0.0)
+            let overlap_height = std.f32.max(std.f32.min(reg.3, existing.3) - std.f32.max(reg.1, existing.1), 0.0)
+            let overlap_area = overlap_width * overlap_height
+            let existing_area = (existing.2 - existing.0) * (existing.3 - existing.1)
+            if overlap_area >= std.f32.min(area, existing_area) * 0.8 { duplicates_existing = true; break }
+        }
+        if !duplicates_existing { selected_regions.push(reg) }
+    }
+    let all_grid_regions = selected_regions.clone()
+    let regions: Vec<(f32, f32, f32, f32)> = []
+    for grid_region in selected_regions {
+        let grid_left = grid_region.0
+        let grid_bottom = grid_region.1
+        let grid_right = grid_region.2
+        let grid_top = grid_region.3
+        let enclosing_panel: Option<((f32, f32, f32, f32), f32)> = .None
+        let best_area: f32 = 1.0e30
+        for rect in rects {
+            if rect.page != page { continue }
+            let left = if rect.width < 0.0 { rect.x + rect.width } else { rect.x }
+            let width = if rect.width < 0.0 { -rect.width } else { rect.width }
+            let bottom = if rect.height < 0.0 { rect.y + rect.height } else { rect.y }
+            let height = if rect.height < 0.0 { -rect.height } else { rect.height }
+            let right = left + width
+            let top = bottom + height
+            let enclosed_grids: Vec<(f32, f32, f32, f32)> = []
+            for other in all_grid_regions {
+                if left <= other.0 + extent_tolerance && right >= other.2 - extent_tolerance
+                    && bottom <= other.1 + extent_tolerance && top >= other.3 - extent_tolerance
+                {
+                    enclosed_grids.push(other)
+                }
+            }
+            if enclosed_grids.len() > DENSE_CHART_MAX_SHARED_PANEL_GRIDS { continue }
+            let co_located_ok = true
+            for other in enclosed_grids {
+                if other != grid_region && !dense_chart_grids_are_co_located(grid_region, other) {
+                    co_located_ok = false
+                    break
+                }
+            }
+            if !co_located_ok || enclosed_grids.len() == 0 { continue }
+            let bounds = enclosed_grids[0]
+            for other in enclosed_grids {
+                if other.0 < bounds.0 { bounds.0 = other.0 }
+                if other.1 < bounds.1 { bounds.1 = other.1 }
+                if other.2 > bounds.2 { bounds.2 = other.2 }
+                if other.3 > bounds.3 { bounds.3 = other.3 }
+            }
+            let enclosed_width = bounds.2 - bounds.0
+            let enclosed_height = bounds.3 - bounds.1
+            if left <= grid_left + extent_tolerance && right >= grid_right - extent_tolerance
+                && bottom <= grid_bottom + extent_tolerance && top >= grid_top - extent_tolerance
+                && width <= enclosed_width * 2.0 && height <= enclosed_height * 4.0
+                && !(left < 5.0 && bottom < 5.0)
+            {
+                let area = width * height
+                if area < best_area {
+                    best_area = area
+                    enclosing_panel = .Some(((left, bottom, right, top), area))
+                }
+            }
+        }
+        if enclosing_panel is .Some(panel) {
+            regions.push(panel.0)
+        } else {
+            regions.push((grid_left - DENSE_CHART_LABEL_PAD, grid_bottom - DENSE_CHART_LABEL_PAD, grid_right + DENSE_CHART_LABEL_PAD, grid_top + DENSE_CHART_LABEL_PAD))
+        }
+    }
+    regions.sort_by { left, right =>
+        if left.0 < right.0 { .Less }
+        else if left.0 > right.0 { .Greater }
+        else if left.1 < right.1 { .Less }
+        else if left.1 > right.1 { .Greater }
+        else { .Equal }
+    }
+    let deduped: Vec<(f32, f32, f32, f32)> = []
+    for r in regions {
+        let dup = false
+        if deduped.len() > 0 {
+            let last = deduped[deduped.len() - 1]
+            if std.f32.abs(last.0 - r.0) <= extent_tolerance && std.f32.abs(last.1 - r.1) <= extent_tolerance
+                && std.f32.abs(last.2 - r.2) <= extent_tolerance && std.f32.abs(last.3 - r.3) <= extent_tolerance
+            {
+                dup = true
+            }
+        }
+        if !dup { deduped.push(r) }
+    }
+    deduped
+}
+
+pub fn detect_tables_from_lines(items: [TextItem], lines: [PdfLine], page: u32) -> Vec<Table> {
+    detect_tables_from_lines_inner(items, lines, page, true, true)
+}
+
+pub fn detect_vector_grid_tables_from_lines(items: [TextItem], lines: [PdfLine], page: u32) -> Vec<Table> {
+    detect_tables_from_lines_inner(items, lines, page, false, false)
+}
+
+pub fn detect_tables_from_lines_inner(items: [TextItem], lines: [PdfLine], page: u32, allow_text_anchors: bool, allow_alternatives: bool) -> Vec<Table> {
+    let page_lines: Vec<PdfLine> = []
+    for line in lines { if line.page == page { page_lines.push(line.clone()) } }
+    if page_lines.len() == 0 { return [] }
+    let horizontals: Vec<(f32, f32, f32)> = []
+    let verticals: Vec<(f32, f32, f32)> = []
+    let angle_tolerance = 0.035
+    for line in page_lines {
+        let dx = std.f32.abs(line.x2 - line.x1)
+        let dy = std.f32.abs(line.y2 - line.y1)
+        let length = std.f32.sqrt(dx * dx + dy * dy)
+        if length < 20.0 { continue }
+        if dx > 0.01 && dy / dx <= angle_tolerance {
+            horizontals.push(((line.y1 + line.y2) / 2.0, std.f32.min(line.x1, line.x2), std.f32.max(line.x1, line.x2)))
+        } else if dy > 0.01 && dx / dy <= angle_tolerance {
+            verticals.push(((line.x1 + line.x2) / 2.0, std.f32.min(line.y1, line.y2), std.f32.max(line.y1, line.y2)))
+        }
+    }
+    if horizontals.len() < 2 { return [] }
+    let alternatives: Vec<Table> = []
+    let independent_segment_tables: Vec<Table> = []
+    if allow_alternatives {
+        if build_dense_row_anchor_table(items, horizontals, verticals, page) is .Some(table) {
+            alternatives.push(table)
+        }
+        let open_edge = build_open_edge_grid_tables(items, horizontals, verticals, page)
+        for t in open_edge { alternatives.push(t.clone()) }
+        if verticals.len() < 2 {
+            let seg = build_independent_segment_grid_tables(items, horizontals, page)
+            for t in seg { independent_segment_tables.push(t.clone()); alternatives.push(t.clone()) }
+        }
+    }
+    if allow_text_anchors {
+        let text_anchor_tables = detect_text_anchor_rule_tables(items, horizontals, verticals, lines, page)
+        if text_anchor_tables.len() > 0 {
+            let remaining_lines: Vec<PdfLine> = []
+            for line in lines {
+                let overlaps = false
+                for t in text_anchor_tables {
+                    if line_overlaps_text_anchor_band(line, t) { overlaps = true; break }
+                }
+                if !overlaps { remaining_lines.push(line.clone()) }
+            }
+            let anchor_tables: Vec<Table> = []
+            for t in text_anchor_tables { anchor_tables.push(t.table.clone()) }
+            let vector_tables = detect_tables_from_lines_inner(items, remaining_lines, page, false, false)
+            let inferred_tables = detect_tables_from_lines_inner(items, remaining_lines, page, false, true)
+            let kept_inferred: Vec<Table> = []
+            for table in inferred_tables {
+                let shares = false
+                for anchor in anchor_tables {
+                    if tables_share_items(table, anchor) { shares = true; break }
+                }
+                if !shares { kept_inferred.push(table.clone()) }
+            }
+            let remaining_tables = combine_non_overlapping_tables(kept_inferred, vector_tables)
+            let kept_alternatives: Vec<Table> = []
+            for alt in alternatives {
+                if !overlaps_multiple_tables(alt, anchor_tables) { kept_alternatives.push(alt.clone()) }
+            }
+            let competing_tables: Vec<Table> = []
+            for a in anchor_tables { competing_tables.push(a.clone()) }
+            for alt in kept_alternatives { competing_tables.push(alt.clone()) }
+            let selected_tables = select_non_overlapping_hypotheses(competing_tables)
+            return combine_non_overlapping_tables(selected_tables, remaining_tables)
+        }
+    }
+    if horizontals.len() < 3 { return select_table_hypothesis([], alternatives, page) }
+    let implicit_col_edges: Option<Vec<f32>> = if verticals.len() < 2 {
+        derive_columns_from_horizontal_segments(horizontals)
+    } else { .None }
+    if verticals.len() < 2 && implicit_col_edges is .None {
+        return select_table_hypothesis([], alternatives, page)
+    }
+    let cols_from_segments = implicit_col_edges is .Some(_)
+    let h_ys: Vec<f32> = []
+    for h in horizontals { h_ys.push(h.0) }
+    let row_edges = snap_edges(h_ys, 3.0)
+    let col_edges = if implicit_col_edges is .Some(c) { c } else {
+        let v_xs: Vec<f32> = []
+        for v in verticals { v_xs.push(v.0) }
+        snap_edges(v_xs, 3.0)
+    }
+    if row_edges.len() < 3 || col_edges.len() < 3 { return select_table_hypothesis([], alternatives, page) }
+    if col_edges.len() > 21 || row_edges.len() > 80 { return select_table_hypothesis([], alternatives, page) }
+    let table_x_min = col_edges[0]
+    let table_x_max = col_edges[col_edges.len() - 1]
+    let table_width = table_x_max - table_x_min
+    if table_width < 50.0 { return select_table_hypothesis([], alternatives, page) }
+    let table_y_min = row_edges[0]
+    let table_y_max = row_edges[row_edges.len() - 1]
+    let table_height = std.f32.abs(table_y_max - table_y_min)
+    if table_height < 20.0 { return select_table_hypothesis([], alternatives, page) }
+    if table_width > 500.0 && table_height > 700.0 && horizontals.len() <= 4 && verticals.len() <= 4 {
+        return select_table_hypothesis([], alternatives, page)
+    }
+    let spanning_h: u64 = 0
+    let partial_h: u64 = 0
+    for h in horizontals {
+        let w = h.2 - h.1
+        if w > table_width * 0.5 { spanning_h += 1 }
+        if w > table_width * 0.15 { partial_h += 1 }
+    }
+    if spanning_h < 3 && partial_h < 6 { return select_table_hypothesis([], alternatives, page) }
+    let spanning_v: u64 = if cols_from_segments { 0 } else {
+        let s: u64 = 0
+        let p: u64 = 0
+        for v in verticals {
+            let h = v.2 - v.1
+            if h > table_height * 0.3 { s += 1 }
+            if h > table_height * 0.10 { p += 1 }
+        }
+        if s < 2 && p < 4 { return select_table_hypothesis([], alternatives, page) }
+        s
+    }
+    let row_edges_desc = row_edges.clone()
+    row_edges_desc.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    let (cells, item_indices) = assign_items_to_grid(items, col_edges, row_edges_desc, page)
+    let non_empty_rows: u64 = 0
+    for row in cells {
+        let any = false
+        for cell in row { if cell.len() > 0 { any = true; break } }
+        if any { non_empty_rows += 1 }
+    }
+    if non_empty_rows < 2 { return select_table_hypothesis([], alternatives, page) }
+    let num_cols_grid = if cells.len() > 0 { cells[0].len() } else { 0 }
+    let total_cells = cells.len() * num_cols_grid
+    if total_cells > 0 {
+        let filled_cells: u64 = 0
+        for row in cells {
+            for cell in row { if cell.len() > 0 { filled_cells += 1 } }
+        }
+        let density = filled_cells.to_f32() / total_cells.to_f32()
+        if density < 0.15 { return select_table_hypothesis([], alternatives, page) }
+    }
+    let cols_with_content: u64 = 0
+    for c in 0..num_cols_grid {
+        let any = false
+        for row in cells {
+            if c < row.len() && row[c].len() > 0 { any = true; break }
+        }
+        if any { cols_with_content += 1 }
+    }
+    if cols_with_content < 2 { return select_table_hypothesis([], alternatives, page) }
+    let page_item_count: u64 = 0
+    for item in items { if item.page == page { page_item_count += 1 } }
+    if page_item_count > 0 {
+        let capture_ratio = item_indices.len().to_f32() / page_item_count.to_f32()
+        if capture_ratio < 0.20 { return select_table_hypothesis([], alternatives, page) }
+    }
+    if row_edges_desc.len() >= 5 {
+        let spacings: Vec<f32> = []
+        for i in 0..(row_edges_desc.len() - 1) { spacings.push(std.f32.abs(row_edges_desc[i] - row_edges_desc[i + 1])) }
+        let sum: f32 = 0.0
+        for s in spacings { sum += s }
+        let mean_spacing = sum / spacings.len().to_f32()
+        if mean_spacing > 0.1 {
+            let var_sum: f32 = 0.0
+            for s in spacings { let d = s - mean_spacing; var_sum += d * d }
+            let variance = var_sum / spacings.len().to_f32()
+            let cv = std.f32.sqrt(variance) / mean_spacing
+            if cv < 0.02 { return select_table_hypothesis([], alternatives, page) }
+        }
+    }
+    let num_cols = col_edges.len() - 1
+    let num_rows = row_edges_desc.len() - 1
+    if num_rows < 2 || num_cols < 2 { return select_table_hypothesis([], alternatives, page) }
+    let legacy_table = Table.new(col_edges, row_edges_desc.slice(0, num_rows), cells, item_indices)
+    let legacy_tables: Vec<Table> = []
+    if !overlaps_multiple_tables(legacy_table, independent_segment_tables) {
+        legacy_tables.push(legacy_table)
+    }
+    select_table_hypothesis(legacy_tables, alternatives, page)
+}
