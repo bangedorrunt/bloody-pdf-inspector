@@ -311,23 +311,20 @@ pub fn extract_pages_markdown_mem(buffer: [u8], pages: Option<Vec<u32>>) -> Resu
     match loaded {
         .Err(e) => .Err(e),
         .Ok(doc) => {
-            let detection = detect_from_document(mut doc, DetectionConfig.default())
+            let page_count = doc.pages.len().to_u32()
             let all = extract_document(mut doc, .None)
-            let quality = analyze_text_quality(all.items)
-            let reasons = detection.ocr_reasons_by_page.clone()
-            merge_reasons(mut reasons, quality.reasons_by_page)
-            let pages_needing_ocr = detection.pages_needing_ocr.clone()
-            for i in 0..quality.pages_needing_ocr.len() {
-                let p = quality.pages_needing_ocr[i]
-                if !contains_page(pages_needing_ocr, p) { pages_needing_ocr.push(p) }
-            }
-            pages_needing_ocr.sort()
+            let quality = analyze_text_quality(all.items.clone())
+            let font_stats = calculate_font_stats_from_items(all.items.clone())
+            let md_options = MarkdownOptions.default()
+            md_options.base_font_size = .Some(font_stats.most_common_size)
+            md_options.include_page_numbers = false
+            md_options.strip_headers_footers = false
 
             let requested: Vec<u32> = []
             if pages is .Some(list) {
                 for i in 0..list.len() { requested.push(list[i]) }
             } else {
-                for p in 0..detection.page_count { requested.push(p) }
+                for p in 0..page_count { requested.push(p) }
             }
 
             let all_layout = compute_layout_complexity(all.items.clone(), all.rects.clone(), all.lines.clone())
@@ -344,10 +341,18 @@ pub fn extract_pages_markdown_mem(buffer: [u8], pages: Option<Vec<u32>>) -> Resu
                 for k in 0..requested_pages.len() { if requested_pages[k] == p { layout_columns.push(p); break } }
             }
             let layout_complex = layout_tables.len() > 0u64 || layout_columns.len() > 0u64
+
             let page_results: Vec<PageMarkdown> = []
+            let pages_needing_ocr: Vec<u32> = []
+            let reasons: Vec<PageOcrReasons> = []
             for ri in 0..requested.len() {
                 let p0 = requested[ri]
-                let p1 = p0 + 1
+                if p0 >= page_count {
+                    pages_needing_ocr.push(p0 + 1u32)
+                    page_results.push(PageMarkdown { page: p0, markdown: "", needs_ocr: true, ocr_reason: .None })
+                    continue
+                }
+                let p1 = p0 + 1u32
                 let page_items: Vec<TextItem> = []
                 let page_rects: Vec<PdfRect> = []
                 let page_lines: Vec<PdfLine> = []
@@ -360,25 +365,50 @@ pub fn extract_pages_markdown_mem(buffer: [u8], pages: Option<Vec<u32>>) -> Resu
                 for i in 0..all.lines.len() {
                     if all.lines[i].page == p1 { page_lines.push(all.lines[i]) }
                 }
-                let md = if page_items.len() > 0 {
-                    to_markdown_from_items_with_rects_and_lines(page_items, MarkdownOptions.default(), page_rects, page_lines, 1)
-                } else { "" }
-                let needs_ocr = contains_page(pages_needing_ocr, p1)
-                let reason: Option<str> = .None
-                for k in 0..reasons.len() {
-                    if reasons[k].page == p1 && reasons[k].reasons.len() > 0 {
-                        reason = .Some(reasons[k].reasons[0].clone())
-                        break
-                    }
+                let has_text_quality_issue = contains_page(quality.pages_needing_ocr, p1)
+                let signals = page_ocr_signals(mut doc, doc.pages[p0.to_u64()])
+                let has_template_image = signals.template_image_needs_ocr
+                let has_vector_text = signals.has_vector_text
+                let has_invisible_text_layer = signals.has_invisible_text_layer
+                let md = if has_text_quality_issue {
+                    ""
+                } else if page_items.len() > 0 {
+                    to_markdown_from_items_with_rects_and_lines(page_items, md_options, page_rects, page_lines, page_count)
+                } else {
+                    ""
                 }
-                if md.trim().len() == 0 && !needs_ocr && detection.pdf_type is .TextBased {
-                    needs_ocr = true
+                let has_decoding_issue = has_text_quality_issue
+                    || (!md.is_empty() && (is_cid_garbage(md) || detect_encoding_issues(md)))
+                if has_invisible_text_layer {
+                    add_reason(mut reasons, p1, OCR_REASON_INVISIBLE_TEXT_LAYER.clone())
                 }
-                if needs_ocr && reason is .None {
-                    reason = .Some(OCR_REASON_SUSPECTED_GARBLED_TEXT.clone())
+                if has_decoding_issue {
+                    add_reason(mut reasons, p1, OCR_REASON_SUSPECTED_GARBLED_TEXT.clone())
                 }
-                page_results.push(PageMarkdown { page: p0, markdown: md, needs_ocr, ocr_reason: reason })
+                if has_template_image {
+                    add_reason(mut reasons, p1, OCR_REASON_SCANNED.clone())
+                }
+                if has_vector_text {
+                    add_reason(mut reasons, p1, OCR_REASON_VECTOR_TEXT.clone())
+                }
+                let ocr_reason: Option<str> = first_reason(reasons, p1)
+                let needs_ocr = ocr_reason is .Some(_)
+                    || md.trim().is_empty()
+                    || is_garbage_text(md)
+                    || has_template_image
+                    || has_vector_text
+                    || has_invisible_text_layer
+                if needs_ocr {
+                    pages_needing_ocr.push(p1)
+                }
+                page_results.push(PageMarkdown {
+                    page: p0,
+                    markdown: if needs_ocr { "" } else { md.clone() },
+                    needs_ocr,
+                    ocr_reason,
+                })
             }
+            pages_needing_ocr.sort()
             .Ok(PagesExtractionResult {
                 pages: page_results,
                 pages_with_tables: layout_tables,
@@ -389,6 +419,15 @@ pub fn extract_pages_markdown_mem(buffer: [u8], pages: Option<Vec<u32>>) -> Resu
             })
         },
     }
+}
+
+priv fn first_reason(reasons: Vec<PageOcrReasons>, page: u32) -> Option<str> {
+    for i in 0..reasons.len() {
+        if reasons[i].page == page && reasons[i].reasons.len() > 0 {
+            return .Some(reasons[i].reasons[0].clone())
+        }
+    }
+    .None
 }
 
 pub fn extract_pages_markdown(path: str, pages: Option<Vec<u32>>) -> Result<PagesExtractionResult, PdfError> needs { std.sys.Fs } {
