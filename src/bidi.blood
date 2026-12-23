@@ -1,0 +1,1187 @@
+namespace pdf_inspector
+
+// Unicode Bidirectional Algorithm support for right-to-left lines painted in
+// visual order, ported from reference/pdf-inspector/src/bidi.rs. The tables
+// in bidi_tables.blood come from unicode-bidi 0.3.18 (Unicode 16.0.0) and
+// the reference's Bidi_Mirroring_Glyph table.
+
+pub const GLYPH_JOINER: u32 = 0xFFFEu32
+
+// Bidi class codes (see bidi_tables.blood).
+pub const CL_AL: u8 = 0u8
+pub const CL_AN: u8 = 1u8
+pub const CL_B: u8 = 2u8
+pub const CL_BN: u8 = 3u8
+pub const CL_CS: u8 = 4u8
+pub const CL_EN: u8 = 5u8
+pub const CL_ES: u8 = 6u8
+pub const CL_ET: u8 = 7u8
+pub const CL_FSI: u8 = 8u8
+pub const CL_L: u8 = 9u8
+pub const CL_LRE: u8 = 10u8
+pub const CL_LRI: u8 = 11u8
+pub const CL_LRO: u8 = 12u8
+pub const CL_NSM: u8 = 13u8
+pub const CL_ON: u8 = 14u8
+pub const CL_PDF: u8 = 15u8
+pub const CL_PDI: u8 = 16u8
+pub const CL_R: u8 = 17u8
+pub const CL_RLE: u8 = 18u8
+pub const CL_RLI: u8 = 19u8
+pub const CL_RLO: u8 = 20u8
+pub const CL_S: u8 = 21u8
+pub const CL_WS: u8 = 22u8
+
+pub fn bidi_class(c: u32) -> u8 {
+    if c == GLYPH_JOINER { return CL_BN }
+    let lo: u64 = 0
+    let hi: u64 = BIDI_CLASS_RANGES.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let (a, b, cls) = BIDI_CLASS_RANGES[mid]
+        if c < a { hi = mid }
+        else if c > b { lo = mid + 1u64 }
+        else { return cls }
+    }
+    CL_L
+}
+
+pub fn mirror_char(c: u32) -> u32 {
+    let lo: u64 = 0
+    let hi: u64 = BIDI_MIRRORING.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let (a, b) = BIDI_MIRRORING[mid]
+        if c < a { hi = mid }
+        else if c > a { lo = mid + 1u64 }
+        else { return b }
+    }
+    c
+}
+
+pub fn paired_bracket(c: u32) -> Option<(u32, bool)> {
+    for i in 0..BIDI_PAIRS.len() {
+        let (open, close, skeleton) = BIDI_PAIRS[i]
+        if open == c { return .Some((skeleton, true)) }
+        if close == c { return .Some((skeleton, false)) }
+    }
+    .None
+}
+
+pub fn is_combining_mark(c: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = COMBINING_MARK_RANGES.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let (a, b) = COMBINING_MARK_RANGES[mid]
+        if c < a { hi = mid }
+        else if c > b { lo = mid + 1u64 }
+        else { return true }
+    }
+    false
+}
+
+pub fn is_alphabetic_cp(c: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = ALPHABETIC_RANGES.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let (a, b) = ALPHABETIC_RANGES[mid]
+        if c < a { hi = mid }
+        else if c > b { lo = mid + 1u64 }
+        else { return true }
+    }
+    false
+}
+
+pub fn is_presentation_form(c: u32) -> bool {
+    (c >= 0xFB1Du32 && c <= 0xFB4Fu32) || (c >= 0xFB50u32 && c <= 0xFDFFu32) || (c >= 0xFE70u32 && c <= 0xFEFEu32)
+}
+
+pub fn normalize_presentation_forms(text: str) -> str {
+    let has = false
+    for c in text.chars() {
+        if is_presentation_form(c) { has = true; break }
+    }
+    if !has { return text.clone() }
+    let out = ""
+    for c in text.chars() {
+        if is_presentation_form(c) {
+            let lo: u64 = 0
+            let hi: u64 = PRESENTATION_FORMS.len()
+            let found: Option<str> = .None
+            while lo < hi {
+                let mid = (lo + hi) / 2u64
+                let (cp, rep) = PRESENTATION_FORMS[mid]
+                if c < cp { hi = mid }
+                else if c > cp { lo = mid + 1u64 }
+                else { found = .Some(rep.clone()); break }
+            }
+            if found is .Some(rep) { out.push(rep) } else { std.text.push_scalar(mut out, c) }
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+pub fn spacing_accent_mark(c: u32) -> Option<u32> {
+    for i in 0..SPACING_ACCENT_MARKS.len() {
+        let (a, b) = SPACING_ACCENT_MARKS[i]
+        if a == c { return .Some(b) }
+    }
+    .None
+}
+
+pub fn compose_spacing_accent(base: u32, mark: u32) -> Option<u32> {
+    let lo: u64 = 0
+    let hi: u64 = COMPOSITIONS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let (b, m, composed) = COMPOSITIONS[mid]
+        if base < b || (base == b && mark < m) { hi = mid }
+        else if base > b || (base == b && mark > m) { lo = mid + 1u64 }
+        else { return .Some(composed) }
+    }
+    .None
+}
+
+pub fn push_glyph_characters(mut out: str, label: str) {
+    let count: u64 = 0
+    let has_rtl = false
+    for c in label.chars() {
+        count += 1
+        if is_rtl_char(c) { has_rtl = true }
+    }
+    if count <= 1u64 || !has_rtl {
+        out.push(label)
+        return
+    }
+    let first = true
+    for c in label.chars() {
+        if !first { std.text.push_scalar(mut out, GLYPH_JOINER) }
+        first = false
+        std.text.push_scalar(mut out, c)
+    }
+}
+
+pub fn strip_glyph_joiners(text: str) -> str {
+    let has = false
+    for c in text.chars() { if c == GLYPH_JOINER { has = true; break } }
+    if !has { return text.clone() }
+    let out = ""
+    for c in text.chars() {
+        if c != GLYPH_JOINER { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// UBA
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct AnalysisChar {
+    pub ch: u32
+    pub position: i64
+}
+
+priv fn is_ni(cls: u8) -> bool {
+    cls == CL_B || cls == CL_S || cls == CL_WS || cls == CL_ON || cls == CL_FSI || cls == CL_LRI || cls == CL_RLI || cls == CL_PDI
+}
+
+priv fn is_strong_lr(cls: u8) -> bool {
+    cls == CL_L || cls == CL_R || cls == CL_AL
+}
+
+priv fn is_number(cls: u8) -> bool {
+    cls == CL_EN || cls == CL_AN
+}
+
+priv fn next_non_bn(classes: Vec<u8>, start: u64) -> u8 {
+    let i = start
+    while i < classes.len() {
+        if classes[i] != CL_BN { return classes[i] }
+        i += 1
+    }
+    CL_ON
+}
+
+priv fn prev_non_bn(classes: Vec<u8>, start: i64) -> u8 {
+    let i = start
+    while i >= 0 {
+        if classes[i.to_u64()] != CL_BN { return classes[i.to_u64()] }
+        i -= 1
+    }
+    CL_ON
+}
+
+/// Resolve embedding levels for one paragraph (no explicit embeddings or
+/// isolates are expected in the analysis text; BN is transparent).
+priv fn resolve_uba(chars: Vec<u32>, original: Vec<u8>, para_level: u8) -> Vec<u8> {
+    let n = chars.len()
+    let sos: u8 = if para_level % 2u8 == 0u8 { CL_L } else { CL_R }
+    let eos: u8 = sos
+    let e: u8 = sos
+    let not_e: u8 = if e == CL_L { CL_R } else { CL_L }
+    let cls: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n { cls.push(original[i]) }
+
+    // W1: NSM takes the previous class (or sos), except after isolate initiators/PDI.
+    let prev: u8 = sos
+    for i in 0..n {
+        if cls[i] == CL_BN { continue }
+        if cls[i] == CL_NSM {
+            if prev == CL_RLI || prev == CL_LRI || prev == CL_FSI || prev == CL_PDI {
+                cls[i] = CL_ON
+            } else {
+                cls[i] = prev
+            }
+        }
+        prev = cls[i]
+    }
+
+    // W2: EN -> AN after AL.
+    let last_al = false
+    for i in 0..n {
+        if cls[i] == CL_BN { continue }
+        if cls[i] == CL_EN && last_al { cls[i] = CL_AN }
+        if cls[i] == CL_L || cls[i] == CL_R { last_al = false }
+        else if cls[i] == CL_AL { last_al = true }
+    }
+
+    // W3: AL -> R.
+    for i in 0..n {
+        if cls[i] == CL_AL { cls[i] = CL_R }
+    }
+
+    // W4: separators between numbers.
+    for i in 0..n {
+        if cls[i] == CL_BN { continue }
+        if cls[i] == CL_ES || cls[i] == CL_CS {
+            let p = prev_non_bn(cls, i.to_i64() - 1)
+            let nx = next_non_bn(cls, i + 1u64)
+            if cls[i] == CL_ES && p == CL_EN && nx == CL_EN {
+                cls[i] = CL_EN
+            } else if cls[i] == CL_CS && p == CL_EN && nx == CL_EN {
+                cls[i] = CL_EN
+            } else if cls[i] == CL_CS && p == CL_AN && nx == CL_AN {
+                cls[i] = CL_AN
+            }
+        }
+    }
+
+    // W5: ET adjacent to EN -> EN.
+    let i: u64 = 0
+    while i < n {
+        if cls[i] == CL_ET {
+            let start = i
+            while i < n && (cls[i] == CL_ET || cls[i] == CL_BN) { i += 1 }
+            let before = prev_non_bn(cls, start.to_i64() - 1)
+            let after = if i < n { next_non_bn(cls, i) } else { eos }
+            if before == CL_EN || after == CL_EN {
+                for k in start..i { if cls[k] == CL_ET { cls[k] = CL_EN } }
+            }
+        } else {
+            i += 1
+        }
+    }
+
+    // W6: remaining ES, ET, CS -> ON.
+    for i in 0..n {
+        if cls[i] == CL_ES || cls[i] == CL_ET || cls[i] == CL_CS { cls[i] = CL_ON }
+    }
+
+    // W7: EN -> L after L.
+    let last_l = sos == CL_L
+    for i in 0..n {
+        if cls[i] == CL_BN { continue }
+        if cls[i] == CL_EN && last_l { cls[i] = CL_L }
+        if cls[i] == CL_L { last_l = true }
+        else if cls[i] == CL_R || cls[i] == CL_AL { last_l = false }
+    }
+
+    // N0: paired brackets.
+    let stack_open: Vec<u32> = []
+    let stack_pos: Vec<u64> = []
+    let pair_open: Vec<u64> = []
+    let pair_close: Vec<u64> = []
+    for i in 0..n {
+        if original[i] != CL_ON { continue }
+        if paired_bracket(chars[i]) is .Some((opening, is_open)) {
+            if is_open {
+                if stack_open.len() < 63u64 {
+                    stack_open.push(opening)
+                    stack_pos.push(i)
+                }
+            } else {
+                let found: i64 = -1
+                let k = stack_open.len()
+                while k > 0 {
+                    k -= 1
+                    if stack_open[k] == opening { found = k.to_i64(); break }
+                }
+                if found >= 0 {
+                    let fi = found.to_u64()
+                    pair_open.push(stack_pos[fi])
+                    pair_close.push(i)
+                    stack_open.truncate(fi)
+                    stack_pos.truncate(fi)
+                }
+            }
+        }
+    }
+    // Sort pairs by opening position (insertion sort).
+    let np = pair_open.len()
+    for a in 1..np {
+        let ko = pair_open[a]
+        let kc = pair_close[a]
+        let b = a
+        while b > 0 && pair_open[b - 1u64] > ko {
+            pair_open[b] = pair_open[b - 1u64]
+            pair_close[b] = pair_close[b - 1u64]
+            b -= 1
+        }
+        pair_open[b] = ko
+        pair_close[b] = kc
+    }
+    for pi in 0..np {
+        let open = pair_open[pi]
+        let close = pair_close[pi]
+        let found_e = false
+        let found_not_e = false
+        for k in open + 1u64..close {
+            let c = cls[k]
+            if c == CL_BN { continue }
+            if c == e { found_e = true }
+            else if c == not_e { found_not_e = true }
+            else if is_number(c) {
+                if e == CL_L { found_not_e = true } else { found_e = true }
+            }
+            if found_e { break }
+        }
+        let set_to: Option<u8> = .None
+        if found_e {
+            set_to = .Some(e)
+        } else if found_not_e {
+            let prev_strong: u8 = sos
+            let k = open.to_i64() - 1
+            while k >= 0 {
+                let c = cls[k.to_u64()]
+                if c == CL_L || c == CL_R || c == CL_EN || c == CL_AN {
+                    prev_strong = c
+                    break
+                }
+                k -= 1
+            }
+            if prev_strong == CL_EN || prev_strong == CL_AN { prev_strong = CL_R }
+            set_to = .Some(prev_strong)
+        }
+        if set_to is .Some(c) {
+            cls[open] = c
+            cls[close] = c
+            // NSM following each bracket takes the bracket's class.
+            let k = open + 1u64
+            while k < n && (original[k] == CL_NSM || cls[k] == CL_BN) {
+                cls[k] = c
+                k += 1
+            }
+            let k2 = close + 1u64
+            while k2 < n && (original[k2] == CL_NSM || cls[k2] == CL_BN) {
+                cls[k2] = c
+                k2 += 1
+            }
+        }
+    }
+
+    // N1/N2: neutrals.
+    let prev_class: u8 = sos
+    let i = 0u64
+    while i < n {
+        if is_ni(cls[i]) || cls[i] == CL_BN {
+            let start = i
+            let next_class: u8 = eos
+            while i < n && (is_ni(cls[i]) || cls[i] == CL_BN) { i += 1 }
+            if i < n { next_class = cls[i] }
+            let new_class: u8 = if prev_class == CL_L && next_class == CL_L {
+                CL_L
+            } else if (prev_class == CL_R || prev_class == CL_AN || prev_class == CL_EN)
+                && (next_class == CL_R || next_class == CL_AN || next_class == CL_EN)
+            {
+                CL_R
+            } else {
+                e
+            }
+            for k in start..i { cls[k] = new_class }
+            prev_class = new_class
+        } else {
+            prev_class = cls[i]
+            i += 1
+        }
+    }
+
+    // I1/I2: implicit levels.
+    let levels: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n { levels.push(para_level) }
+    for i in 0..n {
+        if original[i] == CL_BN { continue }
+        let lvl = levels[i]
+        if lvl % 2u8 == 0u8 {
+            if cls[i] == CL_R { levels[i] = lvl + 1u8 }
+            else if cls[i] == CL_AN || cls[i] == CL_EN { levels[i] = lvl + 2u8 }
+        } else {
+            if cls[i] == CL_L || cls[i] == CL_EN || cls[i] == CL_AN { levels[i] = lvl + 1u8 }
+        }
+    }
+
+    // L1: reset whitespace/separators/BN at line end to paragraph level.
+    let reset_from: i64 = 0
+    let reset_to: i64 = -1
+    let prev_level: u8 = para_level
+    for i in 0..n {
+        let oc = original[i]
+        if oc == CL_B || oc == CL_S {
+            reset_to = i.to_i64() + 1
+            if reset_from < 0 { reset_from = i.to_i64() }
+        } else if oc == CL_WS || oc == CL_FSI || oc == CL_LRI || oc == CL_RLI || oc == CL_PDI {
+            if reset_from < 0 { reset_from = i.to_i64() }
+        } else if oc == CL_RLE || oc == CL_LRE || oc == CL_RLO || oc == CL_LRO || oc == CL_PDF || oc == CL_BN {
+            if reset_from < 0 { reset_from = i.to_i64() }
+            levels[i] = prev_level
+        } else {
+            reset_from = -1
+        }
+        if reset_from >= 0 && reset_to >= 0 {
+            let from = reset_from.to_u64()
+            let to = reset_to.to_u64()
+            for k in from..to { levels[k] = para_level }
+            reset_from = -1
+            reset_to = -1
+        }
+        prev_level = levels[i]
+    }
+    if reset_from >= 0 {
+        let from = reset_from.to_u64()
+        for k in from..n { levels[k] = para_level }
+    }
+    levels
+}
+
+pub fn resolved_levels(sequence: Vec<AnalysisChar>, rtl_base: bool, out_len: u64) -> Vec<u8> {
+    let para_level: u8 = if rtl_base { 1u8 } else { 0u8 }
+    let mark: u32 = if rtl_base { 0x200Fu32 } else { 0x200Eu32 }
+    let chars: Vec<u32> = Vec.with_capacity<u32>(sequence.len() + 1u64)
+    let positions: Vec<i64> = Vec.with_capacity<i64>(sequence.len() + 1u64)
+    chars.push(mark)
+    positions.push(-1)
+    for i in 0..sequence.len() {
+        let a = sequence[i]
+        let cls = bidi_class(a.ch)
+        let ch = a.ch
+        if cls == CL_B || cls == CL_S {
+            ch = 32u32
+        } else if a.ch == GLYPH_JOINER {
+            ch = 0x200Bu32
+        } else if (cls == CL_ES || (a.ch >= 0x2010u32 && a.ch <= 0x2015u32) || a.ch == 0x2212u32)
+            && i > 0u64 && i + 1u64 < sequence.len()
+            && is_number(bidi_class(sequence[i - 1u64].ch))
+            && is_number(bidi_class(sequence[i + 1u64].ch))
+        {
+            ch = 44u32
+        }
+        chars.push(ch)
+        positions.push(a.position)
+    }
+    let original: Vec<u8> = Vec.with_capacity<u8>(chars.len())
+    for i in 0..chars.len() { original.push(bidi_class(chars[i])) }
+    let levels = resolve_uba(chars, original, para_level)
+    let out: Vec<u8> = Vec.with_capacity<u8>(out_len)
+    for _ in 0..out_len { out.push(para_level) }
+    for i in 0..sequence.len() {
+        let p = positions[i + 1u64]
+        if p >= 0 && p.to_u64() < out_len {
+            out[p.to_u64()] = levels[i + 1u64]
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Visual <-> logical
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct VisualChar {
+    pub ch: u32
+    pub item: i64
+}
+
+priv fn reverse_clusters(positions: Vec<u64>, chars: Vec<u32>) -> Vec<u64> {
+    let n = positions.len()
+    if n == 0 { return positions.clone() }
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    for i in 0..n {
+        let p = positions[i]
+        let continues = false
+        if i > 0 {
+            let prev_p = positions[i - 1u64]
+            if is_combining_mark(chars[p]) || chars[p] == GLYPH_JOINER || chars[prev_p] == GLYPH_JOINER {
+                continues = true
+            }
+        }
+        if !continues {
+            starts.push(i)
+            ends.push(i + 1u64)
+        } else {
+            let last = ends.len() - 1u64
+            ends[last] = i + 1u64
+        }
+    }
+    let out: Vec<u64> = Vec.with_capacity<u64>(n)
+    let ci = starts.len()
+    while ci > 0 {
+        ci -= 1
+        for k in starts[ci]..ends[ci] { out.push(positions[k]) }
+    }
+    out
+}
+
+priv fn reverse_runs_at_least(positions: Vec<u64>, level_at: Vec<u8>, min: u8, chars: Vec<u32>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(positions.len())
+    for i in 0..positions.len() { out.push(positions[i]) }
+    let n = out.len()
+    let start: u64 = 0
+    while start < n {
+        if level_at[out[start]] < min {
+            start += 1
+            continue
+        }
+        let end = start + 1u64
+        while end < n && level_at[out[end]] >= min { end += 1 }
+        let seg: Vec<u64> = Vec.with_capacity<u64>(end - start)
+        for k in start..end { seg.push(out[k]) }
+        let rev = reverse_clusters(seg, chars)
+        for k in 0..rev.len() { out[start + k] = rev[k] }
+        start = end
+    }
+    out
+}
+
+priv fn mirror_at_odd_levels(chars: Vec<u32>, levels: Vec<u8>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(chars.len())
+    for i in 0..chars.len() {
+        if levels[i] % 2u8 == 1u8 { out.push(mirror_char(chars[i])) } else { out.push(chars[i]) }
+    }
+    out
+}
+
+@derive(Copy)
+pub struct BracketPair {
+    pub open: u64
+    pub close: u64
+    pub level: u8
+    pub alternative: i64
+}
+
+priv fn letter_direction(c: u32) -> i64 {
+    let cls = bidi_class(c)
+    if cls == CL_L { 1i64 }
+    else if cls == CL_R || cls == CL_AL { 2i64 }
+    else { 0i64 }
+}
+
+priv fn bracket_pairs(chars: Vec<u32>, rtl_base: bool) -> Vec<BracketPair> {
+    let base_level: u8 = if rtl_base { 1u8 } else { 0u8 }
+    let base_dir: i64 = if rtl_base { 2i64 } else { 1i64 }
+    let opposite_dir: i64 = if rtl_base { 1i64 } else { 2i64 }
+    let stack_open: Vec<u32> = []
+    let stack_pos: Vec<u64> = []
+    let pairs: Vec<BracketPair> = []
+    for i in 0..chars.len() {
+        let c = chars[i]
+        if paired_bracket(c) is .Some((opening, is_open)) {
+            if is_open {
+                stack_open.push(opening)
+                stack_pos.push(i)
+            } else {
+                let depth: i64 = -1
+                let k = stack_open.len()
+                while k > 0 {
+                    k -= 1
+                    if stack_open[k] == opening { depth = k.to_i64(); break }
+                }
+                if depth >= 0 {
+                    let di = depth.to_u64()
+                    let open = stack_pos[di]
+                    stack_open.truncate(di)
+                    stack_pos.truncate(di)
+                    let has_base = false
+                    let has_opp = false
+                    let has_num = false
+                    for k in open + 1u64..i {
+                        let d = letter_direction(chars[k])
+                        if d == base_dir { has_base = true }
+                        else if d == opposite_dir { has_opp = true }
+                        else if is_number(bidi_class(chars[k])) { has_num = true }
+                    }
+                    let level: u8 = 255u8
+                    let alternative: i64 = -1
+                    if has_base {
+                        level = base_level
+                    } else if has_opp || has_num {
+                        let context: i64 = 0
+                        if rtl_base {
+                            let k = open
+                            while k > 0 {
+                                k -= 1
+                                let d = letter_direction(chars[k])
+                                if d != 0 { context = d; break }
+                            }
+                        } else {
+                            let k = i + 1u64
+                            while k < chars.len() {
+                                let d = letter_direction(chars[k])
+                                if d != 0 { context = d; break }
+                                k += 1
+                            }
+                        }
+                        if context == opposite_dir {
+                            level = base_level + 1u8
+                            alternative = base_level.to_i64()
+                        } else {
+                            level = base_level
+                            alternative = (base_level + 1u8).to_i64()
+                        }
+                    }
+                    pairs.push(BracketPair { open, close: i, level, alternative })
+                }
+            }
+        }
+    }
+    pairs
+}
+
+priv fn phantom_before_pair(chars: Vec<u32>, pair: BracketPair, level: u8) -> u32 {
+    if level % 2u8 == 1u8 {
+        let k = pair.close + 1u64
+        while k < chars.len() {
+            let cls = bidi_class(chars[k])
+            if cls == CL_L || cls == CL_R || cls == CL_AL {
+                if cls == CL_AL { return 0x061Cu32 }
+                return 0x200Fu32
+            }
+            k += 1
+        }
+        0x200Fu32
+    } else {
+        0x200Eu32
+    }
+}
+
+priv fn analysis_sequence(
+    chars: Vec<u32>,
+    read_back: Vec<u64>,
+    rtl_base: bool,
+    replaced: Vec<(u64, u32)>,
+    phantoms: Vec<(u64, u32)>,
+) -> Vec<AnalysisChar> {
+    let n = read_back.len()
+    // Number tokens as (start, end) ranges of the read-back.
+    let tokens: Vec<(u64, u64)> = []
+    let k: u64 = 0
+    while k < n {
+        let j = k
+        while j < n && bidi_class(chars[read_back[j]]) == CL_ET { j += 1 }
+        if !(j < n && bidi_class(chars[read_back[j]]) == CL_EN) {
+            k += 1
+            continue
+        }
+        loop {
+            while j < n && bidi_class(chars[read_back[j]]) == CL_EN { j += 1 }
+            if j + 1u64 < n {
+                let cj = bidi_class(chars[read_back[j]])
+                let cj1 = bidi_class(chars[read_back[j + 1u64]])
+                if (cj == CL_CS || cj == CL_ES) && cj1 == CL_EN {
+                    j += 1
+                    continue
+                }
+            }
+            while j < n && bidi_class(chars[read_back[j]]) == CL_ET { j += 1 }
+            break
+        }
+        tokens.push((k, j))
+        k = j
+    }
+    let sequence: Vec<AnalysisChar> = Vec.with_capacity<AnalysisChar>(n + 4u64)
+    for kk in 0..n {
+        let p = read_back[kk]
+        for pi in 0..phantoms.len() {
+            if phantoms[pi].0 == kk {
+                sequence.push(AnalysisChar { ch: phantoms[pi].1, position: -1 })
+            }
+        }
+        let is_token_start = false
+        let token_end: u64 = 0
+        for ti in 0..tokens.len() {
+            if tokens[ti].0 == kk { is_token_start = true; token_end = tokens[ti].1; break }
+        }
+        if is_token_start {
+            // touching_letter before/after
+            let before_letter: i64 = 0
+            let q = kk
+            while q > 0 {
+                q -= 1
+                let c = chars[read_back[q]]
+                if paired_bracket(c) is .Some(_) { break }
+                let cl = bidi_class(c)
+                if cl == CL_WS || cl == CL_ON || cl == CL_CS || cl == CL_ES || cl == CL_ET || cl == CL_NSM || cl == CL_BN { continue }
+                if cl == CL_L { before_letter = 1i64 }
+                else if cl == CL_R || cl == CL_AL { before_letter = 2i64 }
+                break
+            }
+            let after_letter: i64 = 0
+            let q2 = token_end
+            while q2 < n {
+                let c = chars[read_back[q2]]
+                if paired_bracket(c) is .Some(_) { break }
+                let cl = bidi_class(c)
+                if cl == CL_WS || cl == CL_ON || cl == CL_CS || cl == CL_ES || cl == CL_ET || cl == CL_NSM || cl == CL_BN { q2 += 1; continue }
+                if cl == CL_L { after_letter = 1i64 }
+                else if cl == CL_R || cl == CL_AL { after_letter = 2i64 }
+                break
+            }
+            let mark: u32 = 0u32
+            if rtl_base {
+                if before_letter != 1i64 && after_letter == 1i64 { mark = 0x200Eu32 }
+                else if before_letter == 1i64 && after_letter != 1i64 { mark = 0x200Eu32 }
+            } else {
+                // nearest letter in each direction
+                let nb: i64 = 0
+                let q3 = kk
+                while q3 > 0 {
+                    q3 -= 1
+                    let cl = bidi_class(chars[read_back[q3]])
+                    if cl == CL_L { nb = 1i64; break }
+                    if cl == CL_R || cl == CL_AL { nb = 2i64; break }
+                }
+                let na: i64 = 0
+                let q4 = token_end
+                while q4 < n {
+                    let cl = bidi_class(chars[read_back[q4]])
+                    if cl == CL_L { na = 1i64; break }
+                    if cl == CL_R || cl == CL_AL { na = 2i64; break }
+                    q4 += 1
+                }
+                if nb != 0 && na != 0 && nb != 1i64 && na != 1i64 {
+                    mark = if na == 2i64 { 0x200Fu32 } else { 0x200Fu32 }
+                }
+            }
+            if mark != 0u32 {
+                sequence.push(AnalysisChar { ch: mark, position: -1 })
+            }
+        }
+        let ch = chars[p]
+        for ri in 0..replaced.len() {
+            if replaced[ri].0 == p { ch = replaced[ri].1; break }
+        }
+        sequence.push(AnalysisChar { ch, position: p.to_i64() })
+    }
+    sequence
+}
+
+priv fn undo_reordering(chars: Vec<u32>, level_at: Vec<u8>) -> (Vec<u64>, Vec<u32>) {
+    let n = chars.len()
+    let max_level: u8 = 0u8
+    for i in 0..n { if level_at[i] > max_level { max_level = level_at[i] } }
+    let logical: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n { logical.push(i) }
+    for min in 1..=max_level {
+        logical = reverse_runs_at_least(logical, level_at, min, chars)
+    }
+    let out_chars: Vec<u32> = Vec.with_capacity<u32>(n)
+    let out_levels: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        let p = logical[i]
+        out_chars.push(chars[p])
+        out_levels.push(level_at[p])
+    }
+    let mirrored = mirror_at_odd_levels(out_chars, out_levels)
+    (logical, mirrored)
+}
+
+pub fn visual_to_logical(visual: Vec<VisualChar>, rtl_base: bool) -> Vec<VisualChar> {
+    if visual.len() == 0 { return visual.clone() }
+    let n = visual.len()
+    let chars: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0..n { chars.push(visual[i].ch) }
+    let read_back: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n { read_back.push(i) }
+    if rtl_base {
+        read_back = reverse_clusters(read_back, chars)
+    }
+    let pairs = bracket_pairs(chars, rtl_base)
+    let open_pairs: Vec<u64> = []
+    for i in 0..pairs.len() {
+        if pairs[i].alternative >= 0 { open_pairs.push(i) }
+    }
+    let masks: Vec<u32> = []
+    if open_pairs.len() > 4u64 {
+        masks.push(0u32)
+    } else {
+        let total = 1u32 << open_pairs.len().to_u32()
+        for m in 0..total { masks.push(m) }
+        // sort by popcount ascending (stable insertion sort)
+        for a in 1..masks.len() {
+            let key = masks[a]
+            let b = a
+            while b > 0 && popcount(masks[b - 1u64]) > popcount(key) {
+                masks[b] = masks[b - 1u64]
+                b -= 1
+            }
+            masks[b] = key
+        }
+    }
+    let read_back_index: Vec<u64> = Vec.with_capacity<u64>(n)
+    for _ in 0..n { read_back_index.push(0) }
+    for k in 0..n { read_back_index[read_back[k]] = k }
+    let replaced: Vec<(u64, u32)> = []
+    for i in 0..n {
+        let c = chars[i]
+        if paired_bracket(c) is .Some(_) {
+            let in_pair = false
+            for pi in 0..pairs.len() {
+                if pairs[pi].open == i || pairs[pi].close == i { in_pair = true; break }
+            }
+            if in_pair {
+                if rtl_base { replaced.push((i, mirror_char(c))) }
+            } else {
+                replaced.push((i, 0x00A6u32))
+            }
+        }
+    }
+    let first: Option<(Vec<u64>, Vec<u32>)> = .None
+    for mi in 0..masks.len() {
+        let mask = masks[mi]
+        let phantoms: Vec<(u64, u32)> = []
+        for pi in 0..pairs.len() {
+            if pairs[pi].alternative < 0 { continue }
+            let flipped = false
+            for bi in 0..open_pairs.len() {
+                if open_pairs[bi] == pi && (mask & (1u32 << bi.to_u32())) != 0u32 {
+                    flipped = true
+                    break
+                }
+            }
+            let level: u8 = if flipped { pairs[pi].alternative.to_u8() } else { pairs[pi].level }
+            let opener: u64 = if rtl_base { pairs[pi].close } else { pairs[pi].open }
+            phantoms.push((read_back_index[opener], phantom_before_pair(chars, pairs[pi], level)))
+        }
+        let sequence = analysis_sequence(chars, read_back, rtl_base, replaced, phantoms)
+        let level_at = resolved_levels(sequence, rtl_base, n)
+        let (logical, out_chars) = undo_reordering(chars, level_at)
+        let display = display_order(out_chars, rtl_base)
+        let same = display.len() == chars.len()
+        if same {
+            for i in 0..chars.len() { if display[i] != chars[i] { same = false; break } }
+        }
+        if same {
+            first = .Some((logical, out_chars))
+            break
+        }
+        if first is .None {
+            first = .Some((logical, out_chars))
+        }
+    }
+    let out: Vec<VisualChar> = []
+    if first is .Some((logical, out_chars)) {
+        for i in 0..logical.len() {
+            let p = logical[i]
+            out.push(VisualChar { ch: out_chars[i], item: visual[p].item })
+        }
+    }
+    out
+}
+
+priv fn popcount(x: u32) -> u32 {
+    let v = x
+    let n: u32 = 0
+    while v != 0u32 {
+        if v % 2u32 == 1u32 { n += 1u32 }
+        v = v / 2u32
+    }
+    n
+}
+
+priv fn display_order(chars: Vec<u32>, rtl_base: bool) -> Vec<u32> {
+    let n = chars.len()
+    if n == 0 { return [] }
+    let sequence: Vec<AnalysisChar> = Vec.with_capacity<AnalysisChar>(n)
+    for i in 0..n {
+        sequence.push(AnalysisChar { ch: chars[i], position: i.to_i64() })
+    }
+    let level_at = resolved_levels(sequence, rtl_base, n)
+    let max_level: u8 = 0u8
+    for i in 0..n { if level_at[i] > max_level { max_level = level_at[i] } }
+    let display: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n { display.push(i) }
+    if max_level >= 1u8 {
+        let min = max_level
+        while min >= 1u8 {
+            display = reverse_runs_at_least(display, level_at, min, chars)
+            min -= 1u8
+        }
+    }
+    let out: Vec<u32> = Vec.with_capacity<u32>(n)
+    let levels: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        let p = display[i]
+        out.push(chars[p])
+        levels.push(level_at[p])
+    }
+    mirror_at_odd_levels(out, levels)
+}
+
+pub fn logical_to_visual(text: str, rtl_base: bool) -> str {
+    let chars: Vec<u32> = Vec.with_capacity<u32>(text.len())
+    for c in text.chars() { chars.push(char_u32(c)) }
+    let out_chars = display_order(chars, rtl_base)
+    let out = ""
+    for i in 0..out_chars.len() { std.text.push_scalar(mut out, out_chars[i]) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Line item ordering
+// ---------------------------------------------------------------------------
+
+pub struct BidiItem {
+    pub text: str
+    pub x: f32
+    pub width: f32
+    pub font_size: f32
+}
+
+priv fn joins_number(c: u32) -> bool {
+    let cls = bidi_class(c)
+    cls == CL_EN || cls == CL_AN || cls == CL_ES || cls == CL_CS || cls == CL_ET
+}
+
+pub fn logical_line_order(
+    items: Vec<BidiItem>,
+    text_is_visual: bool,
+    word_gap: Option<f32>,
+    rtl_base: bool,
+) -> Vec<(u64, str)> {
+    let n = items.len()
+    let visual: Vec<VisualChar> = []
+    let counts: Vec<u64> = Vec.with_capacity<u64>(n)
+    for _ in 0..n { counts.push(0) }
+    let have_prev = false
+    let prev_right: f32 = 0.0
+    let prev_last: u32 = 0u32
+    let have_prev_last = false
+    let prev_em: f32 = 1.0e9
+    for index in 0..n {
+        let it = items[index]
+        let display: str = if text_is_visual { it.text.clone() } else { logical_to_visual(it.text, rtl_base) }
+        if have_prev {
+            let first_c: Option<u32> = bidi_first_cp(display)
+            let numeric_junction = have_prev_last && joins_number(prev_last) && first_c is .Some(c) && joins_number(c)
+            let floor: f32 = if numeric_junction {
+                std.f32.max(it.font_size, 1.0) * 0.3
+            } else if word_gap is .Some(fg) {
+                fg * std.f32.max(std.f32.min(it.font_size, prev_em), 1.0)
+            } else {
+                std.f32.max(it.font_size, 1.0) * 0.1
+            }
+            if it.x - prev_right > floor {
+                visual.push(VisualChar { ch: 32u32, item: -1 })
+            }
+        }
+        let end = it.x + std.f32.max(it.width, 0.0)
+        if !have_prev || end > prev_right { prev_right = end }
+        have_prev = true
+        let last_c: Option<u32> = bidi_last_cp(display)
+        if last_c is .Some(c) { prev_last = c; have_prev_last = true }
+        prev_em = it.font_size
+        let cnt: u64 = 0
+        for c in display.chars() {
+            cnt += 1
+            visual.push(VisualChar { ch: char_u32(c), item: index.to_i64() })
+        }
+        counts[index] = cnt
+    }
+    let logical = visual_to_logical(visual, rtl_base)
+    // Strong positions per item.
+    let strong_positions: Vec<Vec<u64>> = []
+    for _ in 0..n { strong_positions.push([]) }
+    for at in 0..logical.len() {
+        let v = logical[at]
+        if v.item >= 0 {
+            let idx = v.item.to_u64()
+            if bidi_is_alnum_cp(logical[at].ch) && !is_combining_mark(logical[at].ch) {
+                strong_positions[idx].push(at)
+            }
+        }
+    }
+    let reading: Vec<u64> = []
+    for i in 0..n {
+        if strong_positions[i].len() > 0 { reading.push(i) }
+    }
+    // sort by median strong position
+    for a in 1..reading.len() {
+        let key = reading[a]
+        let kpos = strong_positions[key][strong_positions[key].len() / 2u64]
+        let b = a
+        while b > 0 {
+            let prev = reading[b - 1u64]
+            let ppos = strong_positions[prev][strong_positions[prev].len() / 2u64]
+            if ppos > kpos {
+                reading[b] = reading[b - 1u64]
+                b -= 1
+            } else { break }
+        }
+        reading[b] = key
+    }
+    // Runs of punctuation-only items.
+    let k: u64 = 0
+    while k < n {
+        if counts[k] == 0 || strong_positions[k].len() > 0 { k += 1; continue }
+        let run_start = k
+        while k < n && strong_positions[k].len() == 0 { k += 1 }
+        let run: Vec<u64> = []
+        for i in run_start..k { if counts[i] > 0 { run.push(i) } }
+        let left: i64 = -1
+        let li = run_start
+        while li > 0 {
+            li -= 1
+            if strong_positions[li].len() > 0 { left = li.to_i64(); break }
+        }
+        let right: i64 = -1
+        let ri = k
+        while ri < n {
+            if strong_positions[ri].len() > 0 { right = ri.to_i64(); break }
+            ri += 1
+        }
+        if left >= 0 && run.len() > 0 {
+            let l = left.to_u64()
+            let lx = items[l].x
+            let lw = items[l].width
+            let lmin = std.f32.min(lx, lx + lw)
+            let lmax = std.f32.max(lx, lx + lw)
+            let marks: u64 = 0
+            for rj in 0..run.len() {
+                let i = run[rj]
+                let x = items[i].x
+                let all_marks = true
+                for c in items[i].text.chars() {
+                    if !is_combining_mark(c) { all_marks = false; break }
+                }
+                if all_marks && x >= lmin && x < lmax { marks += 1 } else { break }
+            }
+            if marks > 0 {
+                let at: u64 = 0
+                for p in 0..reading.len() {
+                    if reading[p] == l { at = p + 1u64; break }
+                }
+                let marks_items: Vec<u64> = []
+                for rj in 0..marks { marks_items.push(run[rj]) }
+                let new_run: Vec<u64> = []
+                for rj in marks..run.len() { new_run.push(run[rj]) }
+                run = new_run
+                for off in 0..marks_items.len() {
+                    reading = vec_insert_u64(reading, at + off, marks_items[off])
+                }
+                if run.len() == 0 { continue }
+            }
+        }
+        // place
+        let place_l: u64 = 0
+        let place_r: u64 = 0
+        if left >= 0 {
+            for p in 0..reading.len() { if reading[p] == left.to_u64() { place_l = p; break } }
+        }
+        if right >= 0 {
+            for p in 0..reading.len() { if reading[p] == right.to_u64() { place_r = p; break } }
+        }
+        let insert_at: u64 = 0
+        let reversed = false
+        if left >= 0 && right >= 0 {
+            if place_l < place_r { insert_at = place_l + 1u64; reversed = false }
+            else { insert_at = place_r + 1u64; reversed = true }
+        } else if left < 0 && right >= 0 {
+            if place_r == 0 { insert_at = 0; reversed = false }
+            else { insert_at = reading.len(); reversed = true }
+        } else if left >= 0 && right < 0 {
+            if place_l + 1u64 == reading.len() { insert_at = reading.len(); reversed = false }
+            else { insert_at = 0; reversed = true }
+        } else {
+            insert_at = 0
+            reversed = rtl_base
+        }
+        if reversed {
+            let rev: Vec<u64> = []
+            let q = run.len()
+            while q > 0 { q -= 1; rev.push(run[q]) }
+            run = rev
+        }
+        for off in 0..run.len() {
+            reading = vec_insert_u64(reading, insert_at + off, run[off])
+        }
+    }
+    // Hand out stretches of the logical line.
+    let chars: Vec<u32> = []
+    for i in 0..logical.len() {
+        if logical[i].item >= 0 { chars.push(logical[i].ch) }
+    }
+    let cursor: u64 = 0
+    let result: Vec<(u64, str)> = []
+    for ri in 0..reading.len() {
+        let index = reading[ri]
+        let take = counts[index]
+        let s = ""
+        for _ in 0..take {
+            if cursor < chars.len() {
+                std.text.push_scalar(mut s, chars[cursor])
+                cursor += 1
+            }
+        }
+        result.push((index, s))
+    }
+    for i in 0..n {
+        if counts[i] == 0 { result.push((i, "")) }
+    }
+    result
+}
+
+priv fn vec_insert_u64(v: Vec<u64>, at: u64, x: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(v.len() + 1u64)
+    for i in 0..v.len() {
+        if i == at { out.push(x) }
+        out.push(v[i])
+    }
+    if at >= v.len() { out.push(x) }
+    out
+}
+
+priv fn char_u32(c: std.text.Char) -> u32 { c }
+
+priv fn bidi_first_cp(s: str) -> Option<u32> {
+    for c in s.chars() { return .Some(c) }
+    .None
+}
+
+priv fn bidi_last_cp(s: str) -> Option<u32> {
+    let last: Option<u32> = .None
+    for c in s.chars() { last = .Some(c) }
+    last
+}
+
+priv fn bidi_is_alnum_cp(c: u32) -> bool {
+    (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
+        || (c >= 0xC0u32 && c <= 0x24Fu32) || (c >= 0x370u32 && c <= 0x4FFu32)
+        || (c >= 0x590u32 && c <= 0x6FFu32) || (c >= 0x750u32 && c <= 0x77Fu32)
+        || (c >= 0x900u32 && c <= 0x97Fu32) || (c >= 0x4E00u32 && c <= 0x9FFFu32)
+        || (c >= 0xFB50u32 && c <= 0xFDFFu32) || (c >= 0xFE70u32 && c <= 0xFEFFu32)
+}

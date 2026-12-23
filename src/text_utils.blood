@@ -1,0 +1,306 @@
+namespace pdf_inspector
+
+// Character classification and text utility helpers, ported from
+// reference/pdf-inspector/src/text_utils.rs.
+
+pub fn text_is_horizontal_item(item: TextItem) -> bool {
+    let r = std.f32.rem_euclid(item.rotation, 360.0)
+    r <= 45.0 || r >= 135.0
+}
+
+pub fn is_upside_down(item: TextItem) -> bool {
+    text_is_horizontal_item(item) && !is_upright(item)
+}
+
+pub fn baseline_y(item: TextItem) -> f32 {
+    if is_upside_down(item) { item.y + item.height } else { item.y }
+}
+
+pub fn item_line_y(item: TextItem) -> f32 {
+    baseline_y(item) - item.baseline_shift
+}
+
+pub fn cross_extent(item: TextItem) -> f32 {
+    if item.rotation == 0.0 { item.height } else { item.font_size }
+}
+
+pub fn effective_width(item: TextItem) -> f32 {
+    if item.width > 0.0 { item.width } else { count_cps(item.text).to_f32() * item.font_size * 0.5 }
+}
+
+pub fn effective_height(item: TextItem) -> f32 {
+    item.height
+}
+
+pub fn render_mode_paints(mode: i32) -> bool {
+    !(mode == 3 || mode == 7)
+}
+
+pub fn white_fill_hides(mode: i32, fill_is_white: bool) -> bool {
+    fill_is_white && (mode == 0 || mode == 4 || mode == 7)
+}
+
+pub fn rtl_line_base(items: Vec<TextItem>, page_rtl: bool) -> bool {
+    let all = ""
+    for i in 0..items.len() { all.push(items[i].text) }
+    if is_rtl_text(all) { return true }
+    if !page_rtl { return false }
+    let any_rtl = false
+    for i in 0..items.len() {
+        for c in items[i].text.chars() {
+            if is_rtl_char(c) { any_rtl = true; break }
+        }
+        if any_rtl { break }
+    }
+    if !any_rtl { return false }
+    let left_idx: i64 = -1
+    let right_idx: i64 = -1
+    let left_x: f32 = 1.0e9
+    let right_end: f32 = -1.0e9
+    for i in 0..items.len() {
+        let it = items[i]
+        let has_letter = false
+        for c in it.text.chars() {
+            if is_alphabetic_cp(c) && !is_combining_mark(c) { has_letter = true; break }
+        }
+        if !has_letter { continue }
+        if it.x < left_x { left_x = it.x; left_idx = i.to_i64() }
+        let end = it.x + it.width
+        if end > right_end { right_end = end; right_idx = i.to_i64() }
+    }
+    if left_idx < 0 || right_idx < 0 { return false }
+    let left_letter: Option<u32> = .None
+    for c in items[left_idx.to_u64()].text.chars() {
+        if is_alphabetic_cp(c) && !is_combining_mark(c) { left_letter = .Some(c); break }
+    }
+    let right_letter: Option<u32> = .None
+    for c in items[right_idx.to_u64()].text.chars() {
+        if is_alphabetic_cp(c) && !is_combining_mark(c) { right_letter = .Some(c) }
+    }
+    if left_letter is .Some(l) && right_letter is .Some(r) {
+        if !is_rtl_char(l) && !is_rtl_char(r) { return false }
+    }
+    true
+}
+
+pub fn stored_in_visual_order(items: Vec<TextItem>, candidates: Vec<u64>, logical_ops: u32, visual_ops: u32) -> bool {
+    if candidates.len() == 0 { return false }
+    let rightward: u32 = visual_ops
+    let leftward: u32 = logical_ops
+    for k in 1..candidates.len() {
+        let a = items[candidates[k - 1u64]]
+        let b = items[candidates[k]]
+        let h = std.f32.max(std.f32.max(a.height, b.height), 1.0)
+        if std.f32.abs(a.y - b.y) > h * 0.5 { continue }
+        if b.x > a.x + 0.1 { rightward += 1u32 }
+        else if b.x < a.x - 0.1 { leftward += 1u32 }
+    }
+    leftward <= rightward
+}
+
+pub fn fix_visual_order_rtl(
+    mut items: Vec<TextItem>,
+    candidates: Vec<u64>,
+    logical_ops: u32,
+    visual_ops: u32,
+    logical_text_items: Vec<u64>,
+) -> bool {
+    let all = ""
+    for i in 0..items.len() { all.push(items[i].text) }
+    let page_rtl = is_rtl_text(all)
+    if !stored_in_visual_order(items, candidates, logical_ops, visual_ops) {
+        for index in 0..items.len() {
+            let is_logical = false
+            for k in 0..logical_text_items.len() {
+                if logical_text_items[k] == index { is_logical = true; break }
+            }
+            if is_logical { continue }
+            let has_pf = false
+            for c in items[index].text.chars() {
+                if is_presentation_form(c) { has_pf = true; break }
+            }
+            if !has_pf { continue }
+            let rtl = page_rtl || is_rtl_text(items[index].text)
+            let visual: Vec<VisualChar> = []
+            for c in items[index].text.chars() {
+                visual.push(VisualChar { ch: char_u32(c), item: -1 })
+            }
+            let logical = visual_to_logical(visual, rtl)
+            let out = ""
+            for k in 0..logical.len() { std.text.push_scalar(mut out, logical[k].ch) }
+            items[index].text = out
+        }
+        return false
+    }
+    for k in 0..logical_text_items.len() {
+        let index = logical_text_items[k]
+        if index >= items.len() { continue }
+        let has_rtl = false
+        for c in items[index].text.chars() {
+            if is_rtl_char(c) { has_rtl = true; break }
+        }
+        if !has_rtl { continue }
+        let rtl = page_rtl || is_rtl_text(items[index].text)
+        items[index].text = logical_to_visual(items[index].text, rtl)
+    }
+    true
+}
+
+pub fn reorder_bidi_line(items: Vec<TextItem>, rtl_base: bool) -> Vec<TextItem> {
+    let n = items.len()
+    let bi: Vec<BidiItem> = Vec.with_capacity<BidiItem>(n)
+    for i in 0..n {
+        bi.push(BidiItem { text: items[i].text.clone(), x: items[i].x, width: items[i].width, font_size: items[i].font_size })
+    }
+    let order = logical_line_order(bi, false, .None, rtl_base)
+    let out: Vec<TextItem> = Vec.with_capacity<TextItem>(n)
+    for i in 0..order.len() {
+        out.push(items[order[i].0].clone())
+    }
+    out
+}
+
+pub fn sort_line_items(items: Vec<TextItem>, page_rtl: bool) -> Vec<TextItem> {
+    let has_rtl = false
+    for i in 0..items.len() {
+        for c in items[i].text.chars() {
+            if is_rtl_char(c) { has_rtl = true; break }
+        }
+        if has_rtl { break }
+    }
+    if has_rtl {
+        let rtl_base = rtl_line_base(items, page_rtl)
+        let sorted = sort_by_x(items)
+        return reorder_bidi_line(sorted, rtl_base)
+    }
+    let any_text = false
+    let all_upside = true
+    for i in 0..items.len() {
+        if items[i].item_type is .Text {
+            any_text = true
+            if !is_upside_down(items[i]) { all_upside = false }
+        }
+    }
+    let upside = any_text && all_upside
+    if upside {
+        let out: Vec<TextItem> = Vec.with_capacity<TextItem>(items.len())
+        for i in 0..items.len() { out.push(items[i].clone()) }
+        for a in 1..out.len() {
+            let key = out[a].clone()
+            let kx = -(key.x + key.width)
+            let b = a
+            while b > 0 && -(out[b - 1u64].x + out[b - 1u64].width) > kx {
+                out[b] = out[b - 1u64].clone()
+                b -= 1
+            }
+            out[b] = key
+        }
+        return out
+    }
+    sort_by_x(items)
+}
+
+priv fn sort_by_x(items: Vec<TextItem>) -> Vec<TextItem> {
+    let out: Vec<TextItem> = Vec.with_capacity<TextItem>(items.len())
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    for a in 1..out.len() {
+        let key = out[a].clone()
+        let b = a
+        while b > 0 && out[b - 1u64].x > key.x {
+            out[b] = out[b - 1u64].clone()
+            b -= 1
+        }
+        out[b] = key
+    }
+    out
+}
+
+pub fn text_sort_rtl_cell_items(items: Vec<TextItem>) -> Vec<TextItem> {
+    let out: Vec<TextItem> = Vec.with_capacity<TextItem>(items.len())
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    // sort by line_y descending
+    for a in 1..out.len() {
+        let key = out[a].clone()
+        let ky = item_line_y(key)
+        let b = a
+        while b > 0 && item_line_y(out[b - 1u64]) < ky {
+            out[b] = out[b - 1u64].clone()
+            b -= 1
+        }
+        out[b] = key
+    }
+    let start: u64 = 0
+    while start < out.len() {
+        let y0 = item_line_y(out[start])
+        let end = start + 1u64
+        while end < out.len() && std.f32.abs(item_line_y(out[end]) - y0) <= 2.0 { end += 1 }
+        // sort segment by x ascending
+        let seg: Vec<TextItem> = Vec.with_capacity<TextItem>(end - start)
+        for i in start..end { seg.push(out[i].clone()) }
+        let sorted = sort_by_x(seg)
+        let reordered = reorder_bidi_line(sorted, true)
+        for i in 0..reordered.len() { out[start + i] = reordered[i].clone() }
+        start = end
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Page-number expressions
+// ---------------------------------------------------------------------------
+
+priv fn all_ascii_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for c in s.chars() {
+        if !(c >= 48u32 && c <= 57u32) { return false }
+    }
+    true
+}
+
+pub fn is_explicit_page_number_expression(text: str) -> bool {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 { return false }
+    if trimmed.len() <= 4u64 && all_ascii_digits(trimmed) { return true }
+    if trimmed.len() >= 3u64 && trimmed.starts_with("-") && trimmed.ends_with("-") {
+        let inner = trimmed[1..trimmed.len() - 1u64].trim()
+        if all_ascii_digits(inner) { return true }
+    }
+    let lower = trimmed.lower()
+    if lower.starts_with("page") {
+        let rest = lower[4..]
+        let words = rest.split_whitespace()
+        if words.len() >= 3u64 && all_ascii_digits(words[0]) && words[1] == "of" && all_ascii_digits(words[2]) { return true }
+        if words.len() >= 2u64 && words[0] == "of" && all_ascii_digits(words[1]) { return true }
+        if words.len() == 0u64 { return true }
+        if words.len() == 1u64 {
+            if words[0] == "of" { return true }
+            return all_ascii_digits(words[0])
+        }
+        if words.len() == 2u64 && words[0] == "of" { return all_ascii_digits(words[1]) }
+        if words.len() == 3u64 && words[1] == "of" { return all_ascii_digits(words[0]) && all_ascii_digits(words[2]) }
+        return false
+    }
+    let words = lower.split_whitespace()
+    if words.len() == 3u64 && words[1] == "of" {
+        return all_ascii_digits(words[0]) && all_ascii_digits(words[2])
+    }
+    false
+}
+
+pub fn is_page_number_line(text: str) -> bool {
+    if is_explicit_page_number_expression(text) { return true }
+    let lower = text.trim().lower()
+    if !lower.starts_with("page") { return false }
+    let rest = lower[4..].trim_start()
+    let has_num = false
+    let i: u64 = 0
+    let bytes = rest.len()
+    while i < bytes {
+        let b = rest.byte(i)
+        if b >= '0' && b <= '9' { has_num = true; i += 1 } else { break }
+    }
+    if !has_num { return false }
+    if i >= bytes { return true }
+    let b = rest.byte(i)
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}

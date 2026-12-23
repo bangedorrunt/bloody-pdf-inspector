@@ -1,0 +1,481 @@
+namespace pdf_inspector
+
+// Font statistics, heading detection, and document structure analysis,
+// ported from reference/pdf-inspector/src/markdown/analysis.rs.
+
+pub struct FontStats {
+    pub most_common_size: f32
+    pub size_counts: Vec<(i32, u64)>
+    pub total_lines: u64
+}
+
+priv fn stats_add(mut counts: Vec<(i32, u64)>, key: i32) {
+    for i in 0..counts.len() {
+        if counts[i].0 == key {
+            counts[i].1 += 1u64
+            return
+        }
+    }
+    counts.push((key, 1u64))
+}
+
+priv fn stats_count(counts: Vec<(i32, u64)>, key: i32) -> u64 {
+    for i in 0..counts.len() {
+        if counts[i].0 == key { return counts[i].1 }
+    }
+    0u64
+}
+
+pub fn font_size_rarity(font_size: f32, stats: FontStats) -> f32 {
+    if stats.total_lines == 0u64 { return 0.0 }
+    let key = (font_size * 10.0).to_i32()
+    let count = stats_count(stats.size_counts, key)
+    1.0 - (count.to_f32() / stats.total_lines.to_f32())
+}
+
+pub fn calculate_font_stats_from_items(items: Vec<TextItem>) -> FontStats {
+    let counts: Vec<(i32, u64)> = []
+    for i in 0..items.len() {
+        let it = items[i]
+        if it.font_size >= 9.0 {
+            let key = (it.font_size * 10.0).to_i32()
+            stats_add(mut counts, key)
+        }
+    }
+    let total: u64 = 0
+    for i in 0..counts.len() { total += counts[i].1 }
+    let best_key: i32 = 120
+    let best_count: u64 = 0
+    let found = false
+    for i in 0..counts.len() {
+        let (key, count) = counts[i]
+        if !found || count > best_count || (count == best_count && key < best_key) {
+            best_key = key
+            best_count = count
+            found = true
+        }
+    }
+    let most_common = if found { best_key.to_f32() / 10.0 } else { 12.0 }
+    FontStats { most_common_size: most_common, size_counts: counts, total_lines: total }
+}
+
+pub fn calculate_font_stats(lines: Vec<TextLine>) -> FontStats {
+    let counts: Vec<(i32, u64)> = []
+    for li in 0..lines.len() {
+        let line = lines[li]
+        if line.items.len() > 0 {
+            let first = line.items[0]
+            if first.font_size >= 9.0 {
+                let key = (first.font_size * 10.0).to_i32()
+                stats_add(mut counts, key)
+            }
+        }
+    }
+    let total: u64 = 0
+    for i in 0..counts.len() { total += counts[i].1 }
+    let best_key: i32 = 120
+    let best_count: u64 = 0
+    let found = false
+    for i in 0..counts.len() {
+        let (key, count) = counts[i]
+        if !found || count > best_count || (count == best_count && key < best_key) {
+            best_key = key
+            best_count = count
+            found = true
+        }
+    }
+    let most_common = if found { best_key.to_f32() / 10.0 } else { 12.0 }
+    FontStats { most_common_size: most_common, size_counts: counts, total_lines: total }
+}
+
+pub fn bold_heading_level(tiers: Vec<f32>) -> u64 {
+    let level = tiers.len() + 1u64
+    std.num.clamp<u64>(level, 2u64, 6u64)
+}
+
+pub fn has_dot_leaders(text: str) -> bool {
+    if text.contains("....") { return true }
+    let spaced_run: u64 = 0
+    let prev_space = true
+    let prev_dot = false
+    for ch in text.chars() {
+        if ch == 46u32 && prev_space { spaced_run += 1u64 }
+        else if ch == 32u32 && prev_dot { }
+        else { spaced_run = 0u64 }
+        if spaced_run >= 4u64 { return true }
+        prev_space = ch == 32u32
+        prev_dot = ch == 46u32
+    }
+    let dot_groups: u64 = 0
+    let consecutive: u64 = 0
+    for ch in text.chars() {
+        if ch == 46u32 { consecutive += 1u64 }
+        else {
+            if consecutive >= 3u64 { dot_groups += 1u64 }
+            consecutive = 0u64
+        }
+    }
+    if consecutive >= 3u64 { dot_groups += 1u64 }
+    dot_groups >= 2u64
+}
+
+pub fn is_leader_continuation(text: str) -> bool {
+    let dots: u64 = 0
+    for ch in text.chars() {
+        if ch == 46u32 { dots += 1u64 }
+        else if ch == 32u32 { }
+        else { return false }
+    }
+    dots >= 2u64
+}
+
+pub fn trailing_leader_dots(text: str) -> u64 {
+    let chars: Vec<std.text.Char> = []
+    for c in text.chars() { chars.push(c) }
+    let dots: u64 = 0
+    let i = chars.len()
+    while i > 0 {
+        i -= 1
+        let c = chars[i]
+        if c == 46u32 { dots += 1u64 }
+        else if c == 32u32 { }
+        else { break }
+    }
+    dots
+}
+
+pub fn is_toc_entry_line(text: str) -> bool {
+    let trimmed = text.trim_end()
+    let chars: Vec<std.text.Char> = []
+    for c in trimmed.chars() { chars.push(c) }
+    let digits: u64 = 0
+    let i = chars.len()
+    while i > 0 {
+        i -= 1
+        let c = chars[i]
+        if c >= 48u32 && c <= 57u32 { digits += 1u64 } else { break }
+    }
+    if digits == 0u64 || digits > 4u64 { return false }
+    // find byte offset of the number start
+    let cut = trimmed.len()
+    let k: u64 = 0
+    while k < digits {
+        cut -= 1u64
+        k += 1u64
+    }
+    let before = trimmed[0..cut].trim_end()
+    let bchars: Vec<std.text.Char> = []
+    for c in before.chars() { bchars.push(c) }
+    let dots: u64 = 0
+    let j = bchars.len()
+    while j > 0 {
+        j -= 1
+        if bchars[j] == 46u32 { dots += 1u64 } else { break }
+    }
+    dots >= 3u64
+}
+
+pub fn is_toc_marker_heading(text: str) -> bool {
+    let t = text.trim().trim_matches(":").trim().lower()
+    t == "contents" || t == "table of contents"
+}
+
+pub fn starts_with_numbering_prefix(t: str) -> bool {
+    let words = t.split_whitespace()
+    if words.len() == 0u64 { return false }
+    let first = words[0]
+    if first.len() == 0u64 { return false }
+    let last_b: u8 = 0u8
+    for c in first.chars() { last_b = c.to_u8() }
+    let has_delimiter = last_b == 46u8 || last_b == 41u8 || last_b == 58u8
+    let token = first.trim_matches(".:)")
+    if token.len() == 0u64 { return false }
+    let parts = token.split(".")
+    let decimal = parts.len() > 0u64
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.len() == 0u64 || p.len() > 3u64 { decimal = false; break }
+        for c in p.chars() {
+            if !(c >= 48u32 && c <= 57u32) { decimal = false; break }
+        }
+        if !decimal { break }
+    }
+    if decimal { return has_delimiter || parts.len() >= 2u64 }
+    has_delimiter && roman_value(token) is .Some(_)
+}
+
+pub fn looks_title_case(t: str) -> bool {
+    let minor = ["a", "an", "the", "of", "and", "or", "for", "to", "in", "on", "at", "by", "with", "from", "as", "is", "are", "that", "than", "into"]
+    let content: u64 = 0
+    let capitalized: u64 = 0
+    let words = t.split_whitespace()
+    for wi in 0..words.len() {
+        let w = words[wi]
+        let cleaned = ""
+        for c in w.chars() {
+            if is_alphabetic_cp(c) { std.text.push_scalar(mut cleaned, c) }
+        }
+        if cleaned.len() == 0u64 { continue }
+        let lower = cleaned.lower()
+        let is_minor = false
+        for k in 0..minor.len() {
+            if lower == minor[k] { is_minor = true; break }
+        }
+        if is_minor { continue }
+        content += 1u64
+        for c in cleaned.chars() {
+            if is_upper_cp(c) { capitalized += 1u64 }
+            break
+        }
+    }
+    content == 0u64 || capitalized == content
+}
+
+priv fn is_equation_number(s: str) -> bool {
+    if !s.starts_with("(") || !s.ends_with(")") { return false }
+    let inner = s[1..s.len() - 1u64]
+    if inner.len() == 0u64 || inner.len() > 3u64 { return false }
+    for c in inner.chars() {
+        if !(c >= 48u32 && c <= 57u32) { return false }
+    }
+    true
+}
+
+pub fn is_heading_fragment(text: str) -> bool {
+    let t = text.trim_end()
+    let words = t.split_whitespace()
+    if words.len() <= 2u64 {
+        for c in t.chars() {
+            if is_alphabetic_cp(c) {
+                if is_lower_cp(c) { return true }
+                break
+            }
+        }
+    }
+    // equation-number suffix with math evidence
+    if words.len() > 0u64 {
+        let last = words[words.len() - 1u64]
+        if is_equation_number(last) {
+            if words.len() >= 2u64 {
+                let prev_word = words[words.len() - 2u64]
+                let page_ok = parse_u32_simple(prev_word)
+                let total_ok = parse_u32_simple(last.trim_matches("()"))
+                if page_ok is .Some(pg) && total_ok is .Some(tot) && pg <= tot { return true }
+            }
+            let punct_before = words.len() >= 2u64 && (words[words.len() - 2u64].ends_with(",") || words[words.len() - 2u64].ends_with(":"))
+            let has_math_op = false
+            for c in t.chars() {
+                if c == 61u32 || c == 60u32 || c == 62u32 || c == 0x2264u32 || c == 0x2265u32 || c == 0x226Au32 || c == 0x226Bu32 || c == 0x2248u32 || c == 0x2260u32 || c == 0xB1u32 || c == 0x2211u32 || c == 0x222Bu32 || c == 0x221Au32 || c == 0x221Du32 {
+                    has_math_op = true
+                    break
+                }
+            }
+            if punct_before || has_math_op { return true }
+        }
+    }
+    if t.ends_with(":") {
+        for wi in 0..words.len() {
+            if is_equation_number(words[wi]) { return true }
+        }
+    }
+    // dangling clause
+    let ends_punct = false
+    for c in t.chars() {
+        if c == 46u32 || c == 33u32 || c == 63u32 || c == 58u32 || c == 59u32 || c == 41u32 || c == 93u32 { ends_punct = true }
+    }
+    // check last char specifically
+    let last_c: std.text.Char = 0u32
+    for c in t.chars() { last_c = c }
+    ends_punct = last_c == 46u32 || last_c == 33u32 || last_c == 63u32 || last_c == 58u32 || last_c == 59u32 || last_c == 41u32 || last_c == 93u32
+    if !ends_punct && !looks_title_case(t) && !starts_with_numbering_prefix(t) {
+        if words.len() > 0u64 {
+            let last = words[words.len() - 1u64]
+            let word = ""
+            for c in last.chars() {
+                if is_alnum_cp(c) { std.text.push_scalar(mut word, c) }
+            }
+            let lw = word.lower()
+            if lw == "equals" || lw == "denotes" || lw == "implies" || lw == "satisfies" || lw == "signifies" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn parse_u32_simple(s: str) -> Option<u32> {
+    if s.len() == 0u64 { return .None }
+    let v: u32 = 0u32
+    for c in s.chars() {
+        if c < 48u32 || c > 57u32 { return .None }
+        v = v * 10u32 + (c - 48u32)
+    }
+    .Some(v)
+}
+
+pub fn compute_paragraph_threshold(lines: Vec<TextLine>, base_size: f32) -> f32 {
+    let fallback = base_size * 1.8
+    let gaps: Vec<f32> = []
+    let prev_page: u32 = 0
+    let prev_y: f32 = 0.0
+    let have_prev = false
+    for li in 0..lines.len() {
+        let line = lines[li]
+        if have_prev && line.page == prev_page {
+            let gap = prev_y - line.y
+            if gap > 0.0 && gap < base_size * 10.0 { gaps.push(gap) }
+        }
+        prev_page = line.page
+        prev_y = line.y
+        have_prev = true
+    }
+    if gaps.len() < 5u64 { return fallback }
+    gaps.sort()
+    let median = gaps[gaps.len() / 2u64]
+    std.f32.max(median * 1.3, base_size * 1.5)
+}
+
+pub fn correct_base_size(lines: Vec<TextLine>, base_size: f32) -> f32 {
+    let text_lines: u64 = 0
+    let promoted: Vec<(i32, u64)> = []
+    let promoted_wordy: Vec<(i32, u64)> = []
+    for li in 0..lines.len() {
+        let line = lines[li]
+        let text = line_plain_text(line)
+        let alpha: u64 = 0
+        for c in text.chars() { if is_alphabetic_cp(c) { alpha += 1 } }
+        if alpha < 3u64 { continue }
+        let dominant_size = match dominant_font_size(line) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        text_lines += 1u64
+        if dominant_size / base_size >= 1.2 {
+            let key = (dominant_size * 10.0).round().to_i32()
+            stats_add(mut promoted, key)
+            let trimmed = text.trim()
+            let words = trimmed.split_whitespace()
+            let prose_words: u64 = 0
+            for wi in 0..words.len() {
+                for c in words[wi].chars() {
+                    if is_alphabetic_cp(c) {
+                        if !is_upper_cp(c) { prose_words += 1u64 }
+                        break
+                    }
+                }
+            }
+            let prose_shaped = count_cps(trimmed) >= 30u64 && prose_words * 2u64 >= words.len()
+            if words.len() >= 6u64 || prose_shaped {
+                stats_add(mut promoted_wordy, key)
+            }
+        }
+    }
+    let promoted_total: u64 = 0
+    for i in 0..promoted.len() { promoted_total += promoted[i].1 }
+    if text_lines < 8u64 || promoted_total * 3u64 < text_lines { return base_size }
+    let best_key: i32 = 0
+    let best_count: u64 = 0
+    let found = false
+    for i in 0..promoted.len() {
+        let (key, count) = promoted[i]
+        if !found || count > best_count || (count == best_count && key < best_key) {
+            best_key = key
+            best_count = count
+            found = true
+        }
+    }
+    let corrected = if found { best_key.to_f32() / 10.0 } else { base_size }
+    let key = (corrected * 10.0).round().to_i32()
+    let wordy = stats_count(promoted_wordy, key)
+    let at_size = stats_count(promoted, key)
+    if wordy * 2u64 < at_size { return base_size }
+    corrected
+}
+
+pub fn compute_heading_tiers(lines: Vec<TextLine>, base_size: f32) -> Vec<f32> {
+    let sizes: Vec<f32> = []
+    for li in 0..lines.len() {
+        let line = lines[li]
+        if line.items.len() > 0 {
+            let first = line.items[0]
+            if first.font_size / base_size >= 1.2 {
+                let text = line_plain_text(line)
+                let t = text.trim()
+                let has_alpha = false
+                for c in t.chars() { if is_alphabetic_cp(c) { has_alpha = true; break } }
+                if t.len() > 0u64 && has_alpha { sizes.push(first.font_size) }
+            }
+        }
+    }
+    sizes.sort_by(|a, b| if a > b { .Less } else if a < b { .Greater } else { .Equal })
+    let tiers: Vec<f32> = []
+    for i in 0..sizes.len() {
+        let size = sizes[i]
+        let in_tier = false
+        for k in 0..tiers.len() {
+            if std.f32.abs(tiers[k] - size) < 0.5 { in_tier = true; break }
+        }
+        if !in_tier { tiers.push(size) }
+    }
+    if tiers.len() == 0u64 {
+        let bold_sizes: Vec<f32> = []
+        for li in 0..lines.len() {
+            let line = lines[li]
+            let text = line_plain_text(line)
+            let t = text.trim()
+            let has_alpha = false
+            for c in t.chars() { if is_alphabetic_cp(c) { has_alpha = true; break } }
+            if t.len() > 0u64 && has_alpha && line.items.len() > 0u64 {
+                let it = line.items[0]
+                if it.is_bold && it.font_size / base_size >= 1.05 { bold_sizes.push(it.font_size) }
+            }
+        }
+        bold_sizes.sort_by(|a, b| if a > b { .Less } else if a < b { .Greater } else { .Equal })
+        for i in 0..bold_sizes.len() {
+            let size = bold_sizes[i]
+            let in_tier = false
+            for k in 0..tiers.len() {
+                if std.f32.abs(tiers[k] - size) < 0.5 { in_tier = true; break }
+            }
+            if !in_tier { tiers.push(size) }
+        }
+    }
+    if tiers.len() > 4u64 { tiers.truncate(4u64) }
+    tiers
+}
+
+pub fn line_is_mostly_bold(line: TextLine) -> bool {
+    let bold: u64 = 0
+    let total: u64 = 0
+    for i in 0..line.items.len() {
+        let it = line.items[i]
+        let n = count_cps(it.text.trim())
+        if it.is_bold { bold += n }
+        total += n
+    }
+    total > 0u64 && bold * 2u64 >= total
+}
+
+pub fn detect_header_level(font_size: f32, base_size: f32, tiers: Vec<f32>, is_bold: bool) -> Option<u64> {
+    let ratio = font_size / base_size
+    if ratio >= 1.05 && ratio < 1.2 && is_bold && tiers.len() > 0u64 {
+        for i in 0..tiers.len() {
+            if std.f32.abs(font_size - tiers[i]) < 0.5 { return .Some(i + 1u64) }
+        }
+    }
+    if ratio < 1.2 { return .None }
+    if tiers.len() > 0u64 {
+        for i in 0..tiers.len() {
+            if std.f32.abs(font_size - tiers[i]) < 0.5 { return .Some(i + 1u64) }
+        }
+        if ratio >= 1.5 {
+            let level = std.num.min<u64>(tiers.len() + 1u64, 4u64)
+            return .Some(level)
+        }
+        return .None
+    }
+    if ratio >= 2.0 { .Some(1u64) }
+    else if ratio >= 1.5 { .Some(2u64) }
+    else if ratio >= 1.25 { .Some(3u64) }
+    else { .Some(4u64) }
+}

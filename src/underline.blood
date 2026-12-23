@@ -1,0 +1,503 @@
+namespace pdf_inspector
+
+// Geometric underline and strikethrough detection.
+// Ported from reference/pdf-inspector/src/extractor/underline.rs.
+
+@derive(Copy)
+pub struct UnderlineRule {
+    pub x1: f32
+    pub x2: f32
+    pub y: f32
+    pub strike_rescued: bool
+}
+
+priv fn underline_rule_width(rule: UnderlineRule) -> f32 {
+    rule.x2 - rule.x1
+}
+
+priv fn underline_is_candidate(item: TextItem) -> bool {
+    if !(item.item_type is .Text) { return false }
+    if item.text.trim().len() == 0 { return false }
+    if item.width <= 0.0 { return false }
+    if !item.advance_known { return false }
+    let r = item.rotation
+    r <= 5.0 || r >= 355.0 || std.f32.abs(r - 180.0) <= 5.0
+}
+
+priv fn underline_baseline_and_up(item: TextItem) -> (f32, f32) {
+    if is_upside_down(item) { (item.y + item.height, -1.0) } else { (item.y, 1.0) }
+}
+
+priv fn underline_rule_in_glyph_band(rule_y: f32, item: TextItem, lo: f32, hi: f32) -> bool {
+    let (base, up) = underline_baseline_and_up(item)
+    let a = base + up * lo
+    let b = base + up * hi
+    rule_y >= std.f32.min(a, b) && rule_y <= std.f32.max(a, b)
+}
+
+priv fn underline_rule_matches(rule: UnderlineRule, item: TextItem) -> bool {
+    let below = std.f32.max(item.font_size * 0.72, 3.0)
+    if !underline_rule_in_glyph_band(rule.y, item, -below, 1.0) { return false }
+    let ix1 = item.x
+    let ix2 = item.x + item.width
+    let overlap = std.f32.min(rule.x2, ix2) - std.f32.max(rule.x1, ix1)
+    overlap >= item.width * 0.6
+}
+
+priv fn underline_rule_strikes(rule: UnderlineRule, item: TextItem) -> bool {
+    if !underline_rule_in_glyph_band(rule.y, item, item.font_size * 0.12, item.font_size * 0.55) { return false }
+    let ix1 = item.x
+    let ix2 = item.x + item.width
+    let overlap = std.f32.min(rule.x2, ix2) - std.f32.max(rule.x1, ix1)
+    overlap >= item.width * 0.6
+}
+
+priv fn underline_is_bare_list_marker(text: str) -> bool {
+    let t = text.trim()
+    t == "•" || t == "◦" || t == "▪" || t == "▫" || t == "‣" || t == "⁃" || t == "●" || t == "○" || t == "■" || t == "□" || t == "-" || t == "*"
+}
+
+priv fn underline_same_strike_row(left: TextItem, right: TextItem) -> bool {
+    let font_size = std.f32.max(left.font_size, right.font_size)
+    let tolerance = std.f32.max(font_size * 0.15, 5.0)
+    let (lb, _) = underline_baseline_and_up(left)
+    let (rb, _) = underline_baseline_and_up(right)
+    is_upside_down(left) == is_upside_down(right) && std.f32.abs(lb - rb) <= tolerance
+}
+
+priv fn underline_is_inline_script(rule: UnderlineRule, candidate: TextItem, parent: TextItem) -> bool {
+    if !is_upright(candidate) || !is_upright(parent) { return false }
+    if !underline_is_candidate(candidate) { return false }
+    if underline_is_bare_list_marker(candidate.text) { return false }
+    if candidate.font_size <= 0.0 { return false }
+    if candidate.font_size >= parent.font_size * 0.75 { return false }
+    if candidate.text.len() > 4u64 { return false }
+    let all_digits = true
+    for c in candidate.text.chars() {
+        let u = char_u32(c)
+        if u < 48u32 || u > 57u32 { all_digits = false; break }
+    }
+    if !all_digits { return false }
+    if std.f32.abs(candidate.y - parent.y) > 5.0 { return false }
+    let parent_ends_with_letter = false
+    for c in parent.text.chars() {
+        parent_ends_with_letter = is_alphabetic_cp(char_u32(c))
+    }
+    if !parent_ends_with_letter { return false }
+    let parent_right = parent.x + parent.width
+    let gap = candidate.x - parent_right
+    if gap >= parent.font_size * 0.2 || gap <= -parent.font_size * 0.3 { return false }
+    let overlap = std.f32.min(rule.x2, candidate.x + candidate.width) - std.f32.max(rule.x1, candidate.x)
+    overlap >= candidate.width * 0.6
+}
+
+priv fn underline_has_similar_span(a: UnderlineRule, b: UnderlineRule) -> bool {
+    let a_width = underline_rule_width(a)
+    let b_width = underline_rule_width(b)
+    if a_width <= 1.0 || b_width <= 1.0 { return false }
+    let width_ratio = std.f32.max(a_width, b_width) / std.f32.min(a_width, b_width)
+    if width_ratio > 1.5 { return false }
+    let overlap = std.f32.min(a.x2, b.x2) - std.f32.max(a.x1, b.x1)
+    overlap >= std.f32.min(a_width, b_width) * 0.8
+}
+
+priv fn underline_is_repeated_ruling_rule(rule: UnderlineRule, rules: [UnderlineRule]) -> bool {
+    let ys: Vec<f32> = []
+    for other in rules {
+        if underline_has_similar_span(rule, other) { ys.push(other.y) }
+    }
+    for a in 1..ys.len() {
+        let key = ys[a]
+        let b = a
+        while b > 0 && ys[b - 1u64] > key {
+            ys[b] = ys[b - 1u64]
+            b -= 1
+        }
+        ys[b] = key
+    }
+    let levels: u64 = 0
+    let last: f32 = 0.0
+    for i in 0..ys.len() {
+        if levels == 0u64 || std.f32.abs(ys[i] - last) > 2.0 {
+            levels += 1
+            last = ys[i]
+        }
+    }
+    levels >= 3u64
+}
+
+priv fn underline_is_segmented_row_ruling_rule(rule: UnderlineRule, rules: [UnderlineRule]) -> bool {
+    let row_rules: Vec<UnderlineRule> = []
+    for other in rules {
+        if std.f32.abs(other.y - rule.y) <= 2.0 { row_rules.push(other) }
+    }
+    if row_rules.len() < 3u64 { return false }
+    for a in 1..row_rules.len() {
+        let key = row_rules[a]
+        let b = a
+        while b > 0 && row_rules[b - 1u64].x1 > key.x1 {
+            row_rules[b] = row_rules[b - 1u64]
+            b -= 1
+        }
+        row_rules[b] = key
+    }
+    let large_gaps: u64 = 0
+    for i in 0..row_rules.len() - 1u64 {
+        if row_rules[i + 1u64].x1 - row_rules[i].x2 > 12.0 { large_gaps += 1 }
+    }
+    large_gaps >= 2u64
+}
+
+priv fn underline_may_decorate_text(rule: UnderlineRule, items: [TextItem]) -> bool {
+    for item in items {
+        if underline_is_candidate(item) && (underline_rule_matches(rule, item) || underline_rule_strikes(rule, item)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn underline_has_flanking_verticals(rule: UnderlineRule, rects: [PdfRect], lines: [PdfLine], page: u32) -> bool {
+    let page_rects: Vec<(f32, f32, f32, f32)> = []
+    for r in rects {
+        if r.page != page || std.f32.abs(r.height) <= 6.0 { continue }
+        let x_lo = if r.width >= 0.0 { r.x } else { r.x + r.width }
+        let x_hi = if r.width >= 0.0 { r.x + r.width } else { r.x }
+        let y_lo = if r.height >= 0.0 { r.y } else { r.y + r.height }
+        let y_hi = if r.height >= 0.0 { r.y + r.height } else { r.y }
+        page_rects.push((x_lo, x_hi, y_lo, y_hi))
+    }
+    for i in 0..page_rects.len() {
+        let (x_lo, x_hi, y_lo, y_hi) = page_rects[i]
+        let contains = x_lo <= rule.x1 + 2.0 && x_hi >= rule.x2 - 2.0 && y_lo <= rule.y + 2.0 && y_hi >= rule.y - 2.0
+        if !contains { continue }
+        for j in 0..page_rects.len() {
+            let (nx_lo, nx_hi, ny_lo, ny_hi) = page_rects[j]
+            let x_overlap = std.f32.min(nx_hi, x_hi) - std.f32.max(nx_lo, x_lo)
+            if x_overlap <= 10.0 { continue }
+            if std.f32.abs(ny_lo - y_hi) <= 3.0 || std.f32.abs(y_lo - ny_hi) <= 3.0 { return true }
+        }
+    }
+    for l in lines {
+        if l.page != page || std.f32.abs(l.x1 - l.x2) > 2.0 { continue }
+        let x = (l.x1 + l.x2) / 2.0
+        let near_end = std.f32.abs(x - rule.x1) <= 6.0 || std.f32.abs(x - rule.x2) <= 6.0
+        if !near_end { continue }
+        let y_lo = std.f32.min(l.y1, l.y2)
+        let y_hi = std.f32.max(l.y1, l.y2)
+        if y_lo <= rule.y + 2.0 && y_hi >= rule.y - 2.0 { return true }
+    }
+    false
+}
+
+priv fn underline_sort_indices_by_x(move indices: Vec<u64>, items: [TextItem]) -> Vec<u64> {
+    for a in 1..indices.len() {
+        let key = indices[a]
+        let b = a
+        while b > 0 && items[indices[b - 1u64]].x > items[key].x {
+            indices[b] = indices[b - 1u64]
+            b -= 1
+        }
+        indices[b] = key
+    }
+    indices
+}
+
+priv fn underline_has_snug_owner_row(rule: UnderlineRule, items: [TextItem], strike_mode: bool) -> bool {
+    let matched: Vec<u64> = []
+    for i in 0..items.len() {
+        let item = items[i]
+        if !underline_is_candidate(item) { continue }
+        let decorates = if strike_mode { underline_rule_strikes(rule, item) } else { underline_rule_matches(rule, item) }
+        if decorates { matched.push(i) }
+    }
+    if matched.len() == 0 { return false }
+    let x1: f32 = 1.0e30
+    let x2: f32 = -1.0e30
+    let max_fs: f32 = 0.0
+    for i in 0..matched.len() {
+        let item = items[matched[i]]
+        if item.x < x1 { x1 = item.x }
+        let right = item.x + item.width
+        if right > x2 { x2 = right }
+        if item.font_size > max_fs { max_fs = item.font_size }
+    }
+    let pad = std.f32.max(max_fs * 0.75, 4.0)
+    if rule.x1 < x1 - pad || rule.x2 > x2 + pad { return false }
+    let covered: f32 = 0.0
+    for i in 0..matched.len() { covered += items[matched[i]].width }
+    if covered < underline_rule_width(rule) * 0.6 { return false }
+    let sorted = underline_sort_indices_by_x(move matched, items)
+    for i in 0..sorted.len() - 1u64 {
+        let left = items[sorted[i]]
+        let right = items[sorted[i + 1u64]]
+        let gap = right.x - (left.x + left.width)
+        if gap > std.f32.max(max_fs * 2.0, 12.0) { return false }
+    }
+    true
+}
+
+priv fn underline_discard_repeated(rules: Vec<UnderlineRule>, items: [TextItem], rects: [PdfRect], lines: [PdfLine], page: u32) -> Vec<UnderlineRule> {
+    if rules.len() < 3u64 { return rules.clone() }
+    let out: Vec<UnderlineRule> = []
+    for i in 0..rules.len() {
+        let rule = rules[i]
+        if !underline_may_decorate_text(rule, items) { continue }
+        if underline_is_segmented_row_ruling_rule(rule, rules) { continue }
+        if !underline_is_repeated_ruling_rule(rule, rules) {
+            out.push(rule)
+            continue
+        }
+        if underline_has_flanking_verticals(rule, rects, lines, page) { continue }
+        if underline_has_snug_owner_row(rule, items, false) {
+            out.push(rule)
+        } else if underline_has_snug_owner_row(rule, items, true) {
+            let rescued = UnderlineRule { x1: rule.x1, x2: rule.x2, y: rule.y, strike_rescued: true }
+            out.push(rescued)
+        }
+    }
+    out
+}
+
+priv fn underline_tabular_rules(rules: [UnderlineRule], items: [TextItem]) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for i in 0..rules.len() { out.push(false) }
+    for ri in 0..rules.len() {
+        let rule = rules[ri]
+        let matched: Vec<u64> = []
+        for i in 0..items.len() {
+            let item = items[i]
+            if underline_is_candidate(item) && underline_rule_matches(rule, item) { matched.push(i) }
+        }
+        if matched.len() < 3u64 { continue }
+        let sorted = underline_sort_indices_by_x(move matched, items)
+        let large_gaps: u64 = 0
+        for i in 0..sorted.len() - 1u64 {
+            let left = items[sorted[i]]
+            let right = items[sorted[i + 1u64]]
+            let gap = right.x - (left.x + left.width)
+            let fs = std.f32.max(std.f32.max(left.font_size, right.font_size), 1.0)
+            if gap > fs * 2.0 { large_gaps += 1 }
+        }
+        if large_gaps >= 2u64 { out[ri] = true }
+    }
+    out
+}
+
+priv fn underline_fraction_rules(rules: [UnderlineRule], items: [TextItem]) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for i in 0..rules.len() { out.push(false) }
+    for ri in 0..rules.len() {
+        let rule = rules[ri]
+        if underline_rule_width(rule) > 60.0 { continue }
+        for item in items {
+            if !underline_is_candidate(item) || !is_upright(item) { continue }
+            let dy = rule.y - (item.y + item.height)
+            let overlap = std.f32.min(rule.x2, item.x + item.width) - std.f32.max(rule.x1, item.x)
+            if dy > 0.0 && dy <= item.font_size * 0.3 && overlap > underline_rule_width(rule) * 0.5 && item.width <= underline_rule_width(rule) * 1.5 {
+                out[ri] = true
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn underline_snug_strike_owner_indices(rule: UnderlineRule, items: [TextItem]) -> Vec<u64> {
+    let struck: Vec<u64> = []
+    for i in 0..items.len() {
+        let item = items[i]
+        if underline_is_candidate(item) && !underline_is_bare_list_marker(item.text) && underline_rule_strikes(rule, item) {
+            struck.push(i)
+        }
+    }
+    if struck.len() == 0 { return struck }
+    for a in 1..struck.len() {
+        let key = struck[a]
+        let (kb, _) = underline_baseline_and_up(items[key])
+        let b = a
+        while b > 0 {
+            let (pb, _) = underline_baseline_and_up(items[struck[b - 1u64]])
+            if pb <= kb { break }
+            struck[b] = struck[b - 1u64]
+            b -= 1
+        }
+        struck[b] = key
+    }
+    let rows: Vec<Vec<u64>> = []
+    for i in 0..struck.len() {
+        let index = struck[i]
+        let placed = false
+        if rows.len() > 0 {
+            let last_row = rows.len() - 1u64
+            if underline_same_strike_row(items[rows[last_row][0]], items[index]) {
+                rows[last_row].push(index)
+                placed = true
+            }
+        }
+        if !placed { rows.push([index]) }
+    }
+    let owned: Vec<u64> = []
+    for r in 0..rows.len() {
+        let row = rows[r].clone()
+        let sorted = underline_sort_indices_by_x(move row, items)
+        let scripts: Vec<u64> = []
+        for ci in 0..items.len() {
+            let candidate = items[ci]
+            let parent_pos: u64 = 0
+            for k in 0..sorted.len() {
+                if items[sorted[k]].x <= candidate.x { parent_pos = k + 1u64 } else { break }
+            }
+            if parent_pos == 0u64 { continue }
+            let parent_index = sorted[parent_pos - 1u64]
+            if underline_is_inline_script(rule, candidate, items[parent_index]) { scripts.push(ci) }
+        }
+        for s in 0..scripts.len() { sorted.push(scripts[s]) }
+        let sorted2 = underline_sort_indices_by_x(move sorted, items)
+        let deduped: Vec<u64> = []
+        for k in 0..sorted2.len() {
+            if deduped.len() == 0 || deduped[deduped.len() - 1u64] != sorted2[k] { deduped.push(sorted2[k]) }
+        }
+        let x1: f32 = 1.0e30
+        let x2: f32 = -1.0e30
+        let max_fs: f32 = 0.0
+        for k in 0..deduped.len() {
+            let item = items[deduped[k]]
+            if item.x < x1 { x1 = item.x }
+            let right = item.x + item.width
+            if right > x2 { x2 = right }
+            if item.font_size > max_fs { max_fs = item.font_size }
+        }
+        let pad = std.f32.max(max_fs * 0.75, 4.0)
+        if rule.x1 < x1 - pad || rule.x2 > x2 + pad { continue }
+        let contiguous = true
+        for k in 0..deduped.len() - 1u64 {
+            let left = items[deduped[k]]
+            let right = items[deduped[k + 1u64]]
+            let gap = right.x - (left.x + left.width)
+            if gap > std.f32.max(max_fs * 2.0, 12.0) { contiguous = false; break }
+        }
+        if contiguous {
+            for k in 0..deduped.len() { owned.push(deduped[k]) }
+        }
+    }
+    for a in 1..owned.len() {
+        let key = owned[a]
+        let b = a
+        while b > 0 && owned[b - 1u64] > key {
+            owned[b] = owned[b - 1u64]
+            b -= 1
+        }
+        owned[b] = key
+    }
+    let out: Vec<u64> = []
+    for k in 0..owned.len() {
+        if out.len() == 0 || out[out.len() - 1u64] != owned[k] { out.push(owned[k]) }
+    }
+    out
+}
+
+priv fn underline_has_connected_nonhorizontal_segment(rule: UnderlineRule, lines: [PdfLine], page: u32) -> bool {
+    for line in lines {
+        if line.page != page { continue }
+        let dx = line.x2 - line.x1
+        let dy = line.y2 - line.y1
+        if std.f32.abs(dy) <= 2.0 { continue }
+        let y_min = std.f32.min(line.y1, line.y2) - 2.0
+        let y_max = std.f32.max(line.y1, line.y2) + 2.0
+        if rule.y < y_min || rule.y > y_max { continue }
+        let t = (rule.y - line.y1) / dy
+        if t < -0.05 || t > 1.05 { continue }
+        let intersection_x = line.x1 + t * dx
+        if intersection_x >= rule.x1 - 2.0 && intersection_x <= rule.x2 + 2.0 { return true }
+    }
+    false
+}
+
+priv fn underline_has_connected_nonhorizontal_rect(rule: UnderlineRule, rects: [PdfRect], page: u32) -> bool {
+    for rect in rects {
+        if rect.page != page { continue }
+        let x1 = if rect.width >= 0.0 { rect.x } else { rect.x + rect.width }
+        let x2 = if rect.width >= 0.0 { rect.x + rect.width } else { rect.x }
+        let y1 = if rect.height >= 0.0 { rect.y } else { rect.y + rect.height }
+        let y2 = if rect.height >= 0.0 { rect.y + rect.height } else { rect.y }
+        let width = x2 - x1
+        let height = y2 - y1
+        if width > 0.0 && width <= 4.0 && height > width * 2.0
+            && rule.y >= y1 - 2.0 && rule.y <= y2 + 2.0
+            && x2 >= rule.x1 - 2.0 && x1 <= rule.x2 + 2.0
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn underline_rules_from_graphics(rects: [PdfRect], lines: [PdfLine], page: u32) -> Vec<UnderlineRule> {
+    let rules: Vec<UnderlineRule> = []
+    for l in lines {
+        if l.page != page { continue }
+        if l.stroke_width <= 2.0 && std.f32.abs(l.y1 - l.y2) <= 2.0 {
+            let x1 = std.f32.min(l.x1, l.x2)
+            let x2 = std.f32.max(l.x1, l.x2)
+            if x2 - x1 > 1.0 {
+                rules.push(UnderlineRule { x1, x2, y: (l.y1 + l.y2) / 2.0, strike_rescued: false })
+            }
+        }
+    }
+    for r in rects {
+        if r.page != page { continue }
+        let x1 = if r.width >= 0.0 { r.x } else { r.x + r.width }
+        let x2 = if r.width >= 0.0 { r.x + r.width } else { r.x }
+        if std.f32.abs(r.height) <= 2.0 && x2 - x1 > 1.0 {
+            rules.push(UnderlineRule { x1, x2, y: r.y + r.height / 2.0, strike_rescued: false })
+        }
+    }
+    rules
+}
+
+pub fn mark_underlined_items(mut items: Vec<TextItem>, rects: [PdfRect], lines: [PdfLine], page: u32) {
+    let raw_rules = underline_rules_from_graphics(rects, lines, page)
+    let rules = underline_discard_repeated(raw_rules, items, rects, lines, page)
+    if rules.len() == 0 { return }
+    let tabular = underline_tabular_rules(rules, items)
+    let fraction = underline_fraction_rules(rules, items)
+    let strikeout_items: Vec<bool> = []
+    let layout_strikeout_items: Vec<bool> = []
+    for i in 0..items.len() {
+        strikeout_items.push(false)
+        layout_strikeout_items.push(false)
+    }
+    for ri in 0..rules.len() {
+        let rule = rules[ri]
+        if tabular[ri] || underline_has_connected_nonhorizontal_segment(rule, lines, page) || underline_has_connected_nonhorizontal_rect(rule, rects, page) {
+            continue
+        }
+        let owners = underline_snug_strike_owner_indices(rule, items)
+        for k in 0..owners.len() {
+            let idx = owners[k]
+            strikeout_items[idx] = true
+            if !rule.strike_rescued { layout_strikeout_items[idx] = true }
+        }
+    }
+    let underlined_items: Vec<bool> = []
+    for i in 0..items.len() { underlined_items.push(false) }
+    for i in 0..items.len() {
+        let item = items[i]
+        if !underline_is_candidate(item) { continue }
+        for ri in 0..rules.len() {
+            let rule = rules[ri]
+            if !rule.strike_rescued && !tabular[ri] && !fraction[ri] && underline_rule_matches(rule, item) {
+                underlined_items[i] = true
+                break
+            }
+        }
+    }
+    for i in 0..items.len() {
+        let item = items[i]
+        if !underline_is_candidate(item) { continue }
+        if strikeout_items[i] { items[i].is_strikeout = true }
+        if layout_strikeout_items[i] { items[i].layout_strikeout = true }
+        if underlined_items[i] { items[i].is_underline = true }
+    }
+}

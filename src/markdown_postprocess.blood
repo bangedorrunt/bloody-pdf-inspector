@@ -1,0 +1,490 @@
+namespace pdf_inspector
+
+// Markdown cleanup and post-processing.
+// Ported from reference/pdf-inspector/src/markdown/postprocess.rs.
+
+pub fn clean_markdown(text: str, options: MarkdownOptions) -> str {
+    let t = text.clone()
+    if options.profile is .Compact { t = collapse_dot_leaders(t) }
+    t = collapse_consecutive_spaces(t)
+    if options.fix_hyphenation { t = fix_hyphenation(t) }
+    if options.remove_page_numbers { t = remove_page_numbers(t) }
+    if options.format_urls { t = format_urls(t) }
+    t = collapse_consecutive_spaces(t)
+    t = remove_spaces_before_closing_brackets(t)
+    t = remove_spaces_before_sentence_punctuation(t)
+    while t.contains("\n\n\n") { t = t.replace("\n\n\n", "\n\n") }
+    let trimmed = t.trim()
+    let out = trimmed.clone()
+    out.push("\n")
+    out
+}
+
+pub fn collapse_consecutive_spaces(text: str) -> str {
+    let result = ""
+    let lines = text.split("\n")
+    for li in 0..lines.len() {
+        if li > 0u64 { result.push("\n") }
+        let line = lines[li]
+        let trimmed = line.trim_start()
+        let lead_len = line.len() - trimmed.len()
+        if lead_len > 0u64 { result.push(line[0..lead_len]) }
+        let prev_space = false
+        for c in trimmed.chars() {
+            if c == 32u32 {
+                if !prev_space { result.push(" ") }
+                prev_space = true
+            } else {
+                prev_space = false
+                std.text.push_char(mut result, c)
+            }
+        }
+    }
+    result
+}
+
+pub fn remove_spaces_before_closing_brackets(text: str) -> str {
+    let result = ""
+    for c in text.chars() {
+        if c == 93u32 && result.ends_with(" ") {
+            let cut = result.len() - 1u64
+            result = result[0..cut].clone()
+        }
+        std.text.push_char(mut result, c)
+    }
+    result
+}
+
+pub fn remove_spaces_before_sentence_punctuation(text: str) -> str {
+    let chars: Vec<std.text.Char> = []
+    for c in text.chars() { chars.push(c) }
+    let result = ""
+    for i in 0..chars.len() {
+        let ch = chars[i]
+        if (ch == 46u32 || ch == 44u32 || ch == 59u32) && result.ends_with(" ") {
+            let next: Option<u32> = if i + 1u64 < chars.len() { .Some(chars[i + 1u64]) } else { .None }
+            let token_ends = match next {
+                .None => true,
+                .Some(nc) => nc == 32u32 || nc == 9u32 || nc == 10u32 || nc == 13u32 || nc == 124u32,
+            }
+            let in_dot_run = ch == 46u32 && next is .Some(46u32)
+            if token_ends && !in_dot_run {
+                let cut = result.len() - 1u64
+                result = result[0..cut].clone()
+            }
+        }
+        std.text.push_char(mut result, ch)
+    }
+    result
+}
+
+pub fn collapse_dot_leaders(text: str) -> str {
+    let out = ""
+    let run: u64 = 0u64
+    for c in text.chars() {
+        if c == 46u32 {
+            run += 1u64
+        } else {
+            if run >= 4u64 { out.push(" ... ") }
+            else {
+                let k: u64 = 0u64
+                while k < run { out.push("."); k += 1u64 }
+            }
+            run = 0u64
+            std.text.push_char(mut out, c)
+        }
+    }
+    if run >= 4u64 { out.push(" ... ") }
+    else {
+        let k: u64 = 0u64
+        while k < run { out.push("."); k += 1u64 }
+    }
+    out
+}
+
+pub fn fix_hyphenation(text: str) -> str {
+    let result = ""
+    let chars: Vec<std.text.Char> = []
+    for c in text.chars() { chars.push(c) }
+    let i: u64 = 0u64
+    while i < chars.len() {
+        let ch = chars[i]
+        if ch == 32u32 && i >= 1u64 && i + 2u64 < chars.len() && chars[i + 1u64] == 45u32 && chars[i + 2u64] == 32u32 {
+            let prev = chars[i - 1u64]
+            let next = chars[i + 3u64]
+            if is_latin_letter(prev) && is_latin_letter(next) {
+                // drop the space before and after the hyphen
+                result.push("-")
+                i += 3u64
+                continue
+            }
+        }
+        std.text.push_char(mut result, ch)
+        i += 1u64
+    }
+    dehyphenate_line_breaks(result)
+}
+
+priv fn is_latin_letter(c: u32) -> bool {
+    (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
+        || (c >= 0xC0u32 && c <= 0xFFu32 && c != 0xD7u32 && c != 0xF7u32)
+}
+
+priv fn is_letter_cp(c: u32) -> bool {
+    is_alphabetic_cp(c)
+}
+
+priv fn join_decision(a: str, b: str, words: Vec<str>, hyphenated: Vec<str>) -> i32 {
+    if count_cps(a) + count_cps(b) > 40u64 { return 2i32 }
+    let key_plain = ""
+    key_plain.push(a.lower())
+    key_plain.push(b.lower())
+    let key_hyphen = ""
+    key_hyphen.push(a.lower())
+    key_hyphen.push("-")
+    key_hyphen.push(b.lower())
+    if contains_str_val(words, key_plain) { return 0i32 }
+    let b_upper = false
+    for c in b.chars() { b_upper = is_upper_cp(c); break }
+    if contains_str_val(hyphenated, key_hyphen) || b_upper { return 1i32 }
+    if count_cps(b) >= 4u64 && contains_str_val(words, a.lower()) && contains_str_val(words, b.lower()) {
+        return 1i32
+    }
+    2i32
+}
+
+priv fn contains_str_val(v: Vec<str>, s: str) -> bool {
+    for i in 0..v.len() { if v[i] == s { return true } }
+    false
+}
+
+priv fn is_word_char(c: u32) -> bool {
+    is_letter_cp(c)
+}
+
+pub fn dehyphenate_line_breaks(text: str) -> str {
+    // Build prose: skip fenced code blocks.
+    let prose = ""
+    let in_code = false
+    let lines = text.split("\n")
+    for li in 0..lines.len() {
+        let line = lines[li]
+        if line.trim_start().starts_with("```") {
+            in_code = !in_code
+            continue
+        }
+        if !in_code {
+            prose.push(line)
+            prose.push("\n")
+        }
+    }
+    // Scrub break pairs.
+    let scrubbed = scrub_breaks(prose)
+    // Vocabulary.
+    let words: Vec<str> = []
+    let hyphenated: Vec<str> = []
+    let chars: Vec<std.text.Char> = []
+    for c in scrubbed.chars() { chars.push(c) }
+    let i: u64 = 0u64
+    while i < chars.len() {
+        if is_word_char(chars[i]) {
+            let start = i
+            while i < chars.len() && is_word_char(chars[i]) { i += 1u64 }
+            let word = slice_chars(chars, start, i)
+            if i - start >= 3u64 {
+                let lw = word.lower()
+                if !contains_str_val(words, lw) { words.push(lw) }
+            }
+            if i < chars.len() && chars[i] == 45u32 {
+                let j = i + 1u64
+                while j < chars.len() && is_word_char(chars[j]) { j += 1u64 }
+                if i - start >= 2u64 && j - (i + 1u64) >= 2u64 {
+                    let b = slice_chars(chars, i + 1u64, j)
+                    let key = ""
+                    key.push(word.lower())
+                    key.push("-")
+                    key.push(b.lower())
+                    if !contains_str_val(hyphenated, key) { hyphenated.push(key) }
+                }
+            }
+        } else {
+            i += 1u64
+        }
+    }
+
+    let out = ""
+    let in_code_block = false
+    for li in 0..lines.len() {
+        if li > 0u64 { out.push("\n") }
+        let line = lines[li]
+        if line.trim_start().starts_with("```") { in_code_block = !in_code_block }
+        if in_code_block || line.trim_start().starts_with("|") {
+            out.push(line)
+            continue
+        }
+        let current = line.clone()
+        let guard: u64 = 0u64
+        while guard < 1000u64 {
+            let next = join_breaks_once(current, words, hyphenated)
+            if next == current { break }
+            current = next
+            guard += 1u64
+        }
+        out.push(current)
+    }
+    out
+}
+
+priv fn slice_chars(chars: Vec<std.text.Char>, start: u64, end: u64) -> str {
+    let s = ""
+    let i = start
+    while i < end {
+        std.text.push_char(mut s, chars[i])
+        i += 1u64
+    }
+    s
+}
+
+priv fn scrub_breaks(text: str) -> str {
+    // Replace break patterns with a space.
+    let chars: Vec<std.text.Char> = []
+    for c in text.chars() { chars.push(c) }
+    let out = ""
+    let i: u64 = 0u64
+    while i < chars.len() {
+        // Try emph break: letters{2,} - (marker) space (marker) letters{2,}
+        let matched = false
+        let at_word_start = i == 0u64 || !is_word_char(chars[i - 1u64])
+        if at_word_start && is_word_char(chars[i]) {
+            let start = i
+            let j = i
+            while j < chars.len() && is_word_char(chars[j]) { j += 1u64 }
+            if j - start >= 2u64 && j < chars.len() && chars[j] == 45u32 {
+                let k = j + 1u64
+                // marker1
+                let m1_start = k
+                if k < chars.len() && chars[k] == 60u32 && k + 3u64 < chars.len() && chars[k + 1u64] == 47u32 && chars[k + 2u64] == 115u32 && chars[k + 3u64] == 62u32 {
+                    k += 4u64
+                } else {
+                    while k < chars.len() && chars[k] == 42u32 && k - m1_start < 2u64 { k += 1u64 }
+                }
+                if k > m1_start && k < chars.len() && chars[k] == 32u32 {
+                    let m = k + 1u64
+                    let m2_start = m
+                    if m < chars.len() && chars[m] == 60u32 && m + 2u64 < chars.len() && chars[m + 1u64] == 115u32 && chars[m + 2u64] == 62u32 {
+                        m += 3u64
+                    } else {
+                        while m < chars.len() && chars[m] == 42u32 && m - m2_start < 2u64 { m += 1u64 }
+                    }
+                    if m > m2_start && m < chars.len() && is_word_char(chars[m]) {
+                        let e = m
+                        while e < chars.len() && is_word_char(chars[e]) { e += 1u64 }
+                        if e - m >= 2u64 {
+                            out.push(" ")
+                            i = e
+                            matched = true
+                        }
+                    }
+                }
+            }
+        }
+        if matched { continue }
+        // Try plain break: letters{2,}- letters{2,}
+        if at_word_start && is_word_char(chars[i]) {
+            let start = i
+            let j = i
+            while j < chars.len() && is_word_char(chars[j]) { j += 1u64 }
+            if j - start >= 2u64 && j + 1u64 < chars.len() && chars[j] == 45u32 && chars[j + 1u64] == 32u32 && is_word_char(chars[j + 2u64]) {
+                let e = j + 2u64
+                while e < chars.len() && is_word_char(chars[e]) { e += 1u64 }
+                if e - (j + 2u64) >= 2u64 {
+                    out.push(" ")
+                    i = e
+                    continue
+                }
+            }
+        }
+        std.text.push_char(mut out, chars[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn join_breaks_once(line: str, words: Vec<str>, hyphenated: Vec<str>) -> str {
+    let chars: Vec<std.text.Char> = []
+    for c in line.chars() { chars.push(c) }
+    let out = ""
+    let i: u64 = 0u64
+    while i < chars.len() {
+        // emph break
+        let at_word_start = i == 0u64 || !is_word_char(chars[i - 1u64])
+        if at_word_start && is_word_char(chars[i]) {
+            let start = i
+            let j = i
+            while j < chars.len() && is_word_char(chars[j]) { j += 1u64 }
+            if j - start >= 2u64 && j < chars.len() && chars[j] == 45u32 {
+                let k = j + 1u64
+                let m1_start = k
+                let m1_kind: i32 = 0i32
+                if k + 3u64 < chars.len() && chars[k] == 60u32 && chars[k + 1u64] == 47u32 && chars[k + 2u64] == 115u32 && chars[k + 3u64] == 62u32 {
+                    k += 4u64
+                    m1_kind = 2i32
+                } else {
+                    while k < chars.len() && chars[k] == 42u32 && k - m1_start < 2u64 { k += 1u64 }
+                    if k > m1_start { m1_kind = 1i32 }
+                }
+                if m1_kind != 0i32 && k < chars.len() && chars[k] == 32u32 {
+                    let m = k + 1u64
+                    let m2_start = m
+                    let m2_kind: i32 = 0i32
+                    if m + 2u64 < chars.len() && chars[m] == 60u32 && chars[m + 1u64] == 115u32 && chars[m + 2u64] == 62u32 {
+                        m += 3u64
+                        m2_kind = 2i32
+                    } else {
+                        while m < chars.len() && chars[m] == 42u32 && m - m2_start < 2u64 { m += 1u64 }
+                        if m > m2_start { m2_kind = 1i32 }
+                    }
+                    if m2_kind != 0i32 && m < chars.len() && is_word_char(chars[m]) {
+                        let e = m
+                        while e < chars.len() && is_word_char(chars[e]) { e += 1u64 }
+                        if e - m >= 2u64 {
+                            let a = slice_chars(chars, start, j)
+                            let b = slice_chars(chars, m, e)
+                            let matched_markers = (m1_kind == 1i32 && m2_kind == 1i32 && (k - m1_start) == (m - m2_start)) || (m1_kind == 2i32 && m2_kind == 2i32)
+                            if matched_markers {
+                                let decision = join_decision(a, b, words, hyphenated)
+                                if decision == 0i32 {
+                                    out.push(a); out.push(b)
+                                    i = e
+                                    continue
+                                } else if decision == 1i32 {
+                                    out.push(a); out.push("-"); out.push(b)
+                                    i = e
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // plain break
+            if j - start >= 2u64 && j + 1u64 < chars.len() && chars[j] == 45u32 && chars[j + 1u64] == 32u32 && is_word_char(chars[j + 2u64]) {
+                let e = j + 2u64
+                while e < chars.len() && is_word_char(chars[e]) { e += 1u64 }
+                if e - (j + 2u64) >= 2u64 {
+                    let a = slice_chars(chars, start, j)
+                    let b = slice_chars(chars, j + 2u64, e)
+                    let decision = join_decision(a, b, words, hyphenated)
+                    if decision == 0i32 {
+                        out.push(a); out.push(b)
+                        i = e
+                        continue
+                    } else if decision == 1i32 {
+                        out.push(a); out.push("-"); out.push(b)
+                        i = e
+                        continue
+                    }
+                }
+            }
+        }
+        std.text.push_char(mut out, chars[i])
+        i += 1u64
+    }
+    out
+}
+
+pub fn remove_page_numbers(text: str) -> str {
+    let lines = split_lines_drop_trailing(text)
+    let result: Vec<str> = []
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let trimmed = line.trim()
+        if is_page_number_line(trimmed) {
+            let prev_is_break = i > 0u64 && lines[i - 1u64].trim() == "---"
+            let next_is_break = i + 1u64 < lines.len() && lines[i + 1u64].trim() == "---"
+            let prev_is_empty = i > 0u64 && lines[i - 1u64].trim().len() == 0u64
+            let next_is_empty = i + 1u64 < lines.len() && lines[i + 1u64].trim().len() == 0u64
+            let is_isolated = (prev_is_break || prev_is_empty || i == 0u64)
+                && (next_is_break || next_is_empty || i + 1u64 == lines.len())
+            let before_break = i + 1u64 < lines.len()
+                && (lines[i + 1u64].trim() == "---"
+                    || (i + 2u64 < lines.len() && lines[i + 1u64].trim().len() == 0u64 && lines[i + 2u64].trim() == "---"))
+            if is_isolated || before_break { continue }
+        }
+        result.push(line.clone())
+    }
+    let out = ""
+    for i in 0..result.len() {
+        if i > 0u64 { out.push("\n") }
+        out.push(result[i])
+    }
+    out
+}
+
+priv fn split_lines_drop_trailing(text: str) -> Vec<str> {
+    let parts = text.split("\n")
+    let out: Vec<str> = []
+    for i in 0..parts.len() { out.push(parts[i].clone()) }
+    if out.len() > 0u64 && out[out.len() - 1u64].len() == 0u64 { out.truncate(out.len() - 1u64) }
+    out
+}
+
+pub fn format_urls(text: str) -> str {
+    let result = ""
+    let last_end: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < text.len() {
+        // find next http:// or https://
+        let rest = text[pos..]
+        let f1: Option<u64> = try { .Some(rest.find("http://")?) } catch { NotFound { .. } => .None }
+        let f2: Option<u64> = try { .Some(rest.find("https://")?) } catch { NotFound { .. } => .None }
+        let idx: Option<u64> = .None
+        if f1 is .Some(a) { idx = .Some(a) }
+        if f2 is .Some(b) {
+            if idx is .None || b < (idx ?? 0u64) { idx = .Some(b) }
+        }
+        let .Some(rel) = idx else { break }
+        let start = pos + rel
+        // scan URL end
+        let url_end = start
+        for c in text[start..].chars() {
+            if c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 || c == 60u32 || c == 62u32 || c == 41u32 || c == 93u32 { break }
+            url_end += char_utf8_len(c)
+        }
+        // trim trailing punctuation . , ;
+        while url_end > start {
+            let last_cp: std.text.Char = 0u32
+            for c in text[start..url_end].chars() { last_cp = c }
+            if last_cp == 46u32 || last_cp == 44u32 || last_cp == 59u32 {
+                url_end -= char_utf8_len(char_u32(last_cp))
+            } else { break }
+        }
+        if url_end <= start { pos = start + 1u64; continue }
+        let url = text[start..url_end]
+        // already linked?
+        let before = if start >= 2u64 { text[start - 2u64..start] } else { "" }
+        let already_linked = before.ends_with("](")
+        let prefix = text[0..start]
+        let open_brackets: u64 = 0
+        let close_brackets: u64 = 0
+        for c in prefix.chars() {
+            if c == 91u32 { open_brackets += 1u64 }
+            if c == 93u32 { close_brackets += 1u64 }
+        }
+        let inside_link_text = open_brackets > close_brackets
+        if already_linked || inside_link_text {
+            result.push(text[last_end..url_end])
+        } else {
+            result.push(text[last_end..start])
+            result.push("[")
+            result.push(url)
+            result.push("](")
+            result.push(url)
+            result.push(")")
+        }
+        last_end = url_end
+        pos = url_end
+    }
+    if last_end < text.len() { result.push(text[last_end..]) }
+    result
+}

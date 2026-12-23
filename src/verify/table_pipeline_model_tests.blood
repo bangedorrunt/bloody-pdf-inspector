@@ -1,0 +1,78 @@
+namespace pdf_inspector.verify.table_pipeline_model
+
+test "table pipeline model: exhaustive exploration and conformance over real formatting" {
+    let sp = verify.spec<TablePipeModel, TablePipeState, TablePipeAct>(TablePipeModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "table_pipeline_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "table_pipeline_model" })
+    if proof is verify.Proof.Proved { .. } { assert true } else { assert false }
+}
+
+test "table pipeline model: planted always-complete bug is caught" {
+    let mutant = verify.spec<TablePipeModel, TablePipeState, TablePipeAct>(TablePipeModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "table_pipeline_model_mutant_complete" }).verdict
+    let verdict = verify.breaks("always-complete", proof, op: .Some("validate-complete"), kind: .Some(verify.FailureKind.Custom("wrong-complete")))
+    verdict.assert_caught()
+}
+
+test "table pipeline model: planted dropped-row bug is caught" {
+    let mutant = verify.spec<TablePipeModel, TablePipeState, TablePipeAct>(TablePipeModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "table_pipeline_model_mutant_row" }).verdict
+    let verdict = verify.breaks("drop-row", proof, op: .Some("format-shape"), kind: .Some(verify.FailureKind.Custom("bad-format")))
+    verdict.assert_caught()
+}
+
+test "table pipeline model: planted extra-column bug is caught" {
+    let mutant = verify.spec<TablePipeModel, TablePipeState, TablePipeAct>(TablePipeModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "table_pipeline_model_mutant_col" }).verdict
+    let verdict = verify.breaks("extra-column", proof, op: .Some("format-shape"), kind: .Some(verify.FailureKind.Custom("bad-format")))
+    verdict.assert_caught()
+}
+
+test "table pipeline model: planted empty-markdown bug is caught" {
+    let mutant = verify.spec<TablePipeModel, TablePipeState, TablePipeAct>(TablePipeModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "table_pipeline_model_mutant_md" }).verdict
+    let verdict = verify.breaks("empty-markdown", proof, op: .Some("format-shape"), kind: .Some(verify.FailureKind.Custom("bad-format")))
+    verdict.assert_caught()
+}
+
+test "table pipeline model: honest proof survives the mutation gate" {
+    let honest = verify.spec<TablePipeModel, TablePipeState, TablePipeAct>(TablePipeModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "table_pipeline_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "table pipeline model: conformance catches a broken SUT that drops rows" {
+    let sp = verify.spec<TablePipeModel, TablePipeState, TablePipeAct>(TablePipeModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "table_pipeline_model_sut_row" })
+    let broken = BrokenTablePipeSut {
+        phase: 0u8, rows: 0u8, cols: 0u8, kind: 0u8, complete: false,
+        formatted_rows: 0u8, formatted_cols: 0u8, markdown_kind: 0u8,
+        table: .None, bug: 2u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "table_pipeline_model_sut_row" })
+    let verdict = verify.breaks("sut-drop-row", proof, op: .Some("format"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "table pipeline model: conformance catches a broken SUT that marks all complete" {
+    let sp = verify.spec<TablePipeModel, TablePipeState, TablePipeAct>(TablePipeModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "table_pipeline_model_sut_complete" })
+    let broken = BrokenTablePipeSut {
+        phase: 0u8, rows: 0u8, cols: 0u8, kind: 0u8, complete: false,
+        formatted_rows: 0u8, formatted_cols: 0u8, markdown_kind: 0u8,
+        table: .None, bug: 1u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "table_pipeline_model_sut_complete" })
+    let verdict = verify.breaks("sut-always-complete", proof, op: .Some("validate"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}

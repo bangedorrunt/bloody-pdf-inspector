@@ -1,0 +1,376 @@
+namespace pdf_inspector.verify.table_pipeline_model
+
+/// Abstract table validation/formatting pipeline: load a table, validate it
+/// with the real completeness rule, then format it to markdown.
+@derive(Eq, Ord, Hash, Copy)
+pub struct TablePipeState {
+    pub phase: u8
+    pub rows: u8
+    pub cols: u8
+    pub kind: u8
+    pub complete: bool
+    pub formatted_rows: u8
+    pub formatted_cols: u8
+    pub markdown_kind: u8
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum TablePipeAct {
+    LoadTable { rows: u8, cols: u8, kind: u8 }
+    Validate
+    Format
+}
+
+/// `bug` 0 honest; 1 validate always marks complete; 2 format drops a row;
+/// 3 format reports an extra column; 4 format emits no markdown for a
+/// complete data table.
+@derive(Copy)
+pub struct TablePipeModel {
+    pub bug: u8,
+}
+
+priv fn initial_state() -> TablePipeState {
+    TablePipeState {
+        phase: 0u8, rows: 0u8, cols: 0u8, kind: 0u8, complete: false,
+        formatted_rows: 0u8, formatted_cols: 0u8, markdown_kind: 0u8,
+    }
+}
+
+priv fn action_name(a: TablePipeAct) -> str {
+    match a {
+        TablePipeAct.LoadTable { rows, cols, kind } => "load-table ${rows} ${cols} ${kind}",
+        TablePipeAct.Validate => "validate",
+        TablePipeAct.Format => "format",
+    }
+}
+
+impl verify.Named<TablePipeAct> for TablePipeModel {
+    fn action_name(_m: Self, a: TablePipeAct) -> str { action_name(a) }
+}
+
+priv fn expected_complete(rows: u8, cols: u8, kind: u8) -> bool {
+    kind == 0u8 && rows >= 2u8 && cols >= 2u8
+}
+
+priv fn model_step(m: TablePipeModel, s: TablePipeState, a: TablePipeAct) -> Option<TablePipeState> {
+    match a {
+        TablePipeAct.LoadTable { rows, cols, kind } => {
+            if s.phase != 0u8 || rows < 1u8 || rows > 4u8 || cols < 1u8 || cols > 4u8 || kind > 1u8 { return .None }
+            .Some(TablePipeState {
+                phase: 1u8, rows, cols, kind, complete: false,
+                formatted_rows: 0u8, formatted_cols: 0u8, markdown_kind: 0u8,
+            })
+        },
+        TablePipeAct.Validate => {
+            if s.phase != 1u8 { return .None }
+            let complete = if m.bug == 1u8 { true } else { expected_complete(s.rows, s.cols, s.kind) }
+            .Some(TablePipeState { phase: 2u8, complete, ..s })
+        },
+        TablePipeAct.Format => {
+            if s.phase != 2u8 { return .None }
+            let out = TablePipeState { phase: 3u8, ..s }
+            if s.complete {
+                out.formatted_rows = if m.bug == 2u8 { s.rows - 1u8 } else { s.rows }
+                out.formatted_cols = if m.bug == 3u8 { s.cols + 1u8 } else { s.cols }
+                out.markdown_kind = if m.bug == 4u8 { 0u8 } else { 1u8 }
+            } else if s.kind == 1u8 {
+                out.formatted_rows = s.rows
+                out.formatted_cols = 1u8
+                out.markdown_kind = 2u8
+            } else {
+                out.formatted_rows = 0u8
+                out.formatted_cols = 0u8
+                out.markdown_kind = 0u8
+            }
+            .Some(out)
+        },
+    }
+}
+
+priv fn model_check(s: TablePipeState, mut broken: Vec<verify.FailureId>) {
+    if s.phase > 3u8 {
+        broken.push(verify.FailureId.invariant("phase-range", verify.FailureKind.Custom("bad-phase")))
+    }
+    if s.phase == 0u8 {
+        if s.rows != 0u8 || s.cols != 0u8 || s.complete || s.formatted_rows != 0u8 || s.formatted_cols != 0u8 || s.markdown_kind != 0u8 {
+            broken.push(verify.FailureId.invariant("idle-clean", verify.FailureKind.Custom("idle-dirty")))
+        }
+        return
+    }
+    if s.rows < 1u8 || s.rows > 4u8 || s.cols < 1u8 || s.cols > 4u8 || s.kind > 1u8 {
+        broken.push(verify.FailureId.invariant("input-range", verify.FailureKind.Custom("bad-input")))
+    }
+    if s.phase == 1u8 {
+        if s.complete || s.formatted_rows != 0u8 || s.formatted_cols != 0u8 || s.markdown_kind != 0u8 {
+            broken.push(verify.FailureId.invariant("loaded-clean", verify.FailureKind.Custom("loaded-dirty")))
+        }
+        return
+    }
+    let want_complete = expected_complete(s.rows, s.cols, s.kind)
+    if s.phase == 2u8 {
+        if s.complete != want_complete {
+            broken.push(verify.FailureId.invariant("validate-complete", verify.FailureKind.Custom("wrong-complete")))
+        }
+        if s.formatted_rows != 0u8 || s.formatted_cols != 0u8 || s.markdown_kind != 0u8 {
+            broken.push(verify.FailureId.invariant("validated-clean", verify.FailureKind.Custom("validated-dirty")))
+        }
+        return
+    }
+    if s.complete != want_complete {
+        broken.push(verify.FailureId.invariant("validate-complete", verify.FailureKind.Custom("wrong-complete")))
+    }
+    if s.complete {
+        if s.formatted_rows != s.rows || s.formatted_cols != s.cols || s.markdown_kind != 1u8 {
+            broken.push(verify.FailureId.invariant("format-shape", verify.FailureKind.Custom("bad-format")))
+        }
+    } else if s.kind == 1u8 {
+        if s.formatted_rows != s.rows || s.formatted_cols != 1u8 || s.markdown_kind != 2u8 {
+            broken.push(verify.FailureId.invariant("format-shape", verify.FailureKind.Custom("bad-format")))
+        }
+    } else if s.formatted_rows != 0u8 || s.formatted_cols != 0u8 || s.markdown_kind != 0u8 {
+        broken.push(verify.FailureId.invariant("format-shape", verify.FailureKind.Custom("bad-format")))
+    }
+}
+
+impl verify.Model<TablePipeState, TablePipeAct> for TablePipeModel {
+    fn init(_m: Self, mut out: Vec<TablePipeState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(_m: Self, s: TablePipeState, mut out: Vec<TablePipeAct>) {
+        if s.phase == 0u8 {
+            for rows in 1..=4u8 {
+                for cols in 1..=4u8 {
+                    for kind in 0..=1u8 {
+                        out.push(TablePipeAct.LoadTable { rows, cols, kind })
+                    }
+                }
+            }
+        } else if s.phase == 1u8 {
+            out.push(TablePipeAct.Validate)
+        } else if s.phase == 2u8 {
+            out.push(TablePipeAct.Format)
+        }
+    }
+
+    fn step(m: Self, s: TablePipeState, a: TablePipeAct) -> Option<TablePipeState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: TablePipeState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conformance SUT over real Table.new / is_complete_data_table / table_to_markdown
+// ---------------------------------------------------------------------------
+
+pub struct TablePipeSut {
+    pub phase: u8
+    pub rows: u8
+    pub cols: u8
+    pub kind: u8
+    pub complete: bool,
+    pub formatted_rows: u8,
+    pub formatted_cols: u8,
+    pub markdown_kind: u8,
+    pub table: Option<pdf_inspector.Table>,
+}
+
+priv fn new_sut() -> TablePipeSut {
+    TablePipeSut {
+        phase: 0u8, rows: 0u8, cols: 0u8, kind: 0u8, complete: false,
+        formatted_rows: 0u8, formatted_cols: 0u8, markdown_kind: 0u8, table: .None,
+    }
+}
+
+priv fn make_table(rows: u8, cols: u8, kind: u8) -> pdf_inspector.Table {
+    let cells: Vec<Vec<str>> = []
+    for _ in 0..rows {
+        let row: Vec<str> = []
+        for _ in 0..cols { row.push("x") }
+        cells.push(row)
+    }
+    let columns: Vec<f32> = []
+    for c in 0..cols { columns.push(c.to_f32() * 10.0) }
+    let row_ys: Vec<f32> = []
+    for r in 0..rows { row_ys.push(r.to_f32() * 10.0) }
+    let t = pdf_inspector.Table.new(columns, row_ys, cells, [])
+    t.kind = if kind == 0u8 { .Data } else { .Toc }
+    t
+}
+
+priv fn parse_markdown(md: str) -> (u8, u8, u8) {
+    let pipe_lines: u64 = 0u64
+    let data_lines: u64 = 0u64
+    let first_cols: u64 = 0u64
+    let saw_first = false
+    let list_lines: u64 = 0u64
+    let lines = md.split("\n")
+    for line in lines {
+        let t = line.trim()
+        if t.len() == 0u64 { continue }
+        if t.starts_with("|") {
+            pipe_lines += 1u64
+            if !t.contains("---") {
+                data_lines += 1u64
+                if !saw_first {
+                    let pipes: u64 = 0u64
+                    for c in t.chars() { if c == 124u32 { pipes += 1u64 } }
+                    first_cols = if pipes > 0u64 { pipes - 1u64 } else { 0u64 }
+                    saw_first = true
+                }
+            }
+        } else {
+            list_lines += 1u64
+        }
+    }
+    if pipe_lines > 0u64 {
+        (data_lines.to_u8(), first_cols.to_u8(), 1u8)
+    } else {
+        (list_lines.to_u8(), 1u8, 2u8)
+    }
+}
+
+impl verify.Sut<TablePipeState, TablePipeAct> for TablePipeSut {
+    fn reset(mut sut: Self) {
+        sut.phase = 0u8
+        sut.rows = 0u8
+        sut.cols = 0u8
+        sut.kind = 0u8
+        sut.complete = false
+        sut.formatted_rows = 0u8
+        sut.formatted_cols = 0u8
+        sut.markdown_kind = 0u8
+        sut.table = .None
+    }
+
+    fn apply(mut sut: Self, a: TablePipeAct) fails { verify.Refused } {
+        match a {
+            TablePipeAct.LoadTable { rows, cols, kind } => {
+                if sut.phase != 0u8 || rows < 1u8 || rows > 4u8 || cols < 1u8 || cols > 4u8 || kind > 1u8 { fail verify.Refused {} }
+                sut.rows = rows
+                sut.cols = cols
+                sut.kind = kind
+                sut.table = .Some(make_table(rows, cols, kind))
+                sut.phase = 1u8
+            },
+            TablePipeAct.Validate => {
+                if sut.phase != 1u8 { fail verify.Refused {} }
+                let t = sut.table ?? pdf_inspector.Table.new([], [], [], [])
+                sut.complete = pdf_inspector.is_complete_data_table(t)
+                sut.phase = 2u8
+            },
+            TablePipeAct.Format => {
+                if sut.phase != 2u8 { fail verify.Refused {} }
+                let t = sut.table ?? pdf_inspector.Table.new([], [], [], [])
+                if sut.complete {
+                    let md = pdf_inspector.table_to_markdown(t)
+                    let (fr, fc, mk) = parse_markdown(md)
+                    sut.formatted_rows = fr
+                    sut.formatted_cols = fc
+                    sut.markdown_kind = mk
+                } else if sut.kind == 1u8 {
+                    let md = pdf_inspector.table_to_markdown(t)
+                    let (fr, fc, mk) = parse_markdown(md)
+                    sut.formatted_rows = fr
+                    sut.formatted_cols = fc
+                    sut.markdown_kind = mk
+                } else {
+                    sut.formatted_rows = 0u8
+                    sut.formatted_cols = 0u8
+                    sut.markdown_kind = 0u8
+                }
+                sut.phase = 3u8
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> TablePipeState {
+        TablePipeState {
+            phase: sut.phase, rows: sut.rows, cols: sut.cols, kind: sut.kind,
+            complete: sut.complete, formatted_rows: sut.formatted_rows,
+            formatted_cols: sut.formatted_cols, markdown_kind: sut.markdown_kind,
+        }
+    }
+}
+
+/// Deliberately broken SUT over the real table pipeline: `bug` 1 marks every
+/// table complete, 2 drops a formatted row, 3 adds a formatted column,
+/// 4 emits no markdown for a complete data table.
+pub struct BrokenTablePipeSut {
+    pub phase: u8
+    pub rows: u8
+    pub cols: u8
+    pub kind: u8
+    pub complete: bool,
+    pub formatted_rows: u8,
+    pub formatted_cols: u8,
+    pub markdown_kind: u8,
+    pub table: Option<pdf_inspector.Table>,
+    pub bug: u8,
+}
+
+impl verify.Sut<TablePipeState, TablePipeAct> for BrokenTablePipeSut {
+    fn reset(mut sut: Self) {
+        sut.phase = 0u8
+        sut.rows = 0u8
+        sut.cols = 0u8
+        sut.kind = 0u8
+        sut.complete = false
+        sut.formatted_rows = 0u8
+        sut.formatted_cols = 0u8
+        sut.markdown_kind = 0u8
+        sut.table = .None
+    }
+
+    fn apply(mut sut: Self, a: TablePipeAct) fails { verify.Refused } {
+        match a {
+            TablePipeAct.LoadTable { rows, cols, kind } => {
+                if sut.phase != 0u8 || rows < 1u8 || rows > 4u8 || cols < 1u8 || cols > 4u8 || kind > 1u8 { fail verify.Refused {} }
+                sut.rows = rows
+                sut.cols = cols
+                sut.kind = kind
+                sut.table = .Some(make_table(rows, cols, kind))
+                sut.phase = 1u8
+            },
+            TablePipeAct.Validate => {
+                if sut.phase != 1u8 { fail verify.Refused {} }
+                let t = sut.table ?? pdf_inspector.Table.new([], [], [], [])
+                sut.complete = if sut.bug == 1u8 { true } else { pdf_inspector.is_complete_data_table(t) }
+                sut.phase = 2u8
+            },
+            TablePipeAct.Format => {
+                if sut.phase != 2u8 { fail verify.Refused {} }
+                let t = sut.table ?? pdf_inspector.Table.new([], [], [], [])
+                if sut.complete {
+                    let md = pdf_inspector.table_to_markdown(t)
+                    let (fr, fc, mk) = parse_markdown(md)
+                    sut.formatted_rows = if sut.bug == 2u8 { if fr > 0u8 { fr - 1u8 } else { 0u8 } } else { fr }
+                    sut.formatted_cols = if sut.bug == 3u8 { fc + 1u8 } else { fc }
+                    sut.markdown_kind = if sut.bug == 4u8 { 0u8 } else { mk }
+                } else if sut.kind == 1u8 {
+                    let md = pdf_inspector.table_to_markdown(t)
+                    let (fr, fc, mk) = parse_markdown(md)
+                    sut.formatted_rows = fr
+                    sut.formatted_cols = fc
+                    sut.markdown_kind = mk
+                } else {
+                    sut.formatted_rows = 0u8
+                    sut.formatted_cols = 0u8
+                    sut.markdown_kind = 0u8
+                }
+                sut.phase = 3u8
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> TablePipeState {
+        TablePipeState {
+            phase: sut.phase, rows: sut.rows, cols: sut.cols, kind: sut.kind,
+            complete: sut.complete, formatted_rows: sut.formatted_rows,
+            formatted_cols: sut.formatted_cols, markdown_kind: sut.markdown_kind,
+        }
+    }
+}

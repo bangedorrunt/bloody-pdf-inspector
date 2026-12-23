@@ -38,12 +38,21 @@ parity_md = {
     "symbol_builtin_encoding",
     "hebrew_visual_order",
     "author_block_superscripts",
+    "glyph_names_in_embedded_fonts",
+    "nexo-price-en",
+    "p1244-1996",
+    "real-estate-pricing",
+    "rtl_arabic_presentation_forms",
+    "rtl_hebrew_glyph_by_glyph",
+    "rtl_hebrew_visual_words",
+    "rtl_hebrew_visual_words_in_reading_order",
+    "rtl_mixed_direction",
+    "shannon-entropy-p1-2",
+    "td9264",
+    "thermo-freon12",
 }
 deferred_md = {
-    "2013-app2", "glyph_names_in_embedded_fonts", "nexo-price-en", "p1244-1996",
-    "real-estate-pricing", "rtl_arabic_presentation_forms", "rtl_hebrew_glyph_by_glyph",
-    "rtl_hebrew_visual_words", "rtl_hebrew_visual_words_in_reading_order",
-    "rtl_mixed_direction", "shannon-entropy-p1-2", "td9264", "thermo-freon12",
+    "2013-app2",
 }
 
 def run(cmd):

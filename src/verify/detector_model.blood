@@ -355,6 +355,7 @@ pub fn analysis_for_kind(k: u8) -> pdf_inspector.PageAnalysis {
     a
 }
 
+@derive(Copy)
 pub struct DetectorSut {
     pub phase: u8
     pub has_doc: bool
@@ -493,6 +494,7 @@ impl verify.Sut<DetectorState, DetectorAct> for DetectorSut {
 /// for scanned/image docs, 2 misclassifies scanned as text_based, 3 drops
 /// garbled reasons, 4 wrong mixed confidence, 5 marks all pages OCR for
 /// text_based, 6 ignores the threshold.
+@derive(Copy)
 pub struct BrokenDetectorSut {
     pub phase: u8
     pub has_doc: bool

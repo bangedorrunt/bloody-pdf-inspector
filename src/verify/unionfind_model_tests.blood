@@ -1,0 +1,70 @@
+namespace pdf_inspector.verify.unionfind_model
+
+test "unionfind model: exhaustive exploration and conformance over real UnionFind" {
+    let model = UfModel { bug: 0 }
+    let sp = verify.spec<UfModel, UfState, UfAct>(model)
+    let found = sp.try_explore(.{ name: "unionfind_model", deadlock: false, max_states: .Some(200000u64) })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "unionfind_model" })
+    if proof is verify.Proof.Proved { .. } { assert true } else { assert false }
+}
+
+test "unionfind model: planted no-op union bug is caught" {
+    let mutant = verify.spec<UfModel, UfState, UfAct>(UfModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "unionfind_model_mutant_union", max_states: .Some(200000u64) }).verdict
+    let verdict = verify.breaks("noop-union", proof, op: .Some("union-merges-components"), kind: .Some(verify.FailureKind.Custom("wrong-union")))
+    verdict.assert_caught()
+}
+
+test "unionfind model: planted wrong-find bug is caught" {
+    let mutant = verify.spec<UfModel, UfState, UfAct>(UfModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "unionfind_model_mutant_find", max_states: .Some(200000u64) }).verdict
+    let verdict = verify.breaks("wrong-find", proof, op: .Some("find-returns-root"), kind: .Some(verify.FailureKind.Custom("wrong-find")))
+    verdict.assert_caught()
+}
+
+test "unionfind model: planted wrong-size bug is caught" {
+    let mutant = verify.spec<UfModel, UfState, UfAct>(UfModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "unionfind_model_mutant_size", max_states: .Some(200000u64) }).verdict
+    let verdict = verify.breaks("wrong-size", proof, op: .Some("size-returns-component"), kind: .Some(verify.FailureKind.Custom("wrong-size")))
+    verdict.assert_caught()
+}
+
+test "unionfind model: honest proof survives the mutation gate" {
+    let honest = verify.spec<UfModel, UfState, UfAct>(UfModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "unionfind_model_honest", max_states: .Some(200000u64) }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "unionfind model: conformance catches a broken SUT that skips union" {
+    let sp = verify.spec<UfModel, UfState, UfAct>(UfModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "unionfind_model_sut_union", max_states: .Some(200000u64) })
+    let broken = BrokenUfSut {
+        uf: pdf_inspector.UnionFind.new(0u64), n: 0u8, last_arg: 0u8, last_other: 0u8,
+        last_find: 0u8, last_size: 0u8, last_merged: false, last_op: 0u8, bug: 1u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "unionfind_model_sut_union" })
+    let verdict = verify.breaks("sut-noop-union", proof, op: .Some("union 0 1"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "unionfind model: conformance catches a broken SUT that misreports find" {
+    let sp = verify.spec<UfModel, UfState, UfAct>(UfModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "unionfind_model_sut_find", max_states: .Some(200000u64) })
+    let broken = BrokenUfSut {
+        uf: pdf_inspector.UnionFind.new(0u64), n: 0u8, last_arg: 0u8, last_other: 0u8,
+        last_find: 0u8, last_size: 0u8, last_merged: false, last_op: 0u8, bug: 2u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "unionfind_model_sut_find" })
+    let verdict = verify.breaks("sut-wrong-find", proof, op: .Some("find 1"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}

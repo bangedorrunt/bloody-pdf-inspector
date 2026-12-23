@@ -1,0 +1,213 @@
+namespace pdf_inspector
+
+priv fn visual_of(text: str) -> Vec<VisualChar> {
+    let out: Vec<VisualChar> = []
+    for c in text.chars() {
+        out.push(VisualChar { ch: char_u32(c), item: -1 })
+    }
+    out
+}
+
+priv fn logical_text(display: str, rtl_base: bool) -> str {
+    let v = visual_to_logical(visual_of(display), rtl_base)
+    let out = ""
+    for i in 0..v.len() { std.text.push_scalar(mut out, v[i].ch) }
+    out
+}
+
+test "bidi: mirrored characters come from the unicode data" {
+    assert logical_text("\u{27E6}\u{05D1}\u{05D0}\u{27E7}", true) == "\u{27E6}\u{05D0}\u{05D1}\u{27E7}"
+    assert logical_text("\u{05D1} \u{2265} \u{05D0}", true) == "\u{05D0} \u{2264} \u{05D1}"
+    assert mirror_char(0x00ABu32) == 0x00BBu32
+    assert mirror_char(97u32) == 97u32
+    assert paired_bracket(0x2329u32) == .Some((0x3008u32, true))
+    assert paired_bracket(0x3009u32) == .Some((0x3008u32, false))
+    assert paired_bracket(0x00ABu32) is .None
+}
+
+test "bidi: glyph joiner is transparent to embedding levels" {
+    let plain = "a \u{0644}\u{0627}\u{0647} 12 b"
+    let joined = "a \u{0644}\u{FFFE}\u{0627}\u{0647} 12 b"
+    for rtl in [true, false] {
+        let seq_plain: Vec<AnalysisChar> = []
+        let p: i64 = 0
+        for c in plain.chars() {
+            seq_plain.push(AnalysisChar { ch: char_u32(c), position: p })
+            p += 1
+        }
+        let seq_joined: Vec<AnalysisChar> = []
+        let q: i64 = 0
+        for c in joined.chars() {
+            seq_joined.push(AnalysisChar { ch: char_u32(c), position: q })
+            q += 1
+        }
+        let expected = resolved_levels(seq_plain, rtl, 13u64)
+        let with_joiner = resolved_levels(seq_joined, rtl, 14u64)
+        let joiner_level = with_joiner[3]
+        let stripped: Vec<u8> = []
+        for i in 0..with_joiner.len() {
+            if i != 3u64 { stripped.push(with_joiner[i]) }
+        }
+        assert stripped == expected
+        assert joiner_level == expected[2]
+    }
+}
+
+test "bidi: characters of one glyph stay together through read-back" {
+    let lam_alef = ""
+    push_glyph_characters(mut lam_alef, "\u{0644}\u{0627}")
+    assert lam_alef == "\u{0644}\u{FFFE}\u{0627}"
+    let display = lam_alef.clone()
+    display.push("\u{0647}")
+    let logical = "\u{0647}\u{0644}\u{FFFE}\u{0627}"
+    assert logical_text(display, true) == logical
+    assert logical_to_visual(logical, true) == display
+    let ltr_display = "a "
+    ltr_display.push(display)
+    ltr_display.push(" b")
+    let ltr_logical = "a "
+    ltr_logical.push(logical)
+    ltr_logical.push(" b")
+    assert logical_text(ltr_display, false) == ltr_logical
+    assert logical_text("\u{0644}\u{0627}\u{0647}", true) == "\u{0647}\u{0627}\u{0644}"
+    let a1 = ""
+    push_glyph_characters(mut a1, "fi")
+    assert a1 == "fi"
+    let a2 = ""
+    push_glyph_characters(mut a2, "1/2")
+    assert a2 == "1/2"
+    let a3 = ""
+    push_glyph_characters(mut a3, "\u{0627}")
+    assert a3 == "\u{0627}"
+    assert strip_glyph_joiners(logical) == "\u{0647}\u{0644}\u{0627}"
+}
+
+test "bidi: pure rtl line is reversed" {
+    let hello = "\u{05E9}\u{05DC}\u{05D5}\u{05DD} \u{05E2}\u{05D5}\u{05DC}\u{05DD}"
+    let display = logical_to_visual(hello, true)
+    let rev = ""
+    let chars: Vec<std.text.Char> = []
+    for c in hello.chars() { chars.push(c) }
+    let i = chars.len()
+    while i > 0 {
+        i -= 1
+        std.text.push_char(mut rev, chars[i])
+    }
+    assert display == rev
+    assert logical_text(display, true) == hello
+}
+
+test "bidi: embedded number and trailing colon keep their places" {
+    let logical = "\u{05EA}\u{05E8}\u{05E9}\u{05D9}\u{05DD} 42:"
+    let display = logical_to_visual(logical, true)
+    assert display == ":42 \u{05DD}\u{05D9}\u{05E9}\u{05E8}\u{05EA}"
+    assert logical_text(display, true) == logical
+}
+
+test "bidi: latin phrase with its own brackets stays whole" {
+    let logical = "\u{05D0}\u{05D1} ABC (DEF) \u{05D2}\u{05D3}"
+    let display = logical_to_visual(logical, true)
+    assert display == "\u{05D3}\u{05D2} ABC (DEF) \u{05D1}\u{05D0}"
+    assert logical_text(display, true) == logical
+}
+
+test "bidi: brackets in the rtl flow are unmirrored" {
+    let logical = "\u{05D0}\u{05D1} (IASB) \u{05D2}\u{05D3}"
+    let display = logical_to_visual(logical, true)
+    assert display == "\u{05D3}\u{05D2} (IASB) \u{05D1}\u{05D0}"
+    assert logical_text(display, true) == logical
+    let logical2 = "\u{05D0} (\u{05D1}\u{05D2}) \u{05D3}"
+    assert logical_text(logical_to_visual(logical2, true), true) == logical2
+}
+
+test "bidi: number after latin word stays with the phrase" {
+    let logical = "\u{05D0}\u{05D1} ABC 123 \u{05D2}\u{05D3}"
+    let display = logical_to_visual(logical, true)
+    assert display == "\u{05D3}\u{05D2} ABC 123 \u{05D1}\u{05D0}"
+    assert logical_text(display, true) == logical
+    let logical2 = "\u{05D1}\u{05EA}\u{05D0}\u{05E8}\u{05D9}\u{05DA} 12/03/2024 \u{05D1}"
+    assert logical_text(logical_to_visual(logical2, true), true) == logical2
+}
+
+test "bidi: dash between digits stays inside the number after arabic" {
+    let logical = "\u{0627}\u{0644}\u{062A}\u{0639}\u{0627}\u{0631}\u{064A}\u{0641} 1-9"
+    let display = logical_to_visual(logical, true)
+    assert display.starts_with("1-9 ")
+    assert logical_text(display, true) == logical
+    let logical2 = "\u{05D8}\u{05DC}. 03-1234567"
+    assert logical_text(logical_to_visual(logical2, true), true) == logical2
+}
+
+test "bidi: combining marks stay on their base" {
+    let logical = "\u{05E9}\u{05C1}\u{05B8}\u{05DC}\u{05D5}\u{05B9}\u{05DD}"
+    let display = logical_to_visual(logical, true)
+    assert display == "\u{05DD}\u{05D5}\u{05B9}\u{05DC}\u{05E9}\u{05C1}\u{05B8}"
+    assert logical_text(display, true) == logical
+}
+
+test "bidi: ltr paragraph with an embedded rtl word" {
+    let logical = "see \u{05E9}\u{05DC}\u{05D5}\u{05DD} (\u{05E2}\u{05D5}\u{05DC}\u{05DD}) here"
+    let display = logical_to_visual(logical, false)
+    assert display == "see (\u{05DD}\u{05DC}\u{05D5}\u{05E2}) \u{05DD}\u{05D5}\u{05DC}\u{05E9} here"
+    assert logical_text(display, false) == logical
+}
+
+test "bidi: arabic with arabic-indic digits and percent" {
+    let logical = "\u{0646}\u{0633}\u{0628}\u{0629} \u{0662}\u{0665}\u{066A} \u{0645}\u{0646} \u{0627}\u{0644}\u{0637}\u{0644}\u{0627}\u{0628}"
+    let display = logical_to_visual(logical, true)
+    assert display.contains("\u{066A}\u{0662}\u{0665}")
+    assert logical_text(display, true) == logical
+}
+
+test "bidi: presentation forms normalize to letters in reading order" {
+    assert normalize_presentation_forms("\u{FEFB}\u{FEE6}") == "\u{0644}\u{0627}\u{0646}"
+    assert normalize_presentation_forms("\u{FB2A}") == "\u{05E9}\u{05C1}"
+    assert normalize_presentation_forms("plain") == "plain"
+    assert !is_presentation_form(0xFEFFu32)
+}
+
+test "bidi: line order rebuilds items from visual text" {
+    let items: Vec<BidiItem> = [
+        BidiItem { text: "\u{05DD}\u{05DC}\u{05D5}\u{05E2}", x: 100.0, width: 30.0, font_size: 12.0 },
+        BidiItem { text: "\u{05DD}\u{05D5}\u{05DC}\u{05E9}", x: 140.0, width: 30.0, font_size: 12.0 },
+    ]
+    let order = logical_line_order(items, true, .None, true)
+    assert order.len() == 2u64
+    assert order[0].0 == 1u64
+    assert order[0].1 == "\u{05E9}\u{05DC}\u{05D5}\u{05DD}"
+    assert order[1].0 == 0u64
+    assert order[1].1 == "\u{05E2}\u{05D5}\u{05DC}\u{05DD}"
+}
+
+test "bidi: line order keeps runs whole around a split bracket pair" {
+    let items: Vec<BidiItem> = [
+        BidiItem { text: "(IFRS", x: 100.0, width: 30.0, font_size: 12.0 },
+        BidiItem { text: "16)", x: 133.0, width: 16.0, font_size: 12.0 },
+        BidiItem { text: "\u{05DF}\u{05E7}\u{05EA}\u{05D4}", x: 160.0, width: 28.0, font_size: 12.0 },
+    ]
+    let order = logical_line_order(items, true, .None, true)
+    assert order.len() == 3u64
+    assert order[0].0 == 2u64
+    assert order[0].1 == "\u{05D4}\u{05EA}\u{05E7}\u{05DF}"
+    assert order[1].0 == 0u64
+    assert order[1].1 == "(IFRS"
+    assert order[2].0 == 1u64
+    assert order[2].1 == "16)"
+}
+
+test "bidi: line order keeps logical items and orders embedded ltr forward" {
+    let items: Vec<BidiItem> = [
+        BidiItem { text: ":", x: 100.0, width: 3.0, font_size: 12.0 },
+        BidiItem { text: "IASB", x: 103.5, width: 30.0, font_size: 12.0 },
+        BidiItem { text: "42", x: 140.0, width: 12.0, font_size: 12.0 },
+        BidiItem { text: "\u{05E9}\u{05DC}", x: 160.0, width: 20.0, font_size: 12.0 },
+    ]
+    let order = logical_line_order(items, false, .None, true)
+    assert order.len() == 4u64
+    assert order[0].0 == 3u64
+    assert order[1].0 == 1u64
+    assert order[2].0 == 2u64
+    assert order[2].1 == "42"
+    assert order[3].0 == 0u64
+    assert order[3].1 == ":"
+}

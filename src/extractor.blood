@@ -186,39 +186,79 @@ pub fn reverse_rtl_text(text: str) -> str {
     out
 }
 
+priv fn all_digits_text(t: str) -> bool {
+    if t.len() == 0 { return false }
+    for c in t.chars() {
+        if !((c >= 48u32 && c <= 57u32) || (c >= 0x0660u32 && c <= 0x0669u32) || (c >= 0x06F0u32 && c <= 0x06F9u32)) { return false }
+    }
+    true
+}
+
+priv fn stacked_fraction_slash(prev: TextItem, item: TextItem) -> bool {
+    prev.baseline_shift > 0.0 && item.baseline_shift < 0.0
+        && std.f32.abs(item_line_y(prev) - item_line_y(item)) <= std.f32.max(prev.font_size, item.font_size) * 0.5
+        && all_digits_text(prev.text.trim()) && all_digits_text(item.text.trim())
+        && item.x < prev.x + prev.width && prev.x < item.x + item.width
+}
+
 priv fn script_edge_needs_space(prev: TextItem, item: TextItem, result: str, text: str) -> Option<bool> {
     if !(prev.baseline_shift != 0.0 || item.baseline_shift != 0.0) { return .None }
-    let prev_ly = prev.y - prev.baseline_shift
-    let item_ly = item.y - item.baseline_shift
-    let max_fs = std.f32.max(prev.font_size, item.font_size)
-    if std.f32.abs(prev_ly - item_ly) > max_fs * 0.5 { return .Some(true) }
+    if stacked_fraction_slash(prev, item) { return .Some(false) }
+    if std.f32.abs(item_line_y(prev) - item_line_y(item)) > std.f32.max(prev.font_size, item.font_size) * 0.5 { return .Some(true) }
     let curr = text.trim_start()
-    let prev_trim_end_last: std.text.Char = 32u32
-    for c in prev.text.trim_end().chars() { prev_trim_end_last = c }
-    let curr_first: std.text.Char = 32u32
-    for c in curr.chars() { curr_first = c; break }
-    let prev_edge = prev_trim_end_last == 45u32 || prev_trim_end_last == 40u32 || prev_trim_end_last == 91u32 || prev_trim_end_last == 123u32
-    let curr_punct = curr_first == 46u32 || curr_first == 44u32 || curr_first == 59u32 || curr_first == 58u32 || curr_first == 33u32 || curr_first == 63u32 || curr_first == 41u32 || curr_first == 93u32 || curr_first == 125u32
-    if result.ends_with(" ") || result.ends_with("-") || result.ends_with("(") || result.ends_with("[") || result.ends_with("{")
-        || prev.text.ends_with(" ") || prev_edge || text.starts_with(" ") || curr.starts_with("-") || curr_punct
-    {
+    let prev_last: u32 = 0u32
+    for c in prev.text.trim_end().chars() { prev_last = char_u32(c) }
+    let curr_first: u32 = 0u32
+    let have_curr = false
+    for c in curr.chars() { curr_first = char_u32(c); have_curr = true; break }
+    let result_edge = result.ends_with(" ") || result.ends_with("-") || result.ends_with("(") || result.ends_with("[") || result.ends_with("{")
+    let prev_edge = prev_last == 45u32 || prev_last == 40u32 || prev_last == 91u32 || prev_last == 123u32
+    let curr_punct = have_curr && (curr_first == 46u32 || curr_first == 44u32 || curr_first == 59u32 || curr_first == 58u32 || curr_first == 33u32 || curr_first == 63u32 || curr_first == 41u32 || curr_first == 93u32 || curr_first == 125u32)
+    if result_edge || prev.text.ends_with(" ") || prev_edge || text.starts_with(" ") || curr.starts_with("-") || curr_punct {
         return .Some(false)
     }
     let gap = if prev.x <= item.x { item.x - (prev.x + prev.width) } else { prev.x - (item.x + item.width) }
-    .Some(gap >= max_fs * 0.12)
+    .Some(gap >= std.f32.max(prev.font_size, item.font_size) * 0.12)
+}
+
+priv fn push_item_text(mut result: str, item: TextItem, text: str) {
+    if item.baseline_shift > 0.0 {
+        result.push("<sup>")
+        result.push(text)
+        result.push("</sup>")
+    } else if item.baseline_shift < 0.0 {
+        result.push("<sub>")
+        result.push(text)
+        result.push("</sub>")
+    } else {
+        result.push(text)
+    }
+}
+
+priv fn needs_space_between(prev_item: TextItem, item: TextItem, result: str, single_char_threshold: f32) -> bool {
+    let text = item.text
+    let prev_ends_with_hyphen = result.ends_with("-")
+    let curr_is_hyphen = text.trim() == "-"
+    let curr_starts_with_hyphen = text.starts_with("-")
+    let prev_ends_with_space = result.ends_with(" ")
+    let curr_starts_with_space = text.starts_with(" ")
+    let space_already_exists = prev_ends_with_space || curr_starts_with_space
+    if script_edge_needs_space(prev_item, item, result, text) is .Some(v) { return v }
+    let font_ratio = item.font_size / prev_item.font_size
+    let reverse_font_ratio = prev_item.font_size / item.font_size
+    let y_diff = std.f32.abs(item.y - prev_item.y)
+    let is_sub_super = font_ratio < 0.85 && y_diff > 1.0
+    let was_sub_super = reverse_font_ratio < 0.85 && y_diff > 1.0
+    let should_join = should_join_items(prev_item, item, single_char_threshold)
+    !(prev_ends_with_hyphen || curr_is_hyphen || curr_starts_with_hyphen || is_sub_super || was_sub_super || should_join || space_already_exists)
 }
 
 /// Line text with optional bold/italic/decorations markdown formatting.
 pub fn line_text(line: TextLine, format_bold: bool, format_italic: bool, format_decorations: bool) -> str {
-    let rtl: u64 = 0
-    let latin: u64 = 0
-    for i in 0..line.items.len() {
-        for c in line.items[i].text.chars() {
-            if is_rtl_cp(c) { rtl += 1 }
-            else if (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) { latin += 1 }
-        }
+    if !format_bold && !format_italic && !format_decorations {
+        return line_plain_text(line)
     }
-    let rtl_line = rtl > 0 && latin == 0
+    let single_char_threshold = line.adaptive_threshold
     let result: str = ""
     let cur_bold = false
     let cur_italic = false
@@ -226,36 +266,17 @@ pub fn line_text(line: TextLine, format_bold: bool, format_italic: bool, format_
     let cur_strikeout = false
     let n = line.items.len()
     for i in 0..n {
-        let idx = if rtl_line { n - 1 - i } else { i }
-        let item = line.items[idx]
-        let raw_text = if rtl_line { reverse_rtl_text(item.text) } else { item.text.clone() }
-        let text = raw_text.clone()
-        let trimmed = text.trim()
-        if trimmed.len() == 0 { continue }
-        let needs_space = false
-        if i > 0 && result.len() > 0 {
-            let prev_idx = if rtl_line { n - i } else { i - 1 }
-            let prev = line.items[prev_idx]
-            if script_edge_needs_space(prev, item, result, text) is .Some(v) {
-                needs_space = v
-            } else {
-                let join = should_join_items(prev, item, line.adaptive_threshold)
-                let prev_hyphen = result.ends_with("-")
-                let curr_hyphen = trimmed == "-" || text.starts_with("-")
-                let prev_space = result.ends_with(" ")
-                let curr_space = text.starts_with(" ")
-                let font_ratio = item.font_size / prev.font_size
-                let rev_ratio = prev.font_size / item.font_size
-                let y_diff = std.f32.abs(item.y - prev.y)
-                let is_sub_super = font_ratio < 0.85 && y_diff > 1.0
-                let was_sub_super = rev_ratio < 0.85 && y_diff > 1.0
-                needs_space = !(prev_hyphen || curr_hyphen || is_sub_super || was_sub_super || join || prev_space || curr_space)
-            }
+        let item = line.items[i]
+        let text = item.text.clone()
+        let text_trimmed = text.trim()
+        if text_trimmed.len() == 0 { continue }
+        let needs_space = if i == 0u64 || result.len() == 0u64 {
+            false
+        } else {
+            needs_space_between(line.items[i - 1u64], item, result, single_char_threshold)
         }
-        let leading_space = text.starts_with(" ")
-        if needs_space || (leading_space && result.len() > 0 && !result.ends_with(" ")) {
-            result.push(" ")
-        }
+        let has_leading_space = text.starts_with(" ")
+        let emit_space = needs_space || (has_leading_space && result.len() > 0u64 && !result.ends_with(" "))
         let is_script = item.baseline_shift != 0.0
         let own_strikeout = format_decorations && item.is_strikeout
         let own_underline = format_decorations && item.is_underline && !own_strikeout
@@ -265,25 +286,30 @@ pub fn line_text(line: TextLine, format_bold: bool, format_italic: bool, format_
         let item_underline = if is_script { cur_underline } else { own_underline }
         let item_bold = if is_script { cur_bold } else { own_bold }
         let item_italic = if is_script { cur_italic } else { own_italic }
+        let own_script_tag: Option<str> = if !is_script { .None }
+            else if own_strikeout && !cur_strikeout { .Some("s") }
+            else if own_underline && !cur_underline && !cur_strikeout { .Some("u") }
+            else { .None }
         if cur_italic && !item_italic { result.push("*"); cur_italic = false }
         if cur_bold && !item_bold { result.push("**"); cur_bold = false }
         if cur_underline && !item_underline { result.push("</u>"); cur_underline = false }
         if cur_strikeout && !item_strikeout { result.push("</s>"); cur_strikeout = false }
+        if emit_space { result.push(" ") }
         if item_underline && !cur_underline { result.push("<u>"); cur_underline = true }
         if item_strikeout && !cur_strikeout { result.push("<s>"); cur_strikeout = true }
         if item_bold && !cur_bold { result.push("**"); cur_bold = true }
         if item_italic && !cur_italic { result.push("*"); cur_italic = true }
-        if is_script {
-            let tag = if item.baseline_shift > 0.0 { "sup" } else { "sub" }
+        if i > 0u64 && stacked_fraction_slash(line.items[i - 1u64], item) { result.push("/") }
+        if own_script_tag is .Some(tag) {
             result.push("<")
             result.push(tag)
             result.push(">")
-            result.push(trimmed)
+            push_item_text(mut result, item, text_trimmed)
             result.push("</")
             result.push(tag)
             result.push(">")
         } else {
-            result.push(trimmed)
+            push_item_text(mut result, item, text_trimmed)
         }
     }
     if cur_italic { result.push("*") }
@@ -294,7 +320,18 @@ pub fn line_text(line: TextLine, format_bold: bool, format_italic: bool, format_
 }
 
 pub fn line_plain_text(line: TextLine) -> str {
-    line_text(line, false, false, false)
+    let single_char_threshold = line.adaptive_threshold
+    let result: str = ""
+    let n = line.items.len()
+    for i in 0..n {
+        let item = line.items[i]
+        if i > 0u64 && needs_space_between(line.items[i - 1u64], item, result, single_char_threshold) {
+            result.push(" ")
+        }
+        if i > 0u64 && stacked_fraction_slash(line.items[i - 1u64], item) { result.push("/") }
+        push_item_text(mut result, item, item.text)
+    }
+    result
 }
 
 pub fn line_em(item: TextItem) -> f32 {
@@ -320,7 +357,7 @@ pub fn group_into_lines(items: Vec<TextItem>) -> Vec<TextLine> {
     let frags: Vec<FragLine> = []
     for idx in 0..items.len() {
         let item = items[idx]
-        let iy = item.y - item.baseline_shift
+        let iy = item_line_y(item)
         let em = line_em(item)
         let found: Option<u64> = .None
         for li in 0..frags.len() {
@@ -358,18 +395,9 @@ pub fn group_into_lines(items: Vec<TextItem>) -> Vec<TextLine> {
         for k in 0..fl.fragments.len() {
             line_items.push(items[fl.fragments[k]].clone())
         }
-        // Sort by x ascending (stable insertion sort).
-        let n = line_items.len()
-        for a in 1..n {
-            let key = line_items[a].clone()
-            let b = a
-            while b > 0 && line_items[b - 1].x > key.x {
-                line_items[b] = line_items[b - 1].clone()
-                b -= 1
-            }
-            line_items[b] = key
-        }
-        out.push(TextLine { items: line_items, y: fl.y, page: fl.page, adaptive_threshold: 0.10 })
+        let page_rtl = is_rtl_text(page_text_for(items, fl.page))
+        let sorted_items = sort_line_items(line_items, page_rtl)
+        out.push(TextLine { items: sorted_items, y: fl.y, page: fl.page, adaptive_threshold: 0.10 })
     }
     // Sort lines by page asc, y desc, first x asc.
     let m = out.len()
@@ -381,6 +409,14 @@ pub fn group_into_lines(items: Vec<TextItem>) -> Vec<TextLine> {
             b -= 1
         }
         out[b] = key
+    }
+    out
+}
+
+priv fn page_text_for(items: Vec<TextItem>, page: u32) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if items[i].page == page { out.push(items[i].text) }
     }
     out
 }
@@ -455,21 +491,16 @@ priv fn map_script_digits(text: str, raised: bool) -> str {
 
 pub fn merge_scripts(items: Vec<TextItem>) -> Vec<TextItem> {
     if items.len() < 2 { return items.clone() }
-    // Order by page asc, y desc, x asc.
-    let order: Vec<u64> = []
-    for i in 0..items.len() { order.push(i) }
-    let n = order.len()
-    for a in 1..n {
-        let key = order[a]
-        let b = a
-        while b > 0 && item_before(items[key], items[order[b - 1]]) {
-            order[b] = order[b - 1]
-            b -= 1
-        }
-        order[b] = key
-    }
+    // Group into lines in stream order, x-sorted within each line.
+    let line_groups = group_fragments_into_lines(items.clone())
     let ordered: Vec<TextItem> = []
-    for i in 0..order.len() { ordered.push(items[order[i]].clone()) }
+    for gi in 0..line_groups.len() {
+        let fl = line_groups[gi]
+        let group: Vec<TextItem> = []
+        for k in 0..fl.fragments.len() { group.push(items[fl.fragments[k]].clone()) }
+        let sorted = sort_along_x_keeping_marks(group)
+        for k in 0..sorted.len() { ordered.push(sorted[k].clone()) }
+    }
 
     // Build chains of glyph-shaped items.
     let chains: Vec<Vec<u64>> = []
@@ -643,9 +674,11 @@ pub fn extract_document_with_invisible(mut d: PdfDoc, page_filter: Option<Vec<u3
             if !wanted { continue }
         }
         let ex = extract_page(mut d, d.pages[pi], page_num, include_invisible)
-        for k in 0..ex.items.len() { items.push(ex.items[k].clone()) }
-        for k in 0..ex.rects.len() { rects.push(ex.rects[k].clone()) }
-        for k in 0..ex.lines.len() { lines.push(ex.lines[k].clone()) }
+        let merged_page = merge_text_items_with_clips(ex.items, ex.visual_rtl)
+        let merged_page = merge_scripts(merged_page)
+        for k in 0..merged_page.len() { items.push(merged_page[k].clone()) }
+        for k in 0..ex.rects.len() { rects.push(ex.rects[k]) }
+        for k in 0..ex.lines.len() { lines.push(ex.lines[k]) }
         for k in 0..ex.cmap_stats.len() {
             let font = ex.cmap_stats[k].0.clone()
             let st = ex.cmap_stats[k].1
@@ -665,8 +698,7 @@ pub fn extract_document_with_invisible(mut d: PdfDoc, page_filter: Option<Vec<u3
             if !merged { cmap_stats.push((font, st)) }
         }
     }
-    let merged_items = merge_scripts(items)
-    DocExtraction { items: merged_items, rects, lines, cmap_stats }
+    DocExtraction { items, rects, lines, cmap_stats }
 }
 
 /// Analyze item-level text quality for OCR routing.

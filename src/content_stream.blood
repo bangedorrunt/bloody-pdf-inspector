@@ -316,6 +316,7 @@ pub fn effective_font_size(base_size: f32, tm: [f32; 6]) -> f32 {
     std.f32.abs(base_size) * scale
 }
 
+@derive(Copy)
 pub struct RunGeometry {
     pub x: f32
     pub y: f32
@@ -325,7 +326,7 @@ pub struct RunGeometry {
     pub advance_known: bool
 }
 
-pub fn run_geometry(combined: [f32; 6], advance_ts: Option<f32>, fallback_advance_ts: f32, em: f32) -> RunGeometry {
+pub fn run_geometry(combined: [f32; 6], advance_ts: Option<f32>, fallback_advance_ts: f32, em: f32, glyph_up_flipped: bool) -> RunGeometry {
     let x0 = combined[4]
     let y0 = combined[5]
     let advance: f32 = 0.0
@@ -355,18 +356,18 @@ pub fn run_geometry(combined: [f32; 6], advance_ts: Option<f32>, fallback_advanc
             em_abs
         }
         let y_axis_side = if y_axis_perp < 0.0 { -1.0 } else { 1.0 }
-        let side = if reversed { -y_axis_side } else { y_axis_side }
+        let side = if glyph_up_flipped != reversed { -y_axis_side } else { y_axis_side }
         ux = px * em_perp * side
         uy = py * em_perp * side
     } else {
         ux = 0.0
-        uy = if reversed { -em_abs } else { em_abs }
+        uy = if glyph_up_flipped != reversed { -em_abs } else { em_abs }
     }
     let dir_x = if reversed { -combined[0] } else { combined[0] }
     let dir_y = if reversed { -combined[1] } else { combined[1] }
     let det = combined[0] * combined[3] - combined[1] * combined[2]
     let rotation: f32 = if det < 0.0 {
-        let up_sign = if reversed { -1.0 } else { 1.0 }
+        let up_sign = if glyph_up_flipped != reversed { -1.0 } else { 1.0 }
         baseline_rotation(combined[3] * up_sign, -(combined[2] * up_sign))
     } else {
         baseline_rotation(dir_x, dir_y)
@@ -420,6 +421,13 @@ pub struct PageExtraction {
     pub rects: Vec<PdfRect>
     pub lines: Vec<PdfLine>
     pub cmap_stats: Vec<(str, CidDecodeStats)>
+    pub visual_rtl: bool
+}
+
+pub struct RtlVotes {
+    pub candidates: Vec<u64>
+    pub logical_ops: u32
+    pub visual_ops: u32
 }
 
 pub struct SavedState {
@@ -462,6 +470,7 @@ pub struct InterpState {
     pub path_start: Option<(f32, f32)>
     pub path_current: Option<(f32, f32)>
     pub pending_lines: Vec<(f32, f32, f32, f32)>
+    pub pending_subpaths: Vec<Vec<(f32, f32, f32, f32)>>
     pub pending_rects: Vec<PdfRect>
 }
 
@@ -492,6 +501,7 @@ pub fn InterpState.default() -> InterpState {
         path_start: .None,
         path_current: .None,
         pending_lines: [],
+        pending_subpaths: [],
         pending_rects: [],
     }
 }
@@ -589,8 +599,95 @@ pub fn extract_page(
             }
         }
     }
-    interpret_ops(mut d, ops, fonts, xobjects, page_num, include_invisible, 0, mut st, mut items, mut rects, mut lines, mut cmap_stats)
-    PageExtraction { items, rects, lines, cmap_stats }
+    let votes = RtlVotes { candidates: [], logical_ops: 0u32, visual_ops: 0u32 }
+    let fill_rects: Vec<PdfRect> = []
+    let clip_rects: Vec<PdfRect> = []
+    interpret_ops(mut d, ops, fonts, xobjects, page_num, include_invisible, 0, mut st, mut items, mut rects, mut lines, mut cmap_stats, mut votes, mut fill_rects, mut clip_rects)
+    if rects.len() == 0 {
+        dedup_rects(mut clip_rects)
+        let prefer_fills = fill_rects.len() > 0 && fill_rects.len() >= clip_rects.len() * 3
+        if prefer_fills {
+            for r in fill_rects { rects.push(r) }
+        } else if clip_rects.len() >= 4 {
+            for r in clip_rects { rects.push(r) }
+        } else if fill_rects.len() > 0 {
+            for r in fill_rects { rects.push(r) }
+        } else if clip_rects.len() > 0 {
+            for r in clip_rects { rects.push(r) }
+        }
+    }
+    let logical_items: Vec<u64> = []
+    let visual_rtl = fix_visual_order_rtl(mut items, votes.candidates, votes.logical_ops, votes.visual_ops, logical_items)
+    mark_underlined_items(mut items, rects.clone(), lines.clone(), page_num)
+    PageExtraction { items, rects, lines, cmap_stats, visual_rtl }
+}
+
+priv fn dedup_rects(mut rects: Vec<PdfRect>) {
+    let out: Vec<PdfRect> = []
+    for i in 0..rects.len() {
+        let r = rects[i]
+        let dup = false
+        for j in 0..out.len() {
+            let o = out[j]
+            if std.f32.abs(o.x - r.x) <= 0.5 && std.f32.abs(o.y - r.y) <= 0.5
+                && std.f32.abs(o.width - r.width) <= 0.5 && std.f32.abs(o.height - r.height) <= 0.5
+            {
+                dup = true
+                break
+            }
+        }
+        if !dup { out.push(r) }
+    }
+    rects.clear()
+    for i in 0..out.len() { rects.push(out[i]) }
+}
+
+priv fn axis_rect_from_segs(segs: Vec<(f32, f32, f32, f32)>, ctm: [f32; 6], page: u32) -> Option<PdfRect> {
+    let s = segs.clone()
+    if s.len() == 3 {
+        let x0 = s[0].0
+        let y0 = s[0].1
+        let ex = s[2].2
+        let ey = s[2].3
+        if std.f32.abs(ex - x0) > 0.01 || std.f32.abs(ey - y0) > 0.01 {
+            s.push((ex, ey, x0, y0))
+        }
+    }
+    if s.len() != 4 { return .None }
+    let min_x: f32 = 1.0e30
+    let max_x: f32 = -1.0e30
+    let min_y: f32 = 1.0e30
+    let max_y: f32 = -1.0e30
+    for i in 0..s.len() {
+        let (x1, y1, x2, y2) = s[i]
+        if x1 < min_x { min_x = x1 }
+        if x2 < min_x { min_x = x2 }
+        if x1 > max_x { max_x = x1 }
+        if x2 > max_x { max_x = x2 }
+        if y1 < min_y { min_y = y1 }
+        if y2 < min_y { min_y = y2 }
+        if y1 > max_y { max_y = y1 }
+        if y2 > max_y { max_y = y2 }
+    }
+    let w = max_x - min_x
+    let h = max_y - min_y
+    let eps: f32 = 0.5
+    let axis_aligned = true
+    for i in 0..s.len() {
+        let (x1, y1, x2, y2) = s[i]
+        if !(std.f32.abs(x1 - min_x) < eps || std.f32.abs(x1 - max_x) < eps) { axis_aligned = false }
+        if !(std.f32.abs(x2 - min_x) < eps || std.f32.abs(x2 - max_x) < eps) { axis_aligned = false }
+        if !(std.f32.abs(y1 - min_y) < eps || std.f32.abs(y1 - max_y) < eps) { axis_aligned = false }
+        if !(std.f32.abs(y2 - min_y) < eps || std.f32.abs(y2 - max_y) < eps) { axis_aligned = false }
+    }
+    if axis_aligned && w > 1.0 && h > 1.0 {
+        let x_dev = min_x * ctm[0] + min_y * ctm[2] + ctm[4]
+        let y_dev = min_x * ctm[1] + min_y * ctm[3] + ctm[5]
+        let w_dev = w * ctm[0]
+        let h_dev = h * ctm[3]
+        return .Some(PdfRect { x: x_dev, y: y_dev, width: w_dev, height: h_dev, page })
+    }
+    .None
 }
 
 priv fn interpret_ops(
@@ -606,6 +703,9 @@ priv fn interpret_ops(
     mut rects: Vec<PdfRect>,
     mut lines: Vec<PdfLine>,
     mut cmap_stats: Vec<(str, CidDecodeStats)>,
+    mut votes: RtlVotes,
+    mut fill_rects: Vec<PdfRect>,
+    mut clip_rects: Vec<PdfRect>,
 ) {
     if depth > 8 { return }
     for oi in 0..ops.len() {
@@ -773,7 +873,7 @@ priv fn interpret_ops(
             "Tj" => {
                 if st.in_text_block && operands.len() >= 1 {
                     if operand_bytes(operands[0]) is .Some(raw) {
-                        show_string(mut st, fonts, raw, page_num, include_invisible, mut items, mut cmap_stats)
+                        show_string(mut st, fonts, raw, page_num, include_invisible, mut items, mut cmap_stats, mut votes)
                     }
                 }
             },
@@ -781,7 +881,7 @@ priv fn interpret_ops(
                 if st.in_text_block && operands.len() >= 1 {
                     match operands[0] {
                         .Array(arr) => {
-                            show_array(mut st, fonts, arr, page_num, include_invisible, mut items, mut cmap_stats)
+                            show_array(mut st, fonts, arr, page_num, include_invisible, mut items, mut cmap_stats, mut votes)
                         },
                         _ => {},
                     }
@@ -795,7 +895,7 @@ priv fn interpret_ops(
                     st.text_matrix = st.line_matrix
                     if operands.len() >= 1 {
                         if operand_bytes(operands[0]) is .Some(raw) {
-                            show_string(mut st, fonts, raw, page_num, include_invisible, mut items, mut cmap_stats)
+                            show_string(mut st, fonts, raw, page_num, include_invisible, mut items, mut cmap_stats, mut votes)
                         }
                     }
                 }
@@ -812,7 +912,7 @@ priv fn interpret_ops(
                     st.text_matrix = st.line_matrix
                     if operands.len() >= 3 {
                         if operand_bytes(operands[2]) is .Some(raw) {
-                            show_string(mut st, fonts, raw, page_num, include_invisible, mut items, mut cmap_stats)
+                            show_string(mut st, fonts, raw, page_num, include_invisible, mut items, mut cmap_stats, mut votes)
                         }
                     }
                 }
@@ -846,7 +946,7 @@ priv fn interpret_ops(
                                                 actual_tm: st.actual_tm, actual_font: st.actual_font.clone(),
                                                 actual_font_size: st.actual_font_size, actual_rise: st.actual_rise,
                                                 actual_scale: st.actual_scale, path_start: .None, path_current: .None,
-                                                pending_lines: [], pending_rects: [],
+                                                pending_lines: [], pending_subpaths: [], pending_rects: [],
                                             }
                                             if dict_get_array(mut d, xid, "Matrix") is .Some(mx) && mx.len() >= 6 {
                                                 let m: [f32; 6] = [
@@ -856,7 +956,7 @@ priv fn interpret_ops(
                                                 ]
                                                 st.ctm = multiply_matrices(m, st.ctm)
                                             }
-                                            interpret_ops(mut d, form_ops, form_fonts, xobjects.clone(), page_num, include_invisible, depth + 1, mut st, mut items, mut rects, mut lines, mut cmap_stats)
+                                            interpret_ops(mut d, form_ops, form_fonts, xobjects.clone(), page_num, include_invisible, depth + 1, mut st, mut items, mut rects, mut lines, mut cmap_stats, mut votes, mut fill_rects, mut clip_rects)
                                             st.ctm = saved.ctm
                                             st.text_rendering_mode = saved.text_rendering_mode
                                             st.fill_is_white = saved.fill_is_white
@@ -910,7 +1010,7 @@ priv fn interpret_ops(
                     let ry = std.f32.min(p0.1, p1.1)
                     let rw = std.f32.abs(p1.0 - p0.0)
                     let rh = std.f32.abs(p1.1 - p0.1)
-                    st.pending_rects.push(PdfRect { x: rx, y: ry, width: rw, height: rh, page: page_num })
+                    rects.push(PdfRect { x: rx, y: ry, width: rw, height: rh, page: page_num })
                 }
             },
             "m" => {
@@ -933,8 +1033,15 @@ priv fn interpret_ops(
             },
             "h" => {
                 if st.path_current is .Some(cur) && st.path_start is .Some(s0) {
-                    st.pending_lines.push((cur.0, cur.1, s0.0, s0.1))
+                    if std.f32.abs(cur.0 - s0.0) > 0.01 || std.f32.abs(cur.1 - s0.1) > 0.01 {
+                        st.pending_lines.push((cur.0, cur.1, s0.0, s0.1))
+                    }
                     st.path_current = .Some(s0)
+                }
+                if st.pending_lines.len() > 0 {
+                    let sub = st.pending_lines.clone()
+                    st.pending_subpaths.push(sub)
+                    st.pending_lines.clear()
                 }
             },
             "S" | "s" => {
@@ -945,22 +1052,63 @@ priv fn interpret_ops(
                     let l = st.pending_lines[i]
                     let p0 = transform_point(l.0, l.1, st.ctm)
                     let p1 = transform_point(l.2, l.3, st.ctm)
-                    lines.push(PdfLine { x1: p0.0, y1: p0.1, x2: p1.0, y2: p1.1, page: page_num })
+                    lines.push(PdfLine { x1: p0.0, y1: p0.1, x2: p1.0, y2: p1.1, stroke_width: st.line_width, page: page_num })
                 }
                 st.pending_lines.clear()
+                st.pending_subpaths.clear()
+                for i in 0..st.pending_rects.len() { rects.push(st.pending_rects[i]) }
+                st.pending_rects.clear()
                 st.path_start = .None
                 st.path_current = .None
             },
-            "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" => {
-                for i in 0..st.pending_rects.len() { rects.push(st.pending_rects[i].clone()) }
+            "f" | "F" | "f*" => {
+                if st.pending_lines.len() > 0 {
+                    let sub = st.pending_lines.clone()
+                    st.pending_subpaths.push(sub)
+                    st.pending_lines.clear()
+                }
+                for si in 0..st.pending_subpaths.len() {
+                    let sub = st.pending_subpaths[si].clone()
+                    if axis_rect_from_segs(sub, st.ctm, page_num) is .Some(r) { fill_rects.push(r) }
+                }
+                st.pending_subpaths.clear()
+                for i in 0..st.pending_rects.len() { rects.push(st.pending_rects[i]) }
                 st.pending_rects.clear()
                 st.pending_lines.clear()
                 st.path_start = .None
                 st.path_current = .None
+            },
+            "B" | "B*" | "b" | "b*" => {
+                if name == "b" || name == "b*" {
+                    if st.path_current is .Some(cur) && st.path_start is .Some(s0) {
+                        if std.f32.abs(cur.0 - s0.0) > 0.01 || std.f32.abs(cur.1 - s0.1) > 0.01 {
+                            st.pending_lines.push((cur.0, cur.1, s0.0, s0.1))
+                        }
+                    }
+                }
+                for i in 0..st.pending_lines.len() {
+                    let l = st.pending_lines[i]
+                    let p0 = transform_point(l.0, l.1, st.ctm)
+                    let p1 = transform_point(l.2, l.3, st.ctm)
+                    lines.push(PdfLine { x1: p0.0, y1: p0.1, x2: p1.0, y2: p1.1, stroke_width: st.line_width, page: page_num })
+                }
+                st.pending_lines.clear()
+                st.pending_subpaths.clear()
+                for i in 0..st.pending_rects.len() { rects.push(st.pending_rects[i]) }
+                st.pending_rects.clear()
+                st.path_start = .None
+                st.path_current = .None
+            },
+            "W" | "W*" => {
+                let segs: Vec<(f32, f32, f32, f32)> = if st.pending_lines.len() == 0 {
+                    if st.pending_subpaths.len() > 0 { st.pending_subpaths[st.pending_subpaths.len() - 1].clone() } else { [] }
+                } else { st.pending_lines.clone() }
+                if axis_rect_from_segs(segs, st.ctm, page_num) is .Some(r) { clip_rects.push(r) }
             },
             "n" => {
                 st.pending_rects.clear()
                 st.pending_lines.clear()
+                st.pending_subpaths.clear()
                 st.path_start = .None
                 st.path_current = .None
             },
@@ -1038,20 +1186,61 @@ priv fn show_string(
     include_invisible: bool,
     mut items: Vec<TextItem>,
     mut cmap_stats: Vec<(str, CidDecodeStats)>,
+    mut votes: RtlVotes,
 ) {
     let font = find_font(fonts, st.current_font) ?? FontInfo.default()
     let (text, stats) = decode_operand_bytes(font, raw)
     add_cmap_stat(mut cmap_stats, font.display_name(), stats)
     let width_ts = string_width_ts(font, raw, st.current_font_size, st.char_spacing, st.word_spacing)
     let combined = multiply_matrices(rise_adjusted(st.text_matrix, st.text_rise), st.ctm)
-    let rendered_size = effective_font_size(st.current_font_size, combined)
-    let geom = run_geometry(combined, .Some(width_ts * st.horizontal_scale), width_ts * st.horizontal_scale, rendered_size)
+    let rendered_size = effective_font_size(st.current_font_size, combined) * font.type3_scale
+    let geom = run_geometry(combined, .Some(width_ts * st.horizontal_scale), width_ts * st.horizontal_scale, rendered_size, font.type3_y_flip)
     let cursor = width_ts * st.horizontal_scale
     st.text_matrix[4] += cursor * st.text_matrix[0]
     st.text_matrix[5] += cursor * st.text_matrix[1]
     if st.text_rendering_mode == 3 && !include_invisible { return }
     if text.trim().len() == 0 { return }
+    note_rtl_vote(mut votes, items.len(), text, combined, st.text_rendering_mode, st.fill_is_white)
     push_text_item(mut st, font, text, geom, rendered_size, page_num, mut items)
+}
+
+priv fn tj_tracking_simple(arr: Vec<Operand>, font: FontInfo, space_threshold: f32) -> Option<f32> {
+    let gaps: Vec<f32> = []
+    let pending: f32 = 0.0
+    let nums: u64 = 0
+    let strings: u64 = 0
+    for i in 0..arr.len() {
+        match arr[i] {
+            .Num(n) => {
+                pending -= n.to_f32()
+                nums += 1
+            },
+            .Str(raw) => {
+                let (text, _) = decode_operand_bytes(font, raw)
+                if std.text.char_count(text) != 1 { return .None }
+                if strings > 0 {
+                    if nums > 1 { return .None }
+                    gaps.push(pending)
+                }
+                pending = 0.0
+                nums = 0
+                strings += 1
+            },
+            _ => {},
+        }
+    }
+    if gaps.len() < 2 { return .None }
+    for g in gaps { if g < 0.0 { return .None } }
+    let sorted = gaps.clone()
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let seed = sorted[sorted.len() / 2]
+    let letter_gaps: Vec<f32> = []
+    for g in sorted { if g <= seed + space_threshold { letter_gaps.push(g) } }
+    if letter_gaps.len() == 0 { return .None }
+    let tracking = letter_gaps[letter_gaps.len() / 2]
+    let tracking_max = std.f32.min(space_threshold * 3.0, 450.0)
+    if tracking < space_threshold * 0.5 || tracking > tracking_max { return .None }
+    .Some(tracking)
 }
 
 priv fn show_array(
@@ -1062,44 +1251,88 @@ priv fn show_array(
     include_invisible: bool,
     mut items: Vec<TextItem>,
     mut cmap_stats: Vec<(str, CidDecodeStats)>,
+    mut votes: RtlVotes,
 ) {
     let font = find_font(fonts, st.current_font) ?? FontInfo.default()
-    let start_tm = st.text_matrix
-    let run_text: str = ""
-    let run_width_ts: f32 = 0.0
     let space_threshold = std.f32.max(font.space_width.to_f32() * font.units_scale * 1000.0 * 0.4, 80.0)
+    let tracking = tj_tracking_simple(arr.clone(), font, space_threshold)
+    let word_gap = if tracking is .Some(t) { space_threshold + t } else { space_threshold }
+    let split_gap = if tracking is .Some(t) { space_threshold + t } else { space_threshold * 4.0 }
+    let invisible = st.text_rendering_mode == 3 && !include_invisible
+    let sub_start_tm = st.text_matrix
+    let sub_text: str = ""
+    let sub_width_ts: f32 = 0.0
     for i in 0..arr.len() {
         match arr[i] {
             .Num(n) => {
                 let nf = n.to_f32()
                 let disp = -nf / 1000.0 * st.current_font_size
-                if disp < 0.0 && (-disp / st.current_font_size * 1000.0) > space_threshold && run_text.len() > 0 {
-                    if !run_text.ends_with(" ") { run_text.push(" ") }
-                }
                 let cursor = disp * st.horizontal_scale
-                st.text_matrix[4] += cursor * st.text_matrix[0]
-                st.text_matrix[5] += cursor * st.text_matrix[1]
-                run_width_ts += disp
+                if disp > 0.0 && (-nf) > split_gap && sub_text.len() > 0 {
+                    if !invisible {
+                        flush_array_subrun(mut st, font, sub_start_tm, sub_text.clone(), sub_width_ts, page_num, mut items, mut votes)
+                    }
+                    st.text_matrix[4] += cursor * st.text_matrix[0]
+                    st.text_matrix[5] += cursor * st.text_matrix[1]
+                    sub_start_tm = st.text_matrix
+                    sub_text.clear()
+                    sub_width_ts = 0.0
+                } else {
+                    if disp > 0.0 && (-nf) > word_gap && sub_text.len() > 0 && !sub_text.ends_with(" ") {
+                        sub_text.push(" ")
+                    }
+                    st.text_matrix[4] += cursor * st.text_matrix[0]
+                    st.text_matrix[5] += cursor * st.text_matrix[1]
+                    sub_width_ts += disp
+                }
             },
             .Str(raw) => {
                 let (text, stats) = decode_operand_bytes(font, raw)
                 add_cmap_stat(mut cmap_stats, font.display_name(), stats)
                 let w = string_width_ts(font, raw, st.current_font_size, st.char_spacing, st.word_spacing)
-                run_text.push(text)
+                sub_text.push(text)
                 let cursor = w * st.horizontal_scale
                 st.text_matrix[4] += cursor * st.text_matrix[0]
                 st.text_matrix[5] += cursor * st.text_matrix[1]
-                run_width_ts += w
+                sub_width_ts += w
             },
             _ => {},
         }
     }
-    if st.text_rendering_mode == 3 && !include_invisible { return }
-    if run_text.trim().len() == 0 { return }
+    if !invisible && sub_text.trim().len() > 0 {
+        flush_array_subrun(mut st, font, sub_start_tm, sub_text, sub_width_ts, page_num, mut items, mut votes)
+    }
+}
+
+priv fn flush_array_subrun(
+    mut st: InterpState,
+    font: FontInfo,
+    start_tm: [f32; 6],
+    text: str,
+    width_ts: f32,
+    page_num: u32,
+    mut items: Vec<TextItem>,
+    mut votes: RtlVotes,
+) {
+    if text.trim().len() == 0 { return }
     let combined = multiply_matrices(rise_adjusted(start_tm, st.text_rise), st.ctm)
-    let rendered_size = effective_font_size(st.current_font_size, combined)
-    let geom = run_geometry(combined, .Some(run_width_ts * st.horizontal_scale), run_width_ts * st.horizontal_scale, rendered_size)
-    push_text_item(mut st, font, run_text, geom, rendered_size, page_num, mut items)
+    let rendered_size = effective_font_size(st.current_font_size, combined) * font.type3_scale
+    let geom = run_geometry(combined, .Some(width_ts * st.horizontal_scale), width_ts * st.horizontal_scale, rendered_size, font.type3_y_flip)
+    note_rtl_vote(mut votes, items.len(), text, combined, st.text_rendering_mode, st.fill_is_white)
+    push_text_item(mut st, font, text, geom, rendered_size, page_num, mut items)
+}
+
+priv fn note_rtl_vote(mut votes: RtlVotes, item_index: u64, text: str, combined: [f32; 6], render_mode: i32, fill_is_white: bool) {
+    if !is_visual_rtl_candidate(text) { return }
+    if std.f32.abs(combined[0]) <= std.f32.abs(combined[1]) { return }
+    if combined[0] > 0.0 {
+        votes.candidates.push(item_index)
+        if render_mode_paints(render_mode) && !white_fill_hides(render_mode, fill_is_white) && is_visual_rtl_run(text) {
+            votes.visual_ops += 1u32
+        }
+    } else {
+        votes.logical_ops += 1u32
+    }
 }
 
 priv fn push_text_item(

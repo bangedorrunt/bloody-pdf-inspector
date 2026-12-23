@@ -69,6 +69,7 @@ pub enum MarkdownProfile {
 }
 
 /// Options for markdown conversion.
+@derive(Copy)
 pub struct MarkdownOptions {
     pub profile: MarkdownProfile
     pub detect_headers: bool
@@ -214,15 +215,18 @@ pub fn TextItem.line_y(t: TextItem) -> f32 {
 }
 
 /// A line segment from PDF path operators.
+@derive(Copy)
 pub struct PdfLine {
     pub x1: f32
     pub y1: f32
     pub x2: f32
     pub y2: f32
+    pub stroke_width: f32
     pub page: u32
 }
 
 /// A rectangle from a PDF `re` operator.
+@derive(Copy)
 pub struct PdfRect {
     pub x: f32
     pub y: f32

@@ -1,0 +1,777 @@
+namespace pdf_inspector
+
+// Core line-to-markdown conversion loop with table/image interleaving.
+// Ported from reference/pdf-inspector/src/markdown/convert.rs.
+
+pub struct PositionedMarkdown {
+    pub y: f32
+    pub x: f32
+    pub markdown: str
+}
+
+pub fn starts_with_section_number(t: str) -> bool {
+    let rest = ""
+    rest.push(t.trim_start())
+    let groups: u64 = 0u64
+    let done = false
+    while !done {
+        let digits: u64 = 0u64
+        for c in rest.chars() {
+            if c >= 48u32 && c <= 57u32 { digits += 1u64 } else { break }
+        }
+        if digits == 0u64 || digits > 3u64 { break }
+        groups += 1u64
+        let next = ""
+        next.push(rest[digits..])
+        rest = next
+        if rest.starts_with(".") {
+            let next2 = ""
+            next2.push(rest[1..])
+            rest = next2
+        } else { break }
+    }
+    if groups < 2u64 { return false }
+    if rest.len() == 0u64 { return false }
+    let first = rest.byte(0)
+    if !(first == 32u8 || first == 9u8 || first == 10u8 || first == 13u8) { return false }
+    let after = rest.trim_start()
+    if after.len() == 0u64 { return false }
+    let alpha = false
+    for c in after.chars() { alpha = is_alphabetic_cp(c); break }
+    alpha
+}
+
+pub fn is_body_size_all_bold_line(line: TextLine, base_size: f32) -> bool {
+    if line.items.len() == 0 { return false }
+    let first = line.items[0]
+    if !(first.font_size >= base_size * 0.95 && first.font_size < base_size * 1.2) { return false }
+    for i in 0..line.items.len() {
+        let it = line.items[i]
+        if !it.is_bold || std.f32.abs(it.font_size - first.font_size) >= 0.5 { return false }
+    }
+    true
+}
+
+pub fn is_wrapped_same_style_line(prev: TextLine, next: TextLine, para_threshold: f32) -> bool {
+    if prev.page != next.page { return false }
+    let y_gap = prev.y - next.y
+    if !(y_gap > 0.0 && y_gap <= para_threshold) { return false }
+    let prev_x = if prev.items.len() > 0 { prev.items[0].x } else { 0.0 }
+    let next_x = if next.items.len() > 0 { next.items[0].x } else { 0.0 }
+    std.f32.abs(prev_x - next_x) <= 40.0
+}
+
+pub fn merge_wrapped_bold_heading_groups(lines: Vec<TextLine>, base_size: f32, para_threshold: f32) -> Vec<TextLine> {
+    let out: Vec<TextLine> = []
+    let i: u64 = 0u64
+    while i < lines.len() {
+        if !is_body_size_all_bold_line(lines[i], base_size) {
+            out.push(lines[i].clone())
+            i += 1u64
+            continue
+        }
+        let start = i
+        let end = i
+        let word_count = line_plain_text(lines[i]).split_whitespace().len()
+        while end + 1u64 < lines.len()
+            && is_body_size_all_bold_line(lines[end + 1u64], base_size)
+            && is_wrapped_same_style_line(lines[end], lines[end + 1u64], para_threshold)
+        {
+            end += 1u64
+            word_count += line_plain_text(lines[end]).split_whitespace().len()
+        }
+        let line_count = end - start + 1u64
+        let gx0: f32 = 1.0e30
+        let gx1: f32 = -1.0e30
+        for li in start..=end {
+            let line = lines[li]
+            for k in 0..line.items.len() {
+                let it = line.items[k]
+                if it.x < gx0 { gx0 = it.x }
+                if it.x + it.width > gx1 { gx1 = it.x + it.width }
+            }
+        }
+        let page = lines[start].page
+        let break_before = true
+        for li in 0..lines.len() {
+            let l = lines[li]
+            if l.page != page { continue }
+            if l.y > lines[start].y && l.y - lines[start].y <= para_threshold {
+                let lx0: f32 = 1.0e30
+                let lx1: f32 = -1.0e30
+                for k in 0..l.items.len() {
+                    let it = l.items[k]
+                    if it.x < lx0 { lx0 = it.x }
+                    if it.x + it.width > lx1 { lx1 = it.x + it.width }
+                }
+                if lx0 < gx1 && lx1 > gx0 { break_before = false; break }
+            }
+        }
+        let break_after = true
+        for li in 0..lines.len() {
+            let l = lines[li]
+            if l.page != page { continue }
+            if l.y < lines[end].y && lines[end].y - l.y <= para_threshold {
+                let lx0: f32 = 1.0e30
+                let lx1: f32 = -1.0e30
+                for k in 0..l.items.len() {
+                    let it = l.items[k]
+                    if it.x < lx0 { lx0 = it.x }
+                    if it.x + it.width > lx1 { lx1 = it.x + it.width }
+                }
+                if lx0 < gx1 && lx1 > gx0 { break_after = false; break }
+            }
+        }
+        let numbered = starts_with_section_number(line_plain_text(lines[start]))
+        if line_count >= 2u64 && line_count <= 3u64 && word_count <= 15u64 && ((break_before && break_after) || numbered) {
+            let merged = lines[start].clone()
+            for li in start + 1u64..=end {
+                let l = lines[li]
+                for k in 0..l.items.len() { merged.items.push(l.items[k].clone()) }
+            }
+            out.push(merged)
+        } else {
+            for li in start..=end { out.push(lines[li].clone()) }
+        }
+        i = end + 1u64
+    }
+    out
+}
+
+pub fn has_enclosing_double_quotes(lines: Vec<TextLine>) -> bool {
+    let text = ""
+    for i in 0..lines.len() {
+        if i > 0u64 { text.push(" ") }
+        text.push(line_plain_text(lines[i]))
+    }
+    let t = text.trim()
+    // curly quotes
+    if t.starts_with("“") {
+        let body = t[3..]
+        let close: Option<u64> = try { .Some(body.find("”")?) } catch { NotFound { .. } => .None }
+        if close is .Some(ci) {
+            let inside = body[0..ci]
+            let suffix = body[ci + 3u64..]
+            if !inside.contains("“") && is_quote_suffix(suffix) { return true }
+        }
+    }
+    if t.starts_with("\"") {
+        let body = t[1..]
+        let close: Option<u64> = try { .Some(body.find("\"")?) } catch { NotFound { .. } => .None }
+        if close is .Some(ci) {
+            let inside = body[0..ci]
+            let suffix = body[ci + 1u64..]
+            if !inside.contains("\"") && is_quote_suffix(suffix) { return true }
+        }
+    }
+    false
+}
+
+pub fn is_quote_suffix(suffix_in: str) -> bool {
+    let suffix = suffix_in.clone()
+    let guard: u64 = 0u64
+    while guard < 1000u64 {
+        suffix = suffix.trim_start()
+        if suffix.len() == 0u64 { return true }
+        let first: std.text.Char = 0u32
+        for c in suffix.chars() { first = c; break }
+        if first == 46u32 || first == 44u32 || first == 59u32 || first == 58u32 || first == 33u32 || first == 63u32
+            || first == 0x2026u32 || first == 42u32 || first == 0x2020u32 || first == 0x2021u32
+            || (first >= 0x2070u32 && first <= 0x2079u32)
+        {
+            let next = ""
+            next.push(suffix[char_utf8_len(char_u32(first))..])
+            suffix = next
+            continue
+        }
+        if first == 91u32 || first == 40u32 {
+            let close = if first == 91u32 { "]" } else { ")" }
+            let rest = suffix[1..]
+            let ci: Option<u64> = try { .Some(rest.find(close)?) } catch { NotFound { .. } => .None }
+            let .Some(ci) = ci else { return false }
+            let reference = rest[0..ci]
+            if !is_numeric_quote_reference(reference, first == 91u32) { return false }
+            let next = ""
+            next.push(rest[ci + 1u64..])
+            suffix = next
+            continue
+        }
+        return false
+    }
+    false
+}
+
+pub fn is_numeric_quote_reference(reference_in: str, allow_list: bool) -> bool {
+    let reference = reference_in.clone()
+    let guard: u64 = 0u64
+    while guard < 1000u64 {
+        reference = reference.trim_start()
+        let digits: u64 = 0u64
+        for c in reference.chars() {
+            if c >= 48u32 && c <= 57u32 { digits += 1u64 } else { break }
+        }
+        if digits == 0u64 { return false }
+        let next = ""
+        next.push(reference[digits..].trim_start())
+        reference = next
+        if reference.len() == 0u64 { return true }
+        let sep: std.text.Char = 0u32
+        for c in reference.chars() { sep = c; break }
+        if !allow_list || !(sep == 44u32 || sep == 45u32 || sep == 0x2013u32) { return false }
+        let next2 = ""
+        next2.push(reference[char_utf8_len(char_u32(sep))..])
+        reference = next2
+    }
+    false
+}
+
+pub fn find_wrapped_bold_paragraph_lines(lines: Vec<TextLine>, base_size: f32, para_threshold: f32) -> (Vec<u64>, Vec<u64>) {
+    let set: Vec<u64> = []
+    let quoted: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < lines.len() {
+        if !is_body_size_all_bold_line(lines[i], base_size) {
+            i += 1u64
+            continue
+        }
+        let start = i
+        let end = i
+        let word_count = line_plain_text(lines[i]).split_whitespace().len()
+        while end + 1u64 < lines.len()
+            && is_body_size_all_bold_line(lines[end + 1u64], base_size)
+            && is_wrapped_same_style_line(lines[end], lines[end + 1u64], para_threshold)
+        {
+            end += 1u64
+            word_count += line_plain_text(lines[end]).split_whitespace().len()
+        }
+        let line_count = end - start + 1u64
+        let quoted_prose = false
+        if line_count >= 2u64 && word_count > 20u64 {
+            let slice: Vec<TextLine> = []
+            for li in start..=end { slice.push(lines[li].clone()) }
+            quoted_prose = has_enclosing_double_quotes(slice)
+        }
+        if (line_count >= 3u64 && word_count > 20u64) || quoted_prose {
+            for idx in start..=end {
+                set.push(idx)
+                if quoted_prose { quoted.push(idx) }
+            }
+        }
+        i = end + 1u64
+    }
+    (set, quoted)
+}
+
+pub fn find_isolated_lines(lines: Vec<TextLine>, base_size: f32, para_threshold: f32) -> Vec<u64> {
+    let set: Vec<u64> = []
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let plain = line_plain_text(line)
+        let trimmed = plain.trim()
+        let word_count = trimmed.split_whitespace().len()
+        if word_count < 1u64 || word_count > 6u64 || trimmed.len() <= 3u64 { continue }
+        let font_size = if line.items.len() > 0 { line.items[0].font_size } else { 0.0 }
+        if font_size < base_size * 0.95 { continue }
+        if is_list_item(trimmed) || is_caption_line(trimmed) { continue }
+        let last_char: std.text.Char = 32u32
+        for c in trimmed.chars() { last_char = c }
+        if last_char == 45u32 || last_char == 44u32 || last_char == 59u32 { continue }
+        let words = trimmed.split_whitespace()
+        let last_word = words[words.len() - 1u64].lower()
+        let cont = ["the", "a", "an", "and", "or", "of", "in", "to", "for", "with", "by", "on", "at", "from", "as", "is", "are", "was", "were", "be", "that", "this", "their", "its", "our", "your", "has", "have", "had", "not"]
+        let is_cont = false
+        for k in 0..cont.len() { if last_word == cont[k] { is_cont = true; break } }
+        if is_cont { continue }
+        let break_before = if i == 0u64 { true } else {
+            let prev = lines[i - 1u64]
+            prev.page != line.page || std.f32.abs(prev.y - line.y) > para_threshold
+        }
+        let break_after = if i + 1u64 >= lines.len() { true } else {
+            let next = lines[i + 1u64]
+            next.page != line.page || std.f32.abs(line.y - next.y) > para_threshold
+        }
+        if !break_before || !break_after { continue }
+        set.push(i)
+    }
+    // Density guard per page.
+    let pages: Vec<u32> = []
+    let totals: Vec<u64> = []
+    let isolated_counts: Vec<u64> = []
+    for i in 0..lines.len() {
+        let p = lines[i].page
+        let idx: Option<u64> = .None
+        for k in 0..pages.len() { if pages[k] == p { idx = .Some(k); break } }
+        let k = match idx {
+            .Some(k) => k,
+            .None => { pages.push(p); totals.push(0u64); isolated_counts.push(0u64); pages.len() - 1u64 },
+        }
+        totals[k] += 1u64
+        if contains_u64_val(set, i) { isolated_counts[k] += 1u64 }
+    }
+    for k in 0..pages.len() {
+        if totals[k] >= 10u64 && isolated_counts[k].to_f32() / totals[k].to_f32() > 0.25 {
+            let p = pages[k]
+            let kept: Vec<u64> = []
+            for i in 0..set.len() {
+                if lines[set[i]].page != p { kept.push(set[i]) }
+            }
+            set = kept
+        }
+    }
+    set
+}
+
+pub fn extend_leader(mut output: str, dots: str) -> bool {
+    let body_len = output.len()
+    while body_len > 0u64 && output.byte(body_len - 1u64) == 10u8 { body_len -= 1u64 }
+    if output.len() - body_len > 1u64 { return false }
+    let line_start: u64 = try { output[0..body_len].rfind("\n")? + 1u64 } catch { NotFound { .. } => 0u64 }
+    let last_line = output[line_start..body_len]
+    let text_end = last_line.len()
+    let done = false
+    while !done {
+        let head = last_line[0..text_end]
+        let stripped: Option<u64> = .None
+        let suffixes = ["**", "*", "</u>", "</s>", "</sup>", "</sub>"]
+        for k in 0..suffixes.len() {
+            let suf = suffixes[k]
+            if head.ends_with(suf) {
+                stripped = .Some(text_end - suf.len())
+                break
+            }
+        }
+        match stripped {
+            .Some(ne) => { text_end = ne },
+            .None => break,
+        }
+    }
+    let plain = ""
+    plain.push(last_line[0..text_end])
+    let tokens = ["**", "*", "<u>", "</u>", "<s>", "</s>", "<sup>", "</sup>", "<sub>", "</sub>"]
+    for k in 0..tokens.len() { plain = plain.replace(tokens[k], "") }
+    if trailing_leader_dots(plain) < 4u64 || !has_dot_leaders(plain) { return false }
+    let has_alnum = false
+    for c in plain.chars() { if is_alnum_cp(c) { has_alnum = true; break } }
+    if !has_alnum { return false }
+    let chars: Vec<std.text.Char> = []
+    for c in plain.chars() { chars.push(c) }
+    let ti = chars.len()
+    while ti > 0u64 {
+        let c = chars[ti - 1u64]
+        if c == 32u32 || c == 46u32 { ti -= 1u64 } else { break }
+    }
+    let tail_part = plain[ti..].trim()
+    let spaced = tail_part.contains(" ")
+    let count: u64 = 0u64
+    for c in dots.chars() { if c == 46u32 { count += 1u64 } }
+    let run = ""
+    if spaced {
+        let k: u64 = 0u64
+        while k < count { run.push(" ."); k += 1u64 }
+    } else {
+        let k: u64 = 0u64
+        while k < count { run.push("."); k += 1u64 }
+    }
+    let insert_at = line_start + text_end
+    let new_out = ""
+    new_out.push(output[0..insert_at])
+    new_out.push(run)
+    new_out.push(output[insert_at..])
+    output = new_out
+    true
+}
+
+priv fn contains_u64_val(v: Vec<u64>, x: u64) -> bool {
+    for i in 0..v.len() { if v[i] == x { return true } }
+    false
+}
+
+priv fn page_has_table(page_tables: Vec<(u32, Vec<PositionedMarkdown>)>, page: u32) -> bool {
+    for i in 0..page_tables.len() { if page_tables[i].0 == page { return true } }
+    false
+}
+
+priv fn page_tables_for(page_tables: Vec<(u32, Vec<PositionedMarkdown>)>, page: u32) -> Vec<PositionedMarkdown> {
+    for i in 0..page_tables.len() {
+        if page_tables[i].0 == page { return page_tables[i].1.clone() }
+    }
+    []
+}
+
+priv fn page_images_for(page_images: Vec<(u32, Vec<PositionedMarkdown>)>, page: u32) -> Vec<PositionedMarkdown> {
+    for i in 0..page_images.len() {
+        if page_images[i].0 == page { return page_images[i].1.clone() }
+    }
+    []
+}
+
+priv fn contains_pair(v: Vec<(u32, u64)>, p: u32, i: u64) -> bool {
+    for k in 0..v.len() { if v[k].0 == p && v[k].1 == i { return true } }
+    false
+}
+
+priv fn flush_page_blocks(
+    page: u32,
+    page_tables: Vec<(u32, Vec<PositionedMarkdown>)>,
+    page_images: Vec<(u32, Vec<PositionedMarkdown>)>,
+    mut inserted_tables: Vec<(u32, u64)>,
+    mut inserted_images: Vec<(u32, u64)>,
+    mut output: str,
+    mut in_paragraph: bool,
+) {
+    let tables = page_tables_for(page_tables, page)
+    for i in 0..tables.len() {
+        if contains_pair(inserted_tables, page, i) { continue }
+        if in_paragraph { output.push("\n\n"); in_paragraph = false }
+        output.push("\n")
+        output.push(tables[i].markdown)
+        output.push("\n")
+        inserted_tables.push((page, i))
+    }
+    let images = page_images_for(page_images, page)
+    for i in 0..images.len() {
+        if contains_pair(inserted_images, page, i) { continue }
+        if in_paragraph { output.push("\n\n"); in_paragraph = false }
+        output.push("\n")
+        output.push(images[i].markdown)
+        output.push("\n")
+        inserted_images.push((page, i))
+    }
+}
+
+pub fn to_markdown_from_lines_with_tables_and_images(
+    lines: Vec<TextLine>,
+    options: MarkdownOptions,
+    page_tables: Vec<(u32, Vec<PositionedMarkdown>)>,
+    page_images: Vec<(u32, Vec<PositionedMarkdown>)>,
+) -> str {
+    if lines.len() == 0 && page_tables.len() == 0 && page_images.len() == 0 { return "" }
+
+    let font_stats = calculate_font_stats(lines)
+    let base_size = match options.base_font_size {
+        .Some(b) => b,
+        .None => font_stats.most_common_size,
+    }
+    let base_size = correct_base_size(lines, base_size)
+    let lines = merge_drop_caps(lines, base_size)
+    let heading_tiers = compute_heading_tiers(lines, base_size)
+    let lines = merge_heading_lines(lines, base_size, heading_tiers)
+    let para_threshold = compute_paragraph_threshold(lines, base_size)
+    let lines = merge_wrapped_bold_heading_groups(lines, base_size, para_threshold)
+    for li in 0..lines.len() {
+    }
+    let isolated_lines = find_isolated_lines(lines, base_size, para_threshold)
+    let (wrapped_bold_paragraph_lines, wrapped_quoted_paragraph_lines) = find_wrapped_bold_paragraph_lines(lines, base_size, para_threshold)
+    let sequence_excluded_lines: Vec<u64> = []
+    for i in 0..wrapped_bold_paragraph_lines.len() { sequence_excluded_lines.push(wrapped_bold_paragraph_lines[i]) }
+    let sequence_heading_levels = classify_heading_sequences(lines, base_size, heading_tiers, isolated_lines, sequence_excluded_lines)
+
+    let output = ""
+    let current_page: u32 = 0u32
+    let prev_y: f32 = 1.0e30
+    let prev_x: f32 = 0.0
+    let in_list = false
+    let in_paragraph = false
+    let last_list_x: Option<f32> = .None
+    let in_code_block = false
+    let pending_code = ""
+    let prev_had_dot_leaders = false
+    let paragraph_in_wrapped_bold_run = false
+    let toc_suppress_page: Option<u32> = .None
+    let inserted_tables: Vec<(u32, u64)> = []
+    let inserted_images: Vec<(u32, u64)> = []
+
+    let all_content_pages: Vec<u32> = []
+    for i in 0..page_tables.len() {
+        let p = page_tables[i].0
+        if !conv_contains_u32(all_content_pages, p) { all_content_pages.push(p) }
+    }
+    for i in 0..page_images.len() {
+        let p = page_images[i].0
+        if !conv_contains_u32(all_content_pages, p) { all_content_pages.push(p) }
+    }
+    all_content_pages.sort()
+
+    for line_idx in 0..lines.len() {
+        let line = lines[line_idx]
+        if line.page != current_page {
+            if current_page > 0u32 {
+                if in_code_block {
+                    flush_code_block(mut output, mut pending_code)
+                    in_code_block = false
+                }
+                flush_page_blocks(current_page, page_tables, page_images, mut inserted_tables, mut inserted_images, mut output, mut in_paragraph)
+                if in_paragraph {
+                    output.push("\n\n")
+                    in_paragraph = false
+                }
+                output.push("\n\n")
+            }
+            for pi in 0..all_content_pages.len() {
+                let p = all_content_pages[pi]
+                if p <= current_page { continue }
+                if p >= line.page { break }
+                flush_page_blocks(p, page_tables, page_images, mut inserted_tables, mut inserted_images, mut output, mut in_paragraph)
+                if in_paragraph {
+                    output.push("\n\n")
+                    in_paragraph = false
+                }
+                output.push("\n\n")
+            }
+            current_page = line.page
+            prev_y = 1.0e30
+            prev_x = 0.0
+            paragraph_in_wrapped_bold_run = false
+            if options.include_page_numbers {
+                output.push("<!-- Page ")
+                std.text.push_u64(mut output, current_page.to_u64())
+                output.push(" -->\n\n")
+            }
+        }
+
+        // Insert tables and images that precede this line.
+        let tables = page_tables_for(page_tables, current_page)
+        for ti in 0..tables.len() {
+            if tables[ti].y > line.y && !contains_pair(inserted_tables, current_page, ti) {
+                if in_code_block {
+                    flush_code_block(mut output, mut pending_code)
+                    in_code_block = false
+                }
+                if in_paragraph {
+                    output.push("\n\n")
+                    in_paragraph = false
+                    paragraph_in_wrapped_bold_run = false
+                }
+                output.push("\n")
+                output.push(tables[ti].markdown)
+                output.push("\n")
+                inserted_tables.push((current_page, ti))
+            }
+        }
+        let images = page_images_for(page_images, current_page)
+        for ii in 0..images.len() {
+            if images[ii].y > line.y && !contains_pair(inserted_images, current_page, ii) {
+                if in_code_block {
+                    flush_code_block(mut output, mut pending_code)
+                    in_code_block = false
+                }
+                if in_paragraph {
+                    output.push("\n\n")
+                    in_paragraph = false
+                    paragraph_in_wrapped_bold_run = false
+                }
+                output.push("\n")
+                output.push(images[ii].markdown)
+                output.push("\n")
+                inserted_images.push((current_page, ii))
+            }
+        }
+
+        let y_gap = prev_y - line.y
+        let line_x = if line.items.len() > 0 { line.items[0].x } else { 0.0 }
+        let is_para_break = std.f32.abs(y_gap) > para_threshold
+        let line_all_bold = line.items.len() > 0
+        for k in 0..line.items.len() { if !line.items[k].is_bold { line_all_bold = false; break } }
+        let line_in_wrapped_bold_run = contains_u64_val(wrapped_bold_paragraph_lines, line_idx)
+        let is_bold_to_regular_break = in_paragraph && paragraph_in_wrapped_bold_run && !line_in_wrapped_bold_run && !line_all_bold && y_gap > base_size * 1.2 && y_gap <= para_threshold
+        if (is_para_break || is_bold_to_regular_break) && in_paragraph {
+            output.push("\n\n")
+            in_paragraph = false
+            paragraph_in_wrapped_bold_run = false
+        }
+        let prior_y = prev_y
+        let prior_x = prev_x
+        prev_y = line.y
+        prev_x = line_x
+
+        let text = line_text(line, options.detect_bold, options.detect_italic, options.detect_underline)
+        let trimmed = text.trim()
+        let plain_text = line_plain_text(line)
+        let plain_trimmed = plain_text.trim()
+        if trimmed.len() == 0u64 { continue }
+
+        let is_code_line = options.detect_code && (in_code_block || !in_paragraph) && line_is_monospace(line)
+        if !in_code_block && !is_code_line && !is_para_break && is_leader_continuation(plain_trimmed) && extend_leader(mut output, plain_trimmed) {
+            prev_y = prior_y
+            prev_x = prior_x
+            continue
+        }
+        if in_code_block && !is_code_line {
+            flush_code_block(mut output, mut pending_code)
+            in_code_block = false
+        }
+        if is_caption_line(plain_trimmed) {
+            if in_paragraph {
+                output.push("\n\n")
+                in_paragraph = false
+                paragraph_in_wrapped_bold_run = false
+            }
+            output.push(trimmed)
+            output.push("\n\n")
+            continue
+        }
+
+        let looks_like_list_continuation = in_list && match last_list_x {
+            .Some(list_x) => {
+                let x_ok = line_x >= list_x - 5.0 && line_x <= list_x + 50.0
+                let y_ok = y_gap >= 0.0 && y_gap <= para_threshold
+                x_ok && y_ok && !is_list_item(plain_trimmed)
+            },
+            .None => false,
+        }
+
+        let heuristic_heading: Option<u64> = .None
+        let toc_suppressed = false
+        match toc_suppress_page {
+            .Some(p) => { if p == line.page { toc_suppressed = true } },
+            .None => {},
+        }
+        if options.detect_headers && !contains_u64_val(wrapped_quoted_paragraph_lines, line_idx) && !is_code_line
+            && !looks_like_list_continuation && plain_trimmed.len() > 3u64
+            && plain_trimmed.split_whitespace().len() <= 15u64
+            && !starts_with_bullet_marker(plain_trimmed) && !is_toc_entry_line(plain_trimmed)
+            && !is_heading_fragment(plain_trimmed) && !toc_suppressed
+        {
+            let line_font_size = if line.items.len() > 0 { line.items[0].font_size } else { base_size }
+            heuristic_heading = detect_header_level(line_font_size, base_size, heading_tiers, line_is_mostly_bold(line))
+            if heuristic_heading is .None {
+                if line_font_size >= base_size * 0.95 {
+                    let word_count = plain_trimmed.split_whitespace().len()
+                    if word_count >= 1u64 && word_count <= 15u64 && !contains_u64_val(wrapped_bold_paragraph_lines, line_idx) {
+                        let rarity = font_size_rarity(line_font_size, font_stats)
+                        let all_bold = line.items.len() > 0
+                        for k in 0..line.items.len() { if !line.items[k].is_bold { all_bold = false; break } }
+                        let standalone = !in_paragraph
+                        let isolated = contains_u64_val(isolated_lines, line_idx)
+                        let score = rarity * 0.5 + (if all_bold { 0.3 } else { 0.0 }) + (if standalone { 0.2 } else { 0.0 }) + (if isolated { 0.3 } else { 0.0 })
+                        let has_strong_signal = all_bold || isolated || (rarity >= 0.97 && word_count <= 8u64)
+                        let enough_words = word_count >= 2u64 || (all_bold && plain_trimmed.len() >= 4u64)
+                        let numbered_bold = all_bold && starts_with_section_number(plain_trimmed)
+                        if numbered_bold || (score >= 0.5 && standalone && enough_words && has_strong_signal) {
+                            heuristic_heading = .Some(bold_heading_level(heading_tiers))
+                        }
+                    }
+                }
+            }
+            if heuristic_heading is .None {
+                for k in 0..sequence_heading_levels.len() {
+                    if sequence_heading_levels[k].0 == line_idx {
+                        heuristic_heading = .Some(sequence_heading_levels[k].1)
+                        break
+                    }
+                }
+            }
+        }
+
+        if heuristic_heading is .Some(level) {
+            if in_paragraph {
+                output.push("\n\n")
+                in_paragraph = false
+                paragraph_in_wrapped_bold_run = false
+            }
+            output.push(std.text.repeat("#", level))
+            output.push(" ")
+            let heading_text = if options.detect_underline {
+                line_text(line, false, false, true)
+            } else {
+                plain_text.clone()
+            }
+            output.push(heading_text.trim())
+            output.push("\n\n")
+            if is_toc_marker_heading(plain_trimmed) { toc_suppress_page = .Some(line.page) }
+            in_list = false
+            continue
+        }
+
+        if options.detect_lists && is_list_item(plain_trimmed) {
+            if in_paragraph {
+                output.push("\n\n")
+                in_paragraph = false
+                paragraph_in_wrapped_bold_run = false
+            }
+            output.push(format_list_item(trimmed))
+            output.push("\n")
+            in_list = true
+            last_list_x = .Some(line_x)
+            continue
+        } else if in_list {
+            let is_continuation = match last_list_x {
+                .Some(list_x) => {
+                    let x_ok = line_x >= list_x - 5.0 && line_x <= list_x + 50.0
+                    let y_ok = y_gap < base_size * 7.0
+                    x_ok && y_ok && !is_list_item(plain_trimmed) && !has_dot_leaders(plain_trimmed)
+                },
+                .None => false,
+            }
+            if is_continuation {
+                if output.ends_with("\n") {
+                    let cut = output.len() - 1u64
+                    output = output[0..cut].clone()
+                    output.push(" ")
+                }
+                output.push(trimmed)
+                output.push("\n")
+                continue
+            } else {
+                in_list = false
+                last_list_x = .None
+            }
+        }
+
+        if is_code_line {
+            if in_paragraph {
+                output.push("\n\n")
+                in_paragraph = false
+                paragraph_in_wrapped_bold_run = false
+            }
+            in_code_block = true
+            pending_code.push(plain_trimmed)
+            pending_code.push("\n")
+            continue
+        }
+
+        let cur_dot_leaders = has_dot_leaders(plain_trimmed)
+        if in_paragraph {
+            if cur_dot_leaders || prev_had_dot_leaders { output.push("\n") }
+            else { output.push(" ") }
+        }
+        output.push(trimmed)
+        paragraph_in_wrapped_bold_run = if in_paragraph { paragraph_in_wrapped_bold_run || line_in_wrapped_bold_run } else { line_in_wrapped_bold_run }
+        in_paragraph = true
+        prev_had_dot_leaders = cur_dot_leaders
+    }
+
+    if in_code_block { flush_code_block(mut output, mut pending_code) }
+    flush_page_blocks(current_page, page_tables, page_images, mut inserted_tables, mut inserted_images, mut output, mut in_paragraph)
+    for pi in 0..all_content_pages.len() {
+        let p = all_content_pages[pi]
+        if p <= current_page { continue }
+        flush_page_blocks(p, page_tables, page_images, mut inserted_tables, mut inserted_images, mut output, mut in_paragraph)
+    }
+    if in_paragraph { output.push("\n") }
+    clean_markdown(output, options)
+}
+
+priv fn conv_contains_u32(v: Vec<u32>, x: u32) -> bool {
+    for i in 0..v.len() { if v[i] == x { return true } }
+    false
+}
+
+priv fn flush_code_block(mut output: str, mut pending_code: str) {
+    let trimmed = pending_code.trim()
+    if count_cps(trimmed) < 3u64 {
+        if trimmed.len() > 0u64 {
+            output.push(trimmed)
+            output.push("\n\n")
+        }
+    } else {
+        output.push("```\n")
+        output.push(pending_code)
+        output.push("```\n")
+    }
+    pending_code = ""
+}
+
+pub fn to_markdown_from_lines(lines: Vec<TextLine>, options: MarkdownOptions) -> str {
+    to_markdown_from_lines_with_tables_and_images(lines, options, [], [])
+}

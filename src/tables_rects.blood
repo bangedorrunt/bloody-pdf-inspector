@@ -288,7 +288,7 @@ pub fn cluster_rects(rects: [(f32, f32, f32, f32)], tolerance: f32, min_size: u6
     }
     let result: Vec<(u64, Vec<u64>)> = []
     for g in groups { if g.1.len() >= min_size { result.push(g.clone()) } }
-    result.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    result.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
     let out: Vec<Vec<u64>> = []
     for g in result { out.push(g.1.clone()) }
     out
@@ -298,7 +298,7 @@ pub fn split_wide_cluster(rects: [(f32, f32, f32, f32)], min_gap: f32, min_group
     if rects.len() < min_group_size * 2 { return .None }
     let intervals: Vec<(f32, f32)> = []
     for r in rects { intervals.push((r.0, r.0 + r.2)) }
-    intervals.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    intervals.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
     let merged: Vec<(f32, f32)> = []
     for interval in intervals {
         let placed = false
@@ -341,7 +341,7 @@ pub struct RectHintRegion {
 pub fn snap_edges(values: [f32], tolerance: f32) -> Vec<f32> {
     let sorted: Vec<f32> = []
     for v in values { sorted.push(v) }
-    sorted.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
     let snapped: Vec<f32> = []
     for v in sorted {
         if snapped.len() > 0 && std.f32.abs(v - snapped[snapped.len() - 1]) <= tolerance { continue }
@@ -409,10 +409,10 @@ pub fn assign_items_to_grid(items: [TextItem], col_edges: [f32], row_edges: [f32
                 col_items.sort_by { a, b =>
                     let ay = items[a].line_y()
                     let by = items[b].line_y()
-                    if by > ay { .Less }
-                    else if by < ay { .Greater }
-                    else if items[a].x > items[b].x { .Less }
-                    else if items[a].x < items[b].x { .Greater }
+                    if ay > by { .Less }
+                    else if ay < by { .Greater }
+                    else if items[a].x < items[b].x { .Less }
+                    else if items[a].x > items[b].x { .Greater }
                     else { .Equal }
                 }
             }
@@ -537,7 +537,7 @@ pub fn detect_tables_from_rects(items: [TextItem], rects: [PdfRect], page: u32) 
     if page_rects.len() >= 6 {
         let widths: Vec<f32> = []
         for r in page_rects { widths.push(r.2) }
-        widths.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+        widths.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
         let median_width = widths[widths.len() / 2]
         let width_threshold = median_width * 10.0
         let kept: Vec<(f32, f32, f32, f32)> = []
@@ -570,7 +570,7 @@ pub fn detect_tables_from_rects(items: [TextItem], rects: [PdfRect], page: u32) 
     if page_rects.len() >= 6 {
         let heights: Vec<f32> = []
         for r in page_rects { heights.push(r.3) }
-        heights.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+        heights.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
         let median_height = heights[heights.len() / 2]
         let height_threshold = median_height * 20.0
         let is_page_bg: Vec<bool> = []
@@ -790,7 +790,7 @@ pub fn extract_hint_region(group_rects: [(f32, f32, f32, f32)]) -> Option<RectHi
     if group_rects.len() < 2 || group_rects.len() > 8 { return .None }
     let heights: Vec<f32> = []
     for r in group_rects { heights.push(r.3) }
-    heights.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    heights.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
     let median_h = heights[heights.len() / 2]
     let cell_rects: Vec<(f32, f32, f32, f32)> = []
     for r in group_rects { if r.3 <= median_h * 4.0 { cell_rects.push(r) } }
@@ -924,10 +924,10 @@ pub fn detect_stacked_box_table(items: [TextItem], group_rects: [(f32, f32, f32,
         in_box.sort_by { a, b =>
             let ay = items[a].line_y()
             let by2 = items[b].line_y()
-            if by2 > ay { .Less }
-            else if by2 < ay { .Greater }
-            else if items[a].x > items[b].x { .Less }
-            else if items[a].x < items[b].x { .Greater }
+            if ay > by2 { .Less }
+            else if ay < by2 { .Greater }
+            else if items[a].x < items[b].x { .Less }
+            else if items[a].x > items[b].x { .Greater }
             else { .Equal }
         }
         let runs: u64 = 1
@@ -1034,7 +1034,7 @@ pub fn try_build_grid(items: [TextItem], group_rects: [(f32, f32, f32, f32)], pa
     let y_edges = snap_edges(y_edges, 6.0)
     if x_edges.len() < 3 || y_edges.len() < 4 { return .Failed }
     let col_edges = x_edges.clone()
-    col_edges.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    col_edges.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
     let row_edges = y_edges.clone()
     row_edges.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
     let num_cols = col_edges.len() - 1
@@ -1130,7 +1130,7 @@ pub fn is_row_stripe_pattern(rects: [(f32, f32, f32, f32)]) -> bool {
     if rects.len() < 3 { return false }
     let widths: Vec<f32> = []
     for r in rects { widths.push(r.2) }
-    widths.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    widths.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
     let median_width = widths[widths.len() / 2]
     if median_width <= 200.0 { return false }
     let within_tolerance: u64 = 0
@@ -1275,13 +1275,13 @@ pub fn is_repeated_cell_grid(group_rects: [(f32, f32, f32, f32)]) -> bool {
         if cells.len() < min_cells_per_row { continue }
         let widths: Vec<f32> = []
         for c in cells { widths.push(c.1 - c.0) }
-        widths.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+        widths.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
         let median_width = widths[widths.len() / 2]
         let kept: Vec<(f32, f32)> = []
         for c in cells { if c.1 - c.0 <= median_width * 2.5 { kept.push(c) } }
         kept.sort_by { left, right =>
-            if left.0 > right.0 { .Less }
-            else if left.0 < right.0 { .Greater }
+            if left.0 < right.0 { .Less }
+            else if left.0 > right.0 { .Greater }
             else if left.1 > right.1 { .Less }
             else if left.1 < right.1 { .Greater }
             else { .Equal }
@@ -1466,7 +1466,7 @@ pub fn segmented_stacked_bar_geometry(group_rects: [(f32, f32, f32, f32)]) -> Op
     let kept_rows: Vec<(f32, f32, Vec<(f32, f32)>)> = []
     for ri in 0..rows.len() {
         let segments = rows[ri].2.clone()
-        segments.sort_by { left, right => if left.0 > right.0 { .Less } else if left.0 < right.0 { .Greater } else { .Equal } }
+        segments.sort_by { left, right => if left.0 < right.0 { .Less } else if left.0 > right.0 { .Greater } else { .Equal } }
         if segments.len() < min_segments { continue }
         let contiguous = true
         for i in 0..(segments.len() - 1) {
@@ -1586,7 +1586,7 @@ priv fn tables_bar_family(items: [TextItem], group_rects: [(f32, f32, f32, f32)]
             if !exists { positions.push(p) }
         }
         if positions.len() < 2 { continue }
-        positions.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+        positions.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
         let min_gap: f32 = std.f32.INFINITY
         for i in 0..(positions.len() - 1) {
             let gap = positions[i + 1] - positions[i] - bw
@@ -1669,7 +1669,7 @@ pub fn detect_row_stripe_table_from_cell_rects(items: [TextItem], group_rects: [
         if region_items.len() < 4 { return .None }
         let hs: Vec<f32> = []
         for idx in region_items { hs.push(items[idx].height) }
-        hs.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+        hs.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
         let median_h = hs[hs.len() / 2]
         let ys: Vec<f32> = []
         for idx in region_items { ys.push(items[idx].y) }
@@ -1783,7 +1783,6 @@ pub fn detect_row_stripe_table_from_cell_rects(items: [TextItem], group_rects: [
     }
     if col_edges.len() < 3 { return .None }
     let num_cols = col_edges.len() - 1
-    let num_rows = row_edges.len() - 1
     let (cells, item_indices) = assign_items_to_grid(items, col_edges, row_edges, page)
     if item_indices.len() == 0 { return .None }
     let (collapsed_cells, collapsed_row_edges, collapsed_rows) = collapse_multiline_description_rows(cells, row_edges, col_edges)
@@ -2001,10 +2000,10 @@ pub fn cluster_x_positions(items: [TextItem], indices: [u64], min_threshold: f32
     let sorted: Vec<u64> = []
     for idx in indices { sorted.push(idx) }
     sorted.sort_by { a, b =>
-        if items[a].y > items[b].y { .Less }
-        else if items[a].y < items[b].y { .Greater }
-        else if items[a].x > items[b].x { .Less }
-        else if items[a].x < items[b].x { .Greater }
+        if items[a].y < items[b].y { .Less }
+        else if items[a].y > items[b].y { .Greater }
+        else if items[a].x < items[b].x { .Less }
+        else if items[a].x > items[b].x { .Greater }
         else { .Equal }
     }
     let x_positions: Vec<f32> = []
@@ -2020,7 +2019,7 @@ pub fn cluster_x_positions(items: [TextItem], indices: [u64], min_threshold: f32
         }
         if !is_continuation { x_positions.push(item.x) }
     }
-    x_positions.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    x_positions.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
     if x_positions.len() == 0 { return [] }
     let x_range = x_positions[x_positions.len() - 1] - x_positions[0]
     let avg_gap = if x_positions.len() > 1 { x_range / (x_positions.len() - 1).to_f32() } else { 60.0 }

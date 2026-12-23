@@ -41,8 +41,46 @@ pub fn process_pdf_mem_with_options(buffer: [u8], options: PdfOptions) -> Result
     }
 }
 
+priv fn compute_layout_complexity(items: Vec<TextItem>, rects: Vec<PdfRect>, lines: Vec<PdfLine>) -> LayoutComplexity {
+    let pages: Vec<u32> = []
+    for i in 0..items.len() {
+        let p = items[i].page
+        let seen = false
+        for k in 0..pages.len() { if pages[k] == p { seen = true; break } }
+        if !seen { pages.push(p) }
+    }
+    pages.sort()
+    let stats = calculate_font_stats_from_items(items.clone())
+    let base_size = stats.most_common_size
+    let pages_with_tables: Vec<u32> = []
+    let pages_with_columns: Vec<u32> = []
+    for pi in 0..pages.len() {
+        let page = pages[pi]
+        let page_items: Vec<TextItem> = []
+        let page_rects: Vec<PdfRect> = []
+        let page_lines: Vec<PdfLine> = []
+        for i in 0..items.len() { if items[i].page == page { page_items.push(items[i].clone()) } }
+        for i in 0..rects.len() { if rects[i].page == page { page_rects.push(rects[i]) } }
+        for i in 0..lines.len() { if lines[i].page == page { page_lines.push(lines[i]) } }
+        if page_items.len() == 0u64 { continue }
+        let (tables, _claimed) = detect_page_tables(page_items.clone(), page_rects, page_lines, page, base_size)
+        let has_data_table = false
+        for ti in 0..tables.len() {
+            if tables[ti].kind is .Data { has_data_table = true; break }
+        }
+        if has_data_table {
+            pages_with_tables.push(page)
+        } else {
+            let cols = layout_detect_columns(page_items, page)
+            if cols.len() >= 2u64 { pages_with_columns.push(page) }
+        }
+    }
+    let is_complex = pages_with_tables.len() > 0u64 || pages_with_columns.len() > 0u64
+    LayoutComplexity { is_complex, pages_with_tables, pages_with_columns }
+}
+
 pub fn process_pdf_mem_with_config(buffer: [u8], config: DetectionConfig, markdown_options: MarkdownOptions) -> Result<PdfProcessResult, PdfError> {
-    process_pdf_mem_with_options(buffer, PdfOptions.new().detection(config.clone()).markdown(markdown_options.clone()))
+    process_pdf_mem_with_options(buffer, PdfOptions.new().detection(config.clone()).markdown(markdown_options))
 }
 
 pub fn classify_pdf_mem(buffer: [u8]) -> Result<PdfClassification, PdfError> {
@@ -92,11 +130,11 @@ pub fn process_pdf_with_options(path: str, options: PdfOptions) -> Result<PdfPro
 }
 
 pub fn process_pdf_with_config(path: str, config: DetectionConfig, markdown_options: MarkdownOptions) -> Result<PdfProcessResult, PdfError> needs { std.sys.Fs } {
-    process_pdf_with_options(path, PdfOptions.new().detection(config.clone()).markdown(markdown_options.clone()))
+    process_pdf_with_options(path, PdfOptions.new().detection(config.clone()).markdown(markdown_options))
 }
 
 pub fn process_pdf_with_config_pages(path: str, config: DetectionConfig, markdown_options: MarkdownOptions, page_filter: Option<Vec<u32>>) -> Result<PdfProcessResult, PdfError> needs { std.sys.Fs } {
-    let opts = PdfOptions.new().detection(config.clone()).markdown(markdown_options.clone())
+    let opts = PdfOptions.new().detection(config.clone()).markdown(markdown_options)
     opts.page_filter = page_filter.clone()
     process_pdf_with_options(path, opts)
 }
@@ -199,6 +237,7 @@ priv fn process_document(mut d: PdfDoc, options: PdfOptions) -> Result<PdfProces
         if st.unmapped > 0 { cmap_unmapped = true }
     }
 
+    let layout = compute_layout_complexity(ex.items.clone(), ex.rects.clone(), ex.lines.clone())
     let markdown: Option<str> = .None
     if !(options.mode is .Analyze) {
         let md = to_markdown_from_items_with_rects_and_lines(ex.items, options.markdown, ex.rects, ex.lines, page_count)
@@ -255,7 +294,7 @@ priv fn process_document(mut d: PdfDoc, options: PdfOptions) -> Result<PdfProces
         out_reasons.push(PageOcrReasons { page: pr.page, reasons: pr.reasons.clone() })
     }
 
-    let result = empty_result(detection, markdown, LayoutComplexity.default(), has_encoding_issues, cmap_gaps)
+    let result = empty_result(detection, markdown, layout, has_encoding_issues, cmap_gaps)
     result.pdf_type = final_type
     result.confidence = final_confidence
     result.pages_needing_ocr = pages_needing_ocr
@@ -291,6 +330,20 @@ pub fn extract_pages_markdown_mem(buffer: [u8], pages: Option<Vec<u32>>) -> Resu
                 for p in 0..detection.page_count { requested.push(p) }
             }
 
+            let all_layout = compute_layout_complexity(all.items.clone(), all.rects.clone(), all.lines.clone())
+            let requested_pages: Vec<u32> = []
+            for ri in 0..requested.len() { requested_pages.push(requested[ri] + 1u32) }
+            let layout_tables: Vec<u32> = []
+            for i in 0..all_layout.pages_with_tables.len() {
+                let p = all_layout.pages_with_tables[i]
+                for k in 0..requested_pages.len() { if requested_pages[k] == p { layout_tables.push(p); break } }
+            }
+            let layout_columns: Vec<u32> = []
+            for i in 0..all_layout.pages_with_columns.len() {
+                let p = all_layout.pages_with_columns[i]
+                for k in 0..requested_pages.len() { if requested_pages[k] == p { layout_columns.push(p); break } }
+            }
+            let layout_complex = layout_tables.len() > 0u64 || layout_columns.len() > 0u64
             let page_results: Vec<PageMarkdown> = []
             for ri in 0..requested.len() {
                 let p0 = requested[ri]
@@ -302,10 +355,10 @@ pub fn extract_pages_markdown_mem(buffer: [u8], pages: Option<Vec<u32>>) -> Resu
                     if all.items[i].page == p1 { page_items.push(all.items[i].clone()) }
                 }
                 for i in 0..all.rects.len() {
-                    if all.rects[i].page == p1 { page_rects.push(all.rects[i].clone()) }
+                    if all.rects[i].page == p1 { page_rects.push(all.rects[i]) }
                 }
                 for i in 0..all.lines.len() {
-                    if all.lines[i].page == p1 { page_lines.push(all.lines[i].clone()) }
+                    if all.lines[i].page == p1 { page_lines.push(all.lines[i]) }
                 }
                 let md = if page_items.len() > 0 {
                     to_markdown_from_items_with_rects_and_lines(page_items, MarkdownOptions.default(), page_rects, page_lines, 1)
@@ -328,11 +381,11 @@ pub fn extract_pages_markdown_mem(buffer: [u8], pages: Option<Vec<u32>>) -> Resu
             }
             .Ok(PagesExtractionResult {
                 pages: page_results,
-                pages_with_tables: [],
-                pages_with_columns: [],
+                pages_with_tables: layout_tables,
+                pages_with_columns: layout_columns,
                 pages_needing_ocr,
                 ocr_reasons_by_page: reasons,
-                is_complex: false,
+                is_complex: layout_complex,
             })
         },
     }

@@ -3,3 +3,21 @@ namespace pdf_inspector
 test "version is set" {
     assert pdf_inspector.version() == "0.1.0"
 }
+
+test "layout complexity: table fixture reports a table page" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/nexo-price-en.pdf")?
+        let r = process_pdf_mem(data)?
+        assert r.layout.is_complex
+        assert r.layout.pages_with_tables.len() > 0u64
+    }
+}
+
+test "layout complexity: two-column fixture reports a column page" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/accessory_building_permit_prose_frame.pdf")?
+        let r = process_pdf_mem(data)?
+        assert r.layout.is_complex
+        assert r.layout.pages_with_columns.len() > 0u64
+    }
+}

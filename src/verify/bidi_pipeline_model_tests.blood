@@ -1,0 +1,72 @@
+namespace pdf_inspector.verify.bidi_pipeline_model
+
+test "bidi pipeline model: exhaustive exploration and conformance over real bidi" {
+    let sp = verify.spec<BidiPipeModel, BidiPipeState, BidiPipeAct>(BidiPipeModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "bidi_pipeline_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "bidi_pipeline_model" })
+    if proof is verify.Proof.Proved { .. } { assert true } else { assert false }
+}
+
+test "bidi pipeline model: planted dropped-character bug is caught" {
+    let mutant = verify.spec<BidiPipeModel, BidiPipeState, BidiPipeAct>(BidiPipeModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "bidi_pipeline_model_mutant_drop" }).verdict
+    let verdict = verify.breaks("drop-char", proof, op: .Some("length-preserved"), kind: .Some(verify.FailureKind.Custom("bad-length")))
+    verdict.assert_caught()
+}
+
+test "bidi pipeline model: planted duplicated-character bug is caught" {
+    let mutant = verify.spec<BidiPipeModel, BidiPipeState, BidiPipeAct>(BidiPipeModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "bidi_pipeline_model_mutant_dup" }).verdict
+    let verdict = verify.breaks("duplicate-char", proof, op: .Some("length-preserved"), kind: .Some(verify.FailureKind.Custom("bad-length")))
+    verdict.assert_caught()
+}
+
+test "bidi pipeline model: planted broken-roundtrip bug is caught" {
+    let mutant = verify.spec<BidiPipeModel, BidiPipeState, BidiPipeAct>(BidiPipeModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "bidi_pipeline_model_mutant_rt" }).verdict
+    let verdict = verify.breaks("broken-roundtrip", proof, op: .Some("roundtrip-preserved"), kind: .Some(verify.FailureKind.Custom("roundtrip-broken")))
+    verdict.assert_caught()
+}
+
+test "bidi pipeline model: honest proof survives the mutation gate" {
+    let honest = verify.spec<BidiPipeModel, BidiPipeState, BidiPipeAct>(BidiPipeModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "bidi_pipeline_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "bidi pipeline model: conformance catches a broken SUT that drops characters" {
+    let sp = verify.spec<BidiPipeModel, BidiPipeState, BidiPipeAct>(BidiPipeModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "bidi_pipeline_model_sut_drop" })
+    let broken = BrokenBidiPipeSut {
+        phase: 0u8, text_code: 0u8, rtl_base: false, input_len: 0u8,
+        output_len: 0u8, roundtrip_ok: false, has_rtl: false, has_ltr: false,
+        text: "", bug: 1u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "bidi_pipeline_model_sut_drop" })
+    let verdict = verify.breaks("sut-drop-char", proof, op: .Some("resolve"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "bidi pipeline model: conformance catches a broken SUT that breaks round-trip" {
+    let sp = verify.spec<BidiPipeModel, BidiPipeState, BidiPipeAct>(BidiPipeModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "bidi_pipeline_model_sut_rt" })
+    let broken = BrokenBidiPipeSut {
+        phase: 0u8, text_code: 0u8, rtl_base: false, input_len: 0u8,
+        output_len: 0u8, roundtrip_ok: false, has_rtl: false, has_ltr: false,
+        text: "", bug: 3u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "bidi_pipeline_model_sut_rt" })
+    let verdict = verify.breaks("sut-broken-roundtrip", proof, op: .Some("resolve"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
