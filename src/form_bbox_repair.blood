@@ -412,6 +412,8 @@ pub fn widen_degenerate_form_bboxes_bytes(buffer: [u8]) -> Option<(Vec<u8>, u64)
     let .Some(root_ref) = xref_trailer_root_ref(buffer, prev) else { return .None }
     if root_ref.len() == 0 { return .None }
     let orig_size = xref_trailer_size(buffer, prev) ?? 0
+    let info_ref = xref_trailer_info_ref(buffer, prev)
+    let id_value = xref_trailer_id_value(buffer, prev)
 
     let repairs: Vec<FbFormRepair> = []
     for i in 0..entries.len() {
@@ -500,6 +502,14 @@ pub fn widen_degenerate_form_bboxes_bytes(buffer: [u8]) -> Option<(Vec<u8>, u64)
     out.push_u64(size)
     out.push_str(" /Root ")
     out.push_bytes(root_ref)
+    if info_ref is .Some(ir) {
+        out.push_str(" /Info ")
+        out.push_bytes(ir)
+    }
+    if id_value is .Some(iv) {
+        out.push_str(" /ID ")
+        out.push_bytes(iv)
+    }
     out.push_str(" /Prev ")
     out.push_u64(prev)
     out.push_str(" >>\nstartxref\n")
