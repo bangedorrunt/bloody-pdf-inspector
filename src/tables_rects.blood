@@ -767,7 +767,7 @@ pub fn merge_overlapping_hints(hints: Vec<RectHintRegion>) -> Vec<RectHintRegion
     let any_merged = true
     while any_merged {
         any_merged = false
-        current.sort_by { a, b => if a.x_left > b.x_left { .Less } else if a.x_left < b.x_left { .Greater } else { .Equal } }
+        current.sort_by { a, b => if a.x_left < b.x_left { .Less } else if a.x_left > b.x_left { .Greater } else { .Equal } }
         let merged: Vec<RectHintRegion> = []
         for hint in current {
             let did_merge = false
@@ -1487,7 +1487,7 @@ pub fn segmented_stacked_bar_geometry(group_rects: [(f32, f32, f32, f32)]) -> Op
         if contiguous { kept_rows.push((rows[ri].0, rows[ri].1, segments)) }
     }
     if kept_rows.len() < min_rows { return .None }
-    kept_rows.sort_by { left, right => if left.0 > right.0 { .Less } else if left.0 < right.0 { .Greater } else { .Equal } }
+    kept_rows.sort_by { left, right => if left.0 < right.0 { .Less } else if left.0 > right.0 { .Greater } else { .Equal } }
     for i in 0..(kept_rows.len() - 1) {
         let shorter_height = std.f32.min(kept_rows[i].1 - kept_rows[i].0, kept_rows[i + 1].1 - kept_rows[i + 1].0)
         if kept_rows[i + 1].0 - kept_rows[i].1 < std.f32.max(shorter_height * 0.25, 2.0) { return .None }
@@ -1713,7 +1713,7 @@ pub fn detect_row_stripe_table_from_cell_rects(items: [TextItem], group_rects: [
     }
     let heights: Vec<f32> = []
     for r in group_rects { heights.push(r.3) }
-    heights.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    heights.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
     let median_h = heights[heights.len() / 2]
     let content_rects: Vec<(f32, f32, f32, f32)> = []
     for r in group_rects { if r.3 < median_h * 10.0 { content_rects.push(r) } }
@@ -1755,7 +1755,7 @@ pub fn detect_row_stripe_table_from_cell_rects(items: [TextItem], group_rects: [
         let x_vals: Vec<f32> = []
         for r in content_rects { x_vals.push(r.0); x_vals.push(r.0 + r.2) }
         let edges = snap_edges(x_vals, 6.0)
-        edges.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+        edges.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
         if edges.len() >= 3 && edges.len() <= 26 { .Some(edges) } else { .None }
     }
     let rect_cols_match_text = false

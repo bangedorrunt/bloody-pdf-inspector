@@ -347,7 +347,7 @@ pub fn validate_and_build_columns(valleys: [(u64, u64)], items: [TextItem], page
         valid.sort_by { a, b =>
             let score_a = (a.1 - a.0).to_f32() * std.num.min<u64>(a.2, a.3).to_f32()
             let score_b = (b.1 - b.0).to_f32() * std.num.min<u64>(b.2, b.3).to_f32()
-            if score_b > score_a { .Less } else if score_b < score_a { .Greater } else { .Equal }
+            if score_a > score_b { .Less } else if score_a < score_b { .Greater } else { .Equal }
         }
         while valid.len() > 3 { valid.remove(valid.len() - 1) ?? (0u64, 0u64, 0u64, 0u64) }
         valid.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
@@ -377,7 +377,7 @@ pub fn columns_have_prose(columns: [ColumnRegion], items: [TextItem], page_items
         col_items.sort_by { a, b =>
             let ya = items[a].line_y()
             let yb = items[b].line_y()
-            if yb > ya { .Less } else if yb < ya { .Greater } else { .Equal }
+            if ya > yb { .Less } else if ya < yb { .Greater } else { .Equal }
         }
         let full_lines: u64 = 0
         let total_lines: u64 = 0
