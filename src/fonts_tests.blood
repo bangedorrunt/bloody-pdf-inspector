@@ -327,3 +327,38 @@ test "fonts: bare CFF Name INDEX overrides descriptor style" {
     assert f.font_weight is .Some(300u16)
     assert f.bold_source is .None
 }
+
+test "fonts: embedded Type1 program built-in encoding applies under no named base" {
+    let prog = "%!PS-AdobeFont-1.0: TestFace 001.000\n11 dict begin\n/Encoding 256 array\n0 1 255 {1 index exch /.notdef put} for\ndup 65 /A put\ndup 66 /fi put\ndup 67 /quotedblright put\nreadonly def\ncurrentfile eexec\n"
+    let objs: Vec<str> = []
+    objs.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objs.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    objs.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> >>")
+    objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /TestFace /FontDescriptor 5 0 R >>")
+    objs.push("<< /Type /FontDescriptor /FontName /TestFace /Flags 4 /ItalicAngle 0 /StemV 80 /FontFile 6 0 R >>")
+    let stream = "<< /Length ${prog.len()} >>\nstream\n$prog\nendstream"
+    objs.push(stream)
+    let fonts = load_test_fonts(objs)?
+    assert fonts.len() == 1u64
+    let f = fonts[0]
+    assert f.base_encoding is .None
+    assert f.differences.lookup(65u8) is .Some("A")
+    assert f.differences.lookup(66u8) is .Some("\u{FB01}")
+    assert f.named_codes.lookup(68u8) is .Some(_)
+    assert f.named_codes.lookup(32u8) is .None
+    let (text, _stats) = decode_operand_bytes(f, bytes_of("ABCD"))
+    assert text == "A\u{FB01}\u{201D}"
+
+    let objs2: Vec<str> = []
+    objs2.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objs2.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    objs2.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> >>")
+    objs2.push("<< /Type /Font /Subtype /Type1 /BaseFont /TestFace /Encoding << /Type /Encoding >> /FontDescriptor 5 0 R >>")
+    objs2.push("<< /Type /FontDescriptor /FontName /TestFace /Flags 4 /ItalicAngle 0 /StemV 80 /FontFile 6 0 R >>")
+    let prog2 = "%!PS-AdobeFont-1.0: TestFace 001.000\n11 dict begin\n/Encoding StandardEncoding def\ncurrentfile eexec\n"
+    objs2.push("<< /Length ${prog2.len()} >>\nstream\n$prog2\nendstream")
+    let fonts2 = load_test_fonts(objs2)?
+    assert fonts2[0].base_encoding is .Some(ENC_STANDARD)
+    let (text2, _stats2) = decode_operand_bytes(fonts2[0], bytes_of("A'"))
+    assert text2 == "A\u{2019}"
+}

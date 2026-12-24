@@ -1,0 +1,127 @@
+namespace pdf_inspector
+
+// Tests for the Type 1 built-in encoding parser, ported from
+// reference/pdf-inspector/src/extractor/type1.rs.
+
+priv fn t1_program(encoding: str) -> Vec<u8> {
+    let s = "%!PS-AdobeFont-1.0: TestFace 001.000\n%%Notice: (a comment naming /Encoding StandardEncoding def)\n11 dict begin\n/FontInfo 7 dict dup begin\n/Notice (A notice (with parentheses) and a % sign) readonly def\nend readonly def\n/FontName /TestFace def\n/PaintType 0 def\n/FontMatrix [0.001 0 0 0.001 0 0] readonly def\n$encoding\n/FontBBox {0 -250 1000 750} readonly def\ncurrentdict end\ncurrentfile eexec\n"
+    let out: Vec<u8> = std.bytes.of_str(s)
+    out.push(0xd9u8)
+    out.push(0xd6u8)
+    out.push(0x6fu8)
+    out.push(0x63u8)
+    out.push(0x3bu8)
+    out.push(0x84u8)
+    out.push(0x6au8)
+    out.push(0x98u8)
+    out
+}
+
+priv fn t1_is_standard(e: Option<BuiltinEncoding>) -> bool {
+    match e {
+        .Some(enc) => {
+            match enc {
+                .Standard => true,
+                .Custom(_) => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn t1_custom(e: Option<BuiltinEncoding>) -> Option<Vec<(u8, str)>> {
+    match e {
+        .Some(enc) => {
+            match enc {
+                .Standard => .None,
+                .Custom(entries) => .Some(entries.clone()),
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn t1_entries_eq(got: Vec<(u8, str)>, want: Vec<(u8, str)>) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        if got[i].0 != want[i].0 { return false }
+        if got[i].1 != want[i].1 { return false }
+    }
+    true
+}
+
+priv fn t1_custom_is(e: Option<BuiltinEncoding>, want: Vec<(u8, str)>) -> bool {
+    let entries = t1_custom(e) ?? return false
+    t1_entries_eq(entries, want)
+}
+
+test "type1: the standard encoding token is read" {
+    assert t1_is_standard(builtin_encoding(t1_program("/Encoding StandardEncoding def")))
+    assert t1_is_standard(builtin_encoding(t1_program("/Encoding StandardEncoding readonly def")))
+}
+
+test "type1: an encoding array names the glyph of each code it assigns" {
+    let entry = "/Encoding 256 array\n0 1 255 {1 index exch /.notdef put} for\ndup 11 /ff put\ndup 12 /fi put\ndup 34/quotedblright put\ndup 65 /A put\ndup 66 /.notdef put\ndup 123 /endash put\ndup 65 /Alpha put\nreadonly def"
+    let want: Vec<(u8, str)> = [(11u8, "ff"), (12u8, "fi"), (34u8, "quotedblright"), (65u8, "Alpha"), (123u8, "endash")]
+    assert t1_custom_is(builtin_encoding(t1_program(entry)), want)
+    let want2: Vec<(u8, str)> = [(32u8, "space")]
+    assert t1_custom_is(builtin_encoding(t1_program("/Encoding 256 array dup 32 /space put def")), want2)
+}
+
+test "type1: eexec spelled in a comment a string or a name does not end the cleartext" {
+    let body = std.bytes.of_str("%!PS-AdobeFont-1.0: TestFace\n% the eexec part follows\n/Notice (encrypted after eexec) readonly def\n/Marker /eexec def\n")
+    let rest = t1_program("/Encoding 256 array dup 12 /fi put readonly def")
+    for i in 0..rest.len() { body.push(rest[i]) }
+    let want: Vec<(u8, str)> = [(12u8, "fi")]
+    assert t1_custom_is(builtin_encoding(body), want)
+}
+
+test "type1: an encoding key in a nested dictionary is not the fonts" {
+    let body = std.bytes.of_str("%!PS-AdobeFont-1.0: TestFace\n11 dict begin\n/FontInfo 7 dict dup begin\n/Encoding (a note, not the font's) readonly def\nend readonly def\n/Encoding 256 array dup 12 /fi put readonly def\ncurrentdict end\ncurrentfile eexec\n")
+    let want: Vec<(u8, str)> = [(12u8, "fi")]
+    assert t1_custom_is(builtin_encoding(body), want)
+}
+
+test "type1: a fill loop that puts anything but notdef reads as none" {
+    let fills: Vec<str> = ["0 1 255 {1 index exch /space put} for", "0 1 255 {pop} for", "0 1 255 {1 index exch /.notdef} for"]
+    for i in 0..fills.len() {
+        let entry = "/Encoding 256 array ${fills[i]} dup 12 /fi put readonly def"
+        assert builtin_encoding(t1_program(entry)) is .None
+    }
+}
+
+test "type1: a pfb segment header is skipped" {
+    let body = t1_program("/Encoding 256 array dup 12 /fi put readonly def")
+    let pfb: Vec<u8> = [0x80u8, 0x01u8]
+    let len = body.len().to_u32()
+    pfb.push((len & 0xFFu32).to_u8())
+    pfb.push(((len >> 8u32) & 0xFFu32).to_u8())
+    pfb.push(((len >> 16u32) & 0xFFu32).to_u8())
+    pfb.push(((len >> 24u32) & 0xFFu32).to_u8())
+    for i in 0..body.len() { pfb.push(body[i]) }
+    let want: Vec<(u8, str)> = [(12u8, "fi")]
+    assert t1_custom_is(builtin_encoding(pfb), want)
+}
+
+test "type1: an entry in any other form reads as none" {
+    let entries: Vec<str> = [
+        "/Encoding ISOLatin1Encoding def",
+        "/Encoding [/.notdef /A /B] def",
+        "/Encoding 256 array dup 256 /A put readonly def",
+        "/Encoding 256 array dup 65 /A readonly def",
+        "/Encoding 256 array dup 65 /A put exch readonly def",
+        "/Encoding 0 array dup 65 /A put readonly def",
+        "/Encoding 256 dup 65 /A put readonly def",
+        "/Encoding StandardEncoding put",
+        "",
+    ]
+    for i in 0..entries.len() {
+        assert builtin_encoding(t1_program(entries[i])) is .None
+    }
+    let unterminated = t1_program("")
+    let extra = std.bytes.of_str("/Encoding StandardEncoding def")
+    for i in 0..extra.len() { unterminated.push(extra[i]) }
+    assert builtin_encoding(unterminated) is .None
+    assert builtin_encoding(std.bytes.of_str("/Encoding StandardEncoding def currentfile")) is .None
+    assert builtin_encoding(std.bytes.of_str("/Encoding 256 array dup 65 /A put")) is .None
+}

@@ -1,0 +1,274 @@
+namespace pdf_inspector
+
+// The built-in encoding of an embedded Type 1 font program (`/FontFile`),
+// read from the program's cleartext part.
+// Ported from reference/pdf-inspector/src/extractor/type1.rs.
+
+/// The encoding a Type 1 font program declares in the font dictionary of
+/// its cleartext part: `StandardEncoding`, or an array naming the glyph of
+/// each code it assigns.
+pub enum BuiltinEncoding {
+    Standard,
+    /// The glyph name of each code the array assigns, by code; codes left
+    /// at `.notdef` are not listed.
+    Custom(Vec<(u8, str)>),
+}
+
+const TOK_NAME: u8 = 0u8
+const TOK_WORD: u8 = 1u8
+const TOK_OPEN: u8 = 2u8
+const TOK_CLOSE: u8 = 3u8
+const TOK_STR: u8 = 4u8
+
+struct T1Token {
+    pub kind: u8
+    pub start: u64
+    pub end: u64
+}
+
+priv fn t1_tok_new(kind: u8, start: u64, end: u64) -> T1Token {
+    T1Token { kind: kind, start: start, end: end }
+}
+
+priv fn t1_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn t1_bytes_eq_str(bytes: [u8], s: str) -> bool {
+    if bytes.len() != s.len() { return false }
+    for i in 0..bytes.len() {
+        if bytes[i] != s.byte(i) { return false }
+    }
+    true
+}
+
+priv fn t1_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 || b == 12u8 || b == 0u8
+}
+
+priv fn t1_is_delim(b: u8) -> bool {
+    t1_is_ws(b) || b == 40u8 || b == 41u8 || b == 60u8 || b == 62u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 || b == 47u8 || b == 37u8
+}
+
+priv fn t1_word_end(program: [u8], start: u64) -> u64 {
+    let i: u64 = start
+    while i < program.len() {
+        if t1_is_delim(program[i]) { return i - start }
+        i += 1
+    }
+    program.len() - start
+}
+
+priv fn t1_next_token(program: [u8], mut pos: u64) -> Option<T1Token> {
+    let n = program.len()
+    loop {
+        if pos >= n { return .None }
+        let first = program[pos]
+        if t1_is_ws(first) { pos += 1; continue }
+        if first == 37u8 {
+            pos += 1
+            while pos < n && program[pos] != 10u8 && program[pos] != 13u8 { pos += 1 }
+            continue
+        }
+        break
+    }
+    let first = program[pos]
+    let tail = pos + 1
+    if first == 40u8 {
+        let depth: i64 = 1
+        let i: u64 = 0
+        while depth > 0 {
+            if tail + i >= n { return .None }
+            let b = program[tail + i]
+            if b == 92u8 { i += 1 }
+            else if b == 40u8 { depth += 1 }
+            else if b == 41u8 { depth -= 1 }
+            i += 1
+        }
+        pos = tail + i
+        return .Some(t1_tok_new(TOK_STR, 0, 0))
+    }
+    if first == 60u8 {
+        if tail < n && program[tail] == 60u8 {
+            pos = tail + 1
+            return .Some(t1_tok_new(TOK_OPEN, 60u64, 0))
+        }
+        let i: u64 = 0
+        while tail + i < n && program[tail + i] != 62u8 { i += 1 }
+        if tail + i >= n { return .None }
+        pos = tail + i + 1
+        return .Some(t1_tok_new(TOK_STR, 0, 0))
+    }
+    if first == 62u8 && tail < n && program[tail] == 62u8 {
+        pos = tail + 1
+        return .Some(t1_tok_new(TOK_CLOSE, 62u64, 0))
+    }
+    if first == 123u8 || first == 91u8 {
+        pos = tail
+        return .Some(t1_tok_new(TOK_OPEN, first.to_u64(), 0))
+    }
+    if first == 125u8 || first == 93u8 {
+        pos = tail
+        return .Some(t1_tok_new(TOK_CLOSE, first.to_u64(), 0))
+    }
+    if first == 47u8 {
+        let e = t1_word_end(program, tail)
+        pos = tail + e
+        return .Some(t1_tok_new(TOK_NAME, tail, tail + e))
+    }
+    let e = t1_word_end(program, pos)
+    let len = if e > 0 { e } else { 1 }
+    pos = pos + len
+    .Some(t1_tok_new(TOK_WORD, pos - len, pos))
+}
+
+priv fn t1_tok_is_word(program: [u8], tok: T1Token, s: str) -> bool {
+    if tok.kind != TOK_WORD { return false }
+    t1_bytes_eq_str(program[tok.start..tok.end], s)
+}
+
+priv fn t1_tok_is_name(program: [u8], tok: T1Token, s: str) -> bool {
+    if tok.kind != TOK_NAME { return false }
+    t1_bytes_eq_str(program[tok.start..tok.end], s)
+}
+
+priv fn t1_parse_int(word: [u8]) -> Option<i64> {
+    if word.len() == 0 { return .None }
+    let i: u64 = 0
+    let neg = false
+    if word[0] == 45u8 { neg = true; i = 1 }
+    else if word[0] == 43u8 { i = 1 }
+    if i >= word.len() { return .None }
+    let val: i64 = 0
+    while i < word.len() {
+        let b = word[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        let d = (b - 48u8).to_i64()
+        if val > 922337203685477580i64 { return .None }
+        let next = val * 10i64
+        if next > 9223372036854775807i64 - d { return .None }
+        val = next + d
+        i += 1
+    }
+    if neg { return .Some(-val) }
+    .Some(val)
+}
+
+priv fn t1_cleartext_start(program: [u8]) -> u64 {
+    if program.len() >= 6 && program[0] == 0x80u8 && program[1] == 0x01u8 { return 6 }
+    0
+}
+
+priv fn t1_cleartext_end(program: [u8], start: u64) -> Option<u64> {
+    let pos: u64 = start
+    loop {
+        let tok = t1_next_token(program, mut pos) ?? return .None
+        if tok.kind == TOK_WORD && t1_tok_is_word(program, tok, "eexec") {
+            return .Some(tok.start)
+        }
+    }
+}
+
+priv fn t1_ends_definition(program: [u8], mut pos: u64) -> bool {
+    let tok = t1_next_token(program, mut pos) ?? return false
+    if tok.kind == TOK_WORD && t1_tok_is_word(program, tok, "def") { return true }
+    if tok.kind == TOK_WORD && t1_tok_is_word(program, tok, "readonly") {
+        let t2 = t1_next_token(program, mut pos) ?? return false
+        return t2.kind == TOK_WORD && t1_tok_is_word(program, t2, "def")
+    }
+    false
+}
+
+/// The built-in encoding of the Type 1 program `program` (the decompressed
+/// bytes of a `/FontFile` stream): the `/Encoding` entry of the font
+/// dictionary in its cleartext part, the text before `eexec`, at the level
+/// of that dictionary rather than in one nested in it.
+pub fn builtin_encoding(program: [u8]) -> Option<BuiltinEncoding> {
+    let start = t1_cleartext_start(program)
+    let end = t1_cleartext_end(program, start) ?? return .None
+    let clear = program[start..end]
+    let pos: u64 = 0
+    let depth: i64 = 0
+    loop {
+        let tok = t1_next_token(clear, mut pos) ?? return .None
+        if tok.kind == TOK_WORD && t1_tok_is_word(clear, tok, "begin") { depth += 1 }
+        else if tok.kind == TOK_OPEN && tok.start == 60u64 { depth += 1 }
+        else if tok.kind == TOK_WORD && t1_tok_is_word(clear, tok, "end") { depth -= 1 }
+        else if tok.kind == TOK_CLOSE && tok.start == 62u64 { depth -= 1 }
+        else if tok.kind == TOK_NAME && t1_tok_is_name(clear, tok, "Encoding") && depth == 1 { break }
+    }
+    let tok = t1_next_token(clear, mut pos) ?? return .None
+    if tok.kind == TOK_WORD && t1_tok_is_word(clear, tok, "StandardEncoding") {
+        if t1_ends_definition(clear, mut pos) { return .Some(BuiltinEncoding.Standard) }
+        return .None
+    }
+    if tok.kind == TOK_WORD {
+        let size = t1_parse_int(clear[tok.start..tok.end]) ?? return .None
+        if size < 1i64 || size > 256i64 { return .None }
+    } else {
+        return .None
+    }
+    let arr = t1_next_token(clear, mut pos) ?? return .None
+    if !(arr.kind == TOK_WORD && t1_tok_is_word(clear, arr, "array")) { return .None }
+    let names: Vec<Option<str>> = []
+    for _ in 0..256u64 { names.push(.None) }
+    loop {
+        let tok = t1_next_token(clear, mut pos) ?? return .None
+        if tok.kind == TOK_WORD && t1_tok_is_word(clear, tok, "dup") {
+            let ctok = t1_next_token(clear, mut pos) ?? return .None
+            if ctok.kind != TOK_WORD { return .None }
+            let code_i = t1_parse_int(clear[ctok.start..ctok.end]) ?? return .None
+            if code_i < 0i64 || code_i > 255i64 { return .None }
+            let ntok = t1_next_token(clear, mut pos) ?? return .None
+            if ntok.kind != TOK_NAME { return .None }
+            let ptok = t1_next_token(clear, mut pos) ?? return .None
+            if !(ptok.kind == TOK_WORD && t1_tok_is_word(clear, ptok, "put")) { return .None }
+            let name = clear[ntok.start..ntok.end]
+            if t1_bytes_eq_str(name, ".notdef") {
+                names[code_i.to_u64()] = .None
+            } else {
+                names[code_i.to_u64()] = .Some(std.text.from_utf8_lossy(name))
+            }
+        } else if tok.kind == TOK_WORD && t1_parse_int(clear[tok.start..tok.end]) is .Some(_) {
+            for _ in 0..2u64 {
+                let wtok = t1_next_token(clear, mut pos) ?? return .None
+                if !(wtok.kind == TOK_WORD && t1_parse_int(clear[wtok.start..wtok.end]) is .Some(_)) { return .None }
+            }
+            let otok = t1_next_token(clear, mut pos) ?? return .None
+            if !(otok.kind == TOK_OPEN && otok.start == 123u64) { return .None }
+            let depth2: i64 = 1
+            let notdef = false
+            let put = false
+            while depth2 > 0 {
+                let bt = t1_next_token(clear, mut pos) ?? return .None
+                if bt.kind == TOK_OPEN && bt.start == 123u64 { depth2 += 1 }
+                else if bt.kind == TOK_CLOSE && bt.start == 125u64 { depth2 -= 1 }
+                else if bt.kind == TOK_NAME {
+                    if t1_tok_is_name(clear, bt, ".notdef") { notdef = true }
+                    else { return .None }
+                } else if bt.kind == TOK_WORD && t1_tok_is_word(clear, bt, "put") {
+                    put = true
+                }
+            }
+            if !(notdef && put) { return .None }
+            let ftok = t1_next_token(clear, mut pos) ?? return .None
+            if !(ftok.kind == TOK_WORD && t1_tok_is_word(clear, ftok, "for")) { return .None }
+        } else if tok.kind == TOK_WORD && t1_tok_is_word(clear, tok, "readonly") {
+        } else if tok.kind == TOK_WORD && t1_tok_is_word(clear, tok, "def") {
+            break
+        } else {
+            return .None
+        }
+    }
+    let entries: Vec<(u8, str)> = []
+    for i in 0..256u64 {
+        if names[i] is .Some(nm) {
+            entries.push((i.to_u8(), nm.clone()))
+        }
+    }
+    .Some(BuiltinEncoding.Custom(entries))
+}
