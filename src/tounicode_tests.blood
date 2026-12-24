@@ -1,0 +1,179 @@
+namespace pdf_inspector
+
+priv fn cmap_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+priv fn parse_cmap_text(s: str) -> Option<ToUnicodeCMap> {
+    parse_cmap(cmap_bytes(s))
+}
+
+test "tounicode: bfchar and bfrange parse with surrogate pairs and normalization" {
+    let text = "/CIDInit /ProcSet findresource begin\n1 begincodespacerange\n<0000><FFFF>\nendcodespacerange\n4 beginbfchar\n<0001><0041>\n<0002><D83CDF1F>\n<0003><0009000A>\n<0004><00AD002D>\nendbfchar\n1 beginbfrange\n<0010><0012><0061>\nendbfrange\nendcmap\n"
+    let .Some(cmap) = parse_cmap_text(text) else { assert false; return }
+    assert cmap.code_byte_length == 2u8
+    assert cmap.lookup(1u16) is .Some("A")
+    assert cmap.lookup(2u16) is .Some("🌟")
+    assert cmap.lookup(3u16) is .Some("\t")
+    assert cmap.lookup(4u16) is .Some("-")
+    assert cmap.lookup(0x10u16) is .Some("a")
+    assert cmap.lookup(0x11u16) is .Some("b")
+    assert cmap.lookup(0x12u16) is .Some("c")
+}
+
+test "tounicode: codespace with one-byte entries sets one-byte width" {
+    let text = "1 begincodespacerange\n<0000><FFFF>\nendcodespacerange\n1 beginbfchar\n<41><0041>\nendbfchar\n"
+    let .Some(cmap) = parse_cmap_text(text) else { assert false; return }
+    assert cmap.code_byte_length == 1u8
+    let (out, stats) = cmap.decode(cmap_bytes("A"))
+    assert out == "A"
+    assert stats.codes == 1u32
+    assert stats.unmapped == 0u32
+}
+
+test "tounicode: three-byte codes and wide ranges decode" {
+    let text = "1 begincodespacerange\n<000000><FFFFFF>\nendcodespacerange\n1 beginbfchar\n<010203><0041>\nendbfchar\n1 beginbfrange\n<010000><010002><0061>\nendbfrange\n"
+    let .Some(cmap) = parse_cmap_text(text) else { assert false; return }
+    assert cmap.code_byte_length == 3u8
+    assert cmap.lookup_wide(0x010203u32) is .Some("A")
+    let bytes: Vec<u8> = [1u8, 2u8, 3u8, 1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 1u8, 0u8, 2u8]
+    let (out, stats) = cmap.decode(bytes)
+    assert out == "Aabc"
+    assert stats.codes == 4u32
+    assert stats.unmapped == 0u32
+}
+
+test "tounicode: gap fills interpolate digit and letter runs only" {
+    let text = "1 begincodespacerange\n<0000><FFFF>\nendcodespacerange\n2 beginbfrange\n<0020><0020><0041>\n<0024><0024><0045>\nendbfrange\n"
+    let .Some(cmap) = parse_cmap_text(text) else { assert false; return }
+    assert cmap.gap_fill(0x21u16) is .Some(0x42u32)
+    assert cmap.gap_fill(0x22u16) is .Some(0x43u32)
+    assert cmap.gap_fill(0x23u16) is .Some(0x44u32)
+    let bytes: Vec<u8> = [0u8, 0x20u8, 0u8, 0x21u8, 0u8, 0x22u8, 0u8, 0x23u8, 0u8, 0x24u8]
+    let (out, stats) = cmap.decode(bytes)
+    assert out == "ABCDE"
+    assert stats.codes == 5u32
+    assert stats.interpolated == 3u32
+    assert stats.unmapped == 0u32
+    let punct = "1 begincodespacerange\n<0000><FFFF>\nendcodespacerange\n2 beginbfrange\n<0040><0040><005d>\n<0044><0044><0061>\nendbfrange\n"
+    let .Some(pcmap) = parse_cmap_text(punct) else { assert false; return }
+    assert pcmap.gap_fill(0x41u16) is .None
+    assert pcmap.gap_fill(0x43u16) is .None
+}
+
+test "tounicode: control destinations read as replacement and count unmapped" {
+    let text = "1 begincodespacerange\n<0000><FFFF>\nendcodespacerange\n2 beginbfchar\n<0001><0001>\n<0002><0000>\nendbfchar\n"
+    let .Some(cmap) = parse_cmap_text(text) else { assert false; return }
+    assert cmap.lookup(1u16) is .None
+    assert cmap.lookup(2u16) is .None
+    let bytes: Vec<u8> = [0u8, 1u8, 0u8, 2u8]
+    let (out, stats) = cmap.decode(bytes)
+    assert out == "\u{FFFD}\u{FFFD}"
+    assert stats.codes == 2u32
+    assert stats.unmapped == 2u32
+}
+
+test "tounicode: usecmap merges a predefined Adobe-Japan1-UCS2 CMap" {
+    let text = "1 begincodespacerange\n<0000><FFFF>\nendcodespacerange\n/Adobe-Japan1-UCS2 usecmap\n1 beginbfchar\n<0041><0058>\nendbfchar\n"
+    let .Some(cmap) = parse_cmap_text(text) else { assert false; return }
+    assert cmap.lookup(843u16) is .Some("あ")
+    assert cmap.lookup(0x41u16) is .Some("X")
+    assert cmap.code_byte_length == 2u8
+}
+
+test "tounicode: remap_to_sequential renumbers sorted source CIDs" {
+    let text = "1 begincodespacerange\n<0000><FFFF>\nendcodespacerange\n1 beginbfchar\n<0003><005A>\nendbfchar\n1 beginbfrange\n<0005><0006><0041>\nendbfrange\n"
+    let .Some(cmap) = parse_cmap_text(text) else { assert false; return }
+    let remapped = cmap.remap_to_sequential()
+    assert remapped.lookup(1u16) is .Some("Z")
+    assert remapped.lookup(2u16) is .Some("A")
+    assert remapped.lookup(3u16) is .Some("B")
+    assert remapped.code_byte_length == 2u8
+}
+
+test "tounicode: merge_cmaps overlays entries and keeps base ranges" {
+    let base_text = "1 begincodespacerange\n<0000><FFFF>\nendcodespacerange\n1 beginbfchar\n<0001><0041>\nendbfchar\n1 beginbfrange\n<0010><0011><0061>\nendbfrange\n"
+    let over_text = "1 begincodespacerange\n<0000><FFFF>\nendcodespacerange\n2 beginbfchar\n<0001><0042>\n<0002><0043>\nendbfchar\n"
+    let .Some(base) = parse_cmap_text(base_text) else { assert false; return }
+    let .Some(over) = parse_cmap_text(over_text) else { assert false; return }
+    let merged = merge_cmaps(base, over)
+    assert merged.lookup(1u16) is .Some("B")
+    assert merged.lookup(2u16) is .Some("C")
+    assert merged.lookup(0x10u16) is .Some("a")
+    assert merged.lookup(0x11u16) is .Some("b")
+}
+
+test "tounicode: passthrough CMap reads unmapped codes as code points" {
+    let cmap = ToUnicodeCMap.new()
+    cmap.code_byte_length = 2u8
+    cmap.cid_passthrough = true
+    cmap.char_map.insert(0x41u16, "A")
+    cmap.char_map.insert(0x43u16, "C")
+    refresh_gap_fills(mut cmap)
+    assert cmap.gap_fill(0x42u16) is .None
+    let bytes: Vec<u8> = [0u8, 0x41u8, 0u8, 0x42u8, 0u8, 0x43u8]
+    let (out, stats) = cmap.decode(bytes)
+    assert out == "ABC"
+    assert stats.interpolated == 0u32
+    assert stats.unmapped == 0u32
+}
+
+test "tounicode: too many unmapped codes yields empty text with stats" {
+    let text = "1 begincodespacerange\n<0000><FFFF>\nendcodespacerange\n1 beginbfchar\n<0041><0041>\nendbfchar\n"
+    let .Some(cmap) = parse_cmap_text(text) else { assert false; return }
+    let bytes: Vec<u8> = [0u8, 0x42u8, 0u8, 0x43u8, 0u8, 0x44u8]
+    let (out, stats) = cmap.decode(bytes)
+    assert out == ""
+    assert stats.codes == 3u32
+    assert stats.unmapped == 3u32
+}
+
+test "tounicode: recover_codes repairs control destinations from a source CMap" {
+    let target_text = "1 begincodespacerange\n<0000><FFFF>\nendcodespacerange\n1 beginbfchar\n<0001><0001>\nendbfchar\n"
+    let source_text = "1 begincodespacerange\n<0000><FFFF>\nendcodespacerange\n1 beginbfchar\n<0001><0058>\nendbfchar\n"
+    let .Some(target) = parse_cmap_text(target_text) else { assert false; return }
+    let .Some(source) = parse_cmap_text(source_text) else { assert false; return }
+    assert target.control_destination_codes().len() == 1u64
+    target.recover_codes([1u16], source)
+    assert target.lookup(1u16) is .Some("X")
+    assert target.control_destination_codes().len() == 0u64
+}
+
+test "tounicode: text encoding CMap parses cidchar and cidrange" {
+    let text = "1 begincodespacerange\n<0000><FFFF>\nendcodespacerange\n1 begincidchar\n<41> 65\nendcidchar\n1 begincidrange\n<8140><8142> 100\nendcidrange\n"
+    let .Some(enc) = parse_encoding_cmap_stream(cmap_bytes(text)) else { assert false; return }
+    assert enc.code_byte_length == 2u8
+    assert enc.is_identity == false
+    assert enc.map.lookup(0x41u16) is .Some(65u16)
+    assert enc.map.lookup(0x8140u16) is .Some(100u16)
+    assert enc.map.lookup(0x8141u16) is .Some(101u16)
+    assert enc.map.lookup(0x8142u16) is .Some(102u16)
+}
+
+test "tounicode: binary encoding CMap 90ms-RKSJ-H maps 0x82a0 to CID 843" {
+    let .Some(enc) = load_builtin_encoding_cmap("90ms-RKSJ-H") else { assert false; return }
+    assert enc.code_byte_length == 2u8
+    assert enc.is_identity == false
+    assert enc.map.lookup(0x82a0u16) is .Some(843u16)
+    let .Some(raw) = bcmap_bytes("90ms-RKSJ-H.bcmap") else { assert false; return }
+    let .Some(enc2) = parse_binary_cmap_encoding(raw) else { assert false; return }
+    assert enc2.map.lookup(0x82a0u16) is .Some(843u16)
+}
+
+test "tounicode: predefined UCS2 bcmaps decode CID collections" {
+    let .Some(jp) = load_builtin_cmap_by_name("Adobe-Japan1-UCS2") else { assert false; return }
+    assert jp.code_byte_length == 2u8
+    assert jp.lookup(843u16) is .Some("あ")
+    assert jp.lookup(1u16) is .Some(" ")
+    let .Some(jp2) = build_cmap_from_builtin_cmap("Japan1") else { assert false; return }
+    assert jp2.lookup(843u16) is .Some("あ")
+    let .Some(kr) = build_cmap_from_builtin_cmap("Korea1") else { assert false; return }
+    assert kr.lookup(1u16) is .Some(" ")
+    let .Some(gb) = build_cmap_from_builtin_cmap("GB1") else { assert false; return }
+    assert gb.lookup(1u16) is .Some(" ")
+    let .Some(cns) = build_cmap_from_builtin_cmap("CNS1") else { assert false; return }
+    assert cns.lookup(1u16) is .Some(" ")
+    assert load_builtin_cmap_by_name("90ms-RKSJ-H") is .None
+}
