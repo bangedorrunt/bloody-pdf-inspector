@@ -1,0 +1,667 @@
+namespace pdf_inspector
+
+// CLI contract tests: grammar, flags, exit codes, JSON schemas, items-json,
+// dump_ops formatting, and error paths.
+
+priv fn cli_pad10(n: u64) -> str {
+    let s = ""
+    std.text.push_u64_pad_start(mut s, n, 10, std.text.Char(48))
+    s
+}
+
+priv fn cli_assemble(objects: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let offsets: Vec<u64> = []
+    for i in 0..objects.len() {
+        offsets.push(out.len())
+        out.push_u64(i + 1)
+        out.push_str(" 0 obj\n")
+        out.push_str(objects[i])
+        out.push_str("\nendobj\n")
+    }
+    let xref = out.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(objects.len() + 1)
+    out.push_str("\n0000000000 65535 f \n")
+    for i in 0..offsets.len() {
+        out.push_str(cli_pad10(offsets[i]))
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(objects.len() + 1)
+    out.push_str(" /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
+}
+
+priv fn cli_text_pdf(text: str) -> Vec<u8> {
+    let content = "BT /F1 12 Tf 72 700 Td ($text) Tj ET"
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+        "<< /Length ${content.len()} >>\nstream\n$content\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    cli_assemble(objects)
+}
+
+priv fn cli_two_page_pdf(text1: str, text2: str) -> Vec<u8> {
+    let c1 = "BT /F1 12 Tf 72 700 Td ($text1) Tj ET"
+    let c2 = "BT /F1 12 Tf 72 700 Td ($text2) Tj ET"
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 7 0 R >> >> /Contents 4 0 R >>",
+        "<< /Length ${c1.len()} >>\nstream\n$c1\nendstream",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 7 0 R >> >> /Contents 6 0 R >>",
+        "<< /Length ${c2.len()} >>\nstream\n$c2\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    cli_assemble(objects)
+}
+
+priv fn cli_assert_key_order(s: str, keys: Vec<str>) {
+    let prev: u64 = 0u64
+    let first = true
+    for i in 0..keys.len() {
+        let needle = "\"${keys[i]}\":"
+        let pos = s.find(needle) ?? 999999999u64
+        assert pos < 999999999u64
+        if !first {
+            assert pos > prev
+        }
+        prev = pos
+        first = false
+    }
+}
+
+priv fn cli_positionals(args: Vec<str>) -> Vec<str> {
+    match positional_args(args) {
+        .Ok(p) => p,
+        .Err(_) => { assert false; [] },
+    }
+}
+
+priv fn cli_page_spec(spec: str) -> Vec<u32> {
+    match parse_page_spec(spec) {
+        .Ok(p) => p,
+        .Err(_) => { assert false; [] },
+    }
+}
+
+test "cli: positional_args accepts options before and after the path" {
+    let p1 = cli_positionals(["--json", "document.pdf"])
+    assert p1.len() == 1u64
+    assert p1[0] == "document.pdf"
+    let p2 = cli_positionals(["--password", "secret", "document.pdf", "out.md"])
+    assert p2.len() == 2u64
+    assert p2[0] == "document.pdf"
+    assert p2[1] == "out.md"
+    let p3 = cli_positionals(["document.pdf", "--select-pages", "1,3-5", "--raw"])
+    assert p3.len() == 1u64
+    assert p3[0] == "document.pdf"
+    let p4 = cli_positionals(["--", "--json"])
+    assert p4.len() == 1u64
+    assert p4[0] == "--json"
+    let p5 = cli_positionals(["--bogus", "document.pdf"])
+    assert p5.len() == 1u64
+    assert p5[0] == "document.pdf"
+    let p6 = cli_positionals(["--ocr", "auto", "document.pdf"])
+    assert p6.len() == 1u64
+    assert p6[0] == "document.pdf"
+    let p7 = cli_positionals(["--ocr-dpi", "150", "document.pdf"])
+    assert p7.len() == 1u64
+    assert p7[0] == "document.pdf"
+    let p8 = cli_positionals(["--ocr-offline", "document.pdf"])
+    assert p8.len() == 1u64
+    assert p8[0] == "document.pdf"
+    let p9 = cli_positionals(["-", "document.pdf"])
+    assert p9.len() == 2u64
+    assert p9[0] == "-"
+    assert positional_args(["--json"]).is_err()
+    assert positional_args(["a.pdf", "b.md", "c.md"]).is_err()
+    assert positional_args(["--help"]).is_err()
+    assert positional_args(["-h"]).is_err()
+    assert positional_args(["--select-pages"]).is_err()
+}
+
+test "cli: parse_page_spec matches reference errors and ranges" {
+    let pages = cli_page_spec("1,3,5-7,20")
+    assert pages.len() == 6u64
+    assert pages[0] == 1u32
+    assert pages[1] == 3u32
+    assert pages[2] == 5u32
+    assert pages[3] == 6u32
+    assert pages[4] == 7u32
+    assert pages[5] == 20u32
+    let spaced = cli_page_spec(" 1 , 3 ")
+    assert spaced.len() == 2u64
+    assert spaced[0] == 1u32
+    assert spaced[1] == 3u32
+    let e0 = parse_page_spec("0")
+    assert e0 is .Err { .. }
+    let e1 = parse_page_spec("1-0")
+    assert e1 is .Err { .. }
+    let e2 = parse_page_spec("3-1")
+    assert e2 is .Err { .. }
+    let e3 = parse_page_spec("abc")
+    assert e3 is .Err { .. }
+    let e4 = parse_page_spec("1-")
+    assert e4 is .Err { .. }
+    let e5 = parse_page_spec("-1")
+    assert e5 is .Err { .. }
+    let e6 = parse_page_spec("1,,2")
+    assert e6 is .Err { .. }
+    let e7 = parse_page_spec("1-3-5")
+    assert e7 is .Err { .. }
+    match parse_page_spec("0") {
+        .Err(m) => assert m == "page numbers are 1-indexed",
+        .Ok(_) => assert false,
+    }
+    match parse_page_spec("3-1") {
+        .Err(m) => assert m == "invalid range: 3-1",
+        .Ok(_) => assert false,
+    }
+    match parse_page_spec("abc") {
+        .Err(m) => assert m == "invalid page number: abc",
+        .Ok(_) => assert false,
+    }
+}
+
+test "cli: pdf2md --items-json emits link item with reference field order" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let rc = cmd_pdf2md(["--items-json", "fixtures/synth/link.pdf"])
+        assert rc == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with("{\"total_items\":2,\"underlined_count\":0,\"items\":[")
+        assert out.contains("{\"text\":\"https://example.com\",\"page\":1,\"x\":72.00,\"y\":700.00,\"width\":128.00,\"height\":20.00,\"rotation\":0.00,\"advance_known\":true,\"font\":\"\",\"font_tag\":\"\",\"font_size\":0.00,\"is_bold\":false,\"is_italic\":false,\"font_weight\":null,\"bold_source\":null,\"fixed_pitch\":null,\"fill_color\":null,\"stroke_color\":null,\"render_mode\":null,\"is_underline\":false,\"is_strikeout\":false,\"baseline_shift\":0.00,\"item_type\":\"link\",\"mcid\":null,\"url\":\"https://example.com\"}")
+        cli_assert_key_order(out, ["text", "page", "x", "y", "width", "height", "rotation", "advance_known", "font", "font_tag", "font_size", "is_bold", "is_italic", "font_weight", "bold_source", "fixed_pitch", "fill_color", "stroke_color", "render_mode", "is_underline", "is_strikeout", "baseline_shift", "item_type", "mcid", "url"])
+        assert out.ends_with("]}\n")
+    }
+}
+
+test "cli: pdf2md --json emits reference schema keys and values" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let rc = cmd_pdf2md(["--json", "fixtures/synth/link.pdf"])
+        assert rc == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with("{\"pdf_type\":\"text_based\",\"page_count\":1,\"has_text\":true,\"processing_time_ms\":")
+        assert out.contains(",\"markdown_length\":13,\"pages_needing_ocr\":[1],\"ocr_reasons_by_page\":[],\"is_complex\":false,\"pages_with_tables\":[],\"pages_with_columns\":[],\"has_encoding_issues\":false,\"cmap_gaps\":[],\"title\":null,\"author\":null,\"subject\":null,\"keywords\":null,\"creator\":null,\"producer\":null,\"creation_date\":null,\"mod_date\":null,\"markdown\":\"## Link text\\n\"}\n")
+        cli_assert_key_order(out, ["pdf_type", "page_count", "has_text", "processing_time_ms", "markdown_length", "pages_needing_ocr", "ocr_reasons_by_page", "is_complex", "pages_with_tables", "pages_with_columns", "has_encoding_issues", "cmap_gaps", "title", "author", "subject", "keywords", "creator", "producer", "creation_date", "mod_date", "markdown"])
+    }
+}
+
+test "cli: pdf2md --detect-only and --analyze JSON schemas" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let rc = cmd_pdf2md(["--detect-only", "--json", "fixtures/synth/link.pdf"])
+        assert rc == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with("{\"pdf_type\":\"text_based\",\"page_count\":1,\"processing_time_ms\":")
+        assert out.contains(",\"pages_needing_ocr\":[],\"ocr_reasons_by_page\":[],\"is_complex\":false,\"pages_with_tables\":[],\"pages_with_columns\":[],\"has_encoding_issues\":false,\"cmap_gaps\":[],\"title\":null,\"author\":null,\"subject\":null,\"keywords\":null,\"creator\":null,\"producer\":null,\"creation_date\":null,\"mod_date\":null}\n")
+        cli_assert_key_order(out, ["pdf_type", "page_count", "processing_time_ms", "pages_needing_ocr", "ocr_reasons_by_page", "is_complex", "pages_with_tables", "pages_with_columns", "has_encoding_issues", "cmap_gaps", "title", "author", "subject", "keywords", "creator", "producer", "creation_date", "mod_date"])
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc2 = cmd_pdf2md(["--analyze", "--json", "fixtures/synth/link.pdf"])
+        assert rc2 == 0u8
+        let out2 = std.sys.Stdio.Capture.stdout_text()?
+        assert out2.contains("\"is_complex\":false,\"pages_with_tables\":[],\"pages_with_columns\":[]")
+        assert out2.contains("\"mod_date\":null}\n")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc3 = cmd_pdf2md(["--detect-only", "fixtures/synth/link.pdf"])
+        assert rc3 == 0u8
+        let err3 = std.sys.Stdio.Capture.stderr_text()?
+        assert err3.starts_with("Type: text_based\nPages: 1\nProcessing time: ")
+        assert !err3.contains("Pages needing OCR")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc4 = cmd_pdf2md(["--analyze", "fixtures/thermo-freon12.pdf"])
+        assert rc4 == 0u8
+        let err4 = std.sys.Stdio.Capture.stderr_text()?
+        assert err4.contains("Layout: COMPLEX\n  Pages with tables: [2, 3]\n")
+    }
+}
+
+test "cli: detect --json emits reference schema keys and values" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let rc = cmd_detect(["--json", "fixtures/synth/link.pdf"])
+        assert rc == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with("{\"pdf_type\":\"text_based\",\"page_count\":1,\"pages_sampled\":1,\"pages_with_text\":0,\"confidence\":0.50,\"title\":null,\"author\":null,\"subject\":null,\"keywords\":null,\"creator\":null,\"producer\":null,\"creation_date\":null,\"mod_date\":null,\"ocr_recommended\":false,\"pages_needing_ocr\":[],\"ocr_reasons_by_page\":[],\"detection_time_ms\":")
+        cli_assert_key_order(out, ["pdf_type", "page_count", "pages_sampled", "pages_with_text", "confidence", "title", "author", "subject", "keywords", "creator", "producer", "creation_date", "mod_date", "ocr_recommended", "pages_needing_ocr", "ocr_reasons_by_page", "detection_time_ms"])
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc2 = cmd_detect(["--json", "--analyze", "fixtures/synth/link.pdf"])
+        assert rc2 == 0u8
+        let out2 = std.sys.Stdio.Capture.stdout_text()?
+        assert out2.starts_with("{\"pdf_type\":\"text_based\",\"page_count\":1,\"pages_needing_ocr\":[],\"ocr_reasons_by_page\":[],\"is_complex\":false,\"pages_with_tables\":[],\"pages_with_columns\":[],\"cmap_gaps\":[],\"title\":null,\"author\":null,\"subject\":null,\"keywords\":null,\"creator\":null,\"producer\":null,\"creation_date\":null,\"mod_date\":null,\"detection_time_ms\":")
+        cli_assert_key_order(out2, ["pdf_type", "page_count", "pages_needing_ocr", "ocr_reasons_by_page", "is_complex", "pages_with_tables", "pages_with_columns", "cmap_gaps", "title", "author", "subject", "keywords", "creator", "producer", "creation_date", "mod_date", "detection_time_ms"])
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc3 = cmd_detect(["fixtures/synth/link.pdf"])
+        assert rc3 == 0u8
+        let out3 = std.sys.Stdio.Capture.stdout_text()?
+        assert out3.starts_with("PDF Type Detection Results\n==========================\nFile: fixtures/synth/link.pdf\n\nType: TEXT-BASED (extractable text)\nConfidence: 50%\n\nPage count: 1\nPages sampled: 1\nPages with text: 0\nOCR recommended: NO\n")
+        assert out3.contains("Recommendation: Use direct text extraction (fast)\n")
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc4 = cmd_detect(["--analyze", "fixtures/synth/link.pdf"])
+        assert rc4 == 0u8
+        let out4 = std.sys.Stdio.Capture.stdout_text()?
+        assert out4.starts_with("PDF Type Detection + Layout Analysis\n=====================================\nFile: fixtures/synth/link.pdf\n\nType: TEXT-BASED (extractable text)\nPage count: 1\n\nLayout: simple\n\nDetection time: ")
+    }
+}
+
+test "cli: unknown flags are ignored and -- ends option parsing" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let rc = cmd_pdf2md(["fixtures/synth/link.pdf", "--bogus"])
+        assert rc == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("## Link text")
+        assert err.contains("PDF to Markdown Conversion")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc2 = cmd_pdf2md(["--bogus", "fixtures/synth/link.pdf"])
+        assert rc2 == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("## Link text")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc3 = cmd_pdf2md(["--", "fixtures/synth/link.pdf"])
+        assert rc3 == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("## Link text")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc4 = cmd_pdf2md(["--", "--json"])
+        assert rc4 == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"error\":\"IO error: failed to read file\"}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc5 = cmd_detect(["--bogus", "fixtures/synth/link.pdf"])
+        assert rc5 == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("PDF Type Detection Results")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc6 = cmd_detect(["--", "fixtures/synth/link.pdf"])
+        assert rc6 == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("PDF Type Detection Results")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc7 = cmd_detect(["--", "--json"])
+        assert rc7 == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: IO error: failed to read file\n"
+    }
+}
+
+test "cli: positional output file writes markdown" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        std.sys.Fs.write("in.pdf", cli_text_pdf("Hello output"))?
+        let rc = cmd_pdf2md(["in.pdf", "out.md"])
+        assert rc == 0u8
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("Markdown written to: out.md\n")
+        assert err.contains("Length: ")
+        let written = std.sys.Fs.read_text("out.md")?
+        assert written == "## Hello output\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "cli: --compact collapses dot leaders and --pages inserts page markers" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        std.sys.Fs.write("dots.pdf", cli_text_pdf("Chapter 1 ........ 5"))?
+        let rc = cmd_pdf2md(["--raw", "dots.pdf"])
+        assert rc == 0u8
+        let plain = std.sys.Stdio.Capture.stdout_text()?
+        assert plain.contains("........")
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc2 = cmd_pdf2md(["--raw", "--compact", "dots.pdf"])
+        assert rc2 == 0u8
+        let compact = std.sys.Stdio.Capture.stdout_text()?
+        assert compact.contains(" ... ")
+        assert !compact.contains("........")
+        assert compact.len() < plain.len()
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Fs.write("two.pdf", cli_two_page_pdf("Page One", "Page Two"))?
+        let rc3 = cmd_pdf2md(["--raw", "--pages", "two.pdf"])
+        assert rc3 == 0u8
+        let pages_out = std.sys.Stdio.Capture.stdout_text()?
+        assert pages_out.contains("<!-- Page 1 -->")
+        assert pages_out.contains("<!-- Page 2 -->")
+        assert pages_out.contains("Page One")
+        assert pages_out.contains("Page Two")
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc4 = cmd_pdf2md(["--raw", "--select-pages", "2", "two.pdf"])
+        assert rc4 == 0u8
+        let sel = std.sys.Stdio.Capture.stdout_text()?
+        assert sel.contains("Page Two")
+        assert !sel.contains("Page One")
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc5 = cmd_pdf2md(["--raw", "--select-pages", "1", "two.pdf"])
+        assert rc5 == 0u8
+        let sel1 = std.sys.Stdio.Capture.stdout_text()?
+        assert sel1.contains("Page One")
+        assert !sel1.contains("Page Two")
+    }
+}
+
+test "cli: encrypted PDF JSON errors and password decryption" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let rc = cmd_pdf2md(["--json", "fixtures/encrypted-secret123.pdf"])
+        assert rc == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"error\":\"PDF is encrypted\"}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc2 = cmd_pdf2md(["fixtures/encrypted-secret123.pdf"])
+        assert rc2 == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: PDF is encrypted\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc3 = cmd_pdf2md(["--items-json", "fixtures/encrypted-secret123.pdf"])
+        assert rc3 == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"error\":\"PDF is encrypted\"}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc4 = cmd_pdf2md(["--raw", "fixtures/encrypted-secret123.pdf"])
+        assert rc4 == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: PDF is encrypted\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc5 = cmd_detect(["--json", "fixtures/encrypted-secret123.pdf"])
+        assert rc5 == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"error\":\"PDF is encrypted\",\"page_count_hint\":8}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc6 = cmd_detect(["fixtures/encrypted-secret123.pdf"])
+        assert rc6 == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: PDF is encrypted\nPage count hint: 8\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc7 = cmd_pdf2md(["--items-json", "--password", "secret123", "fixtures/encrypted-secret123.pdf"])
+        assert rc7 == 0u8
+        let out7 = std.sys.Stdio.Capture.stdout_text()?
+        assert out7.contains("\"item_type\":\"text\"")
+        assert out7.contains("Procurement")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc8 = cmd_pdf2md(["--password", "secret123", "--json", "fixtures/encrypted-secret123.pdf"])
+        assert rc8 == 0u8
+        let out8 = std.sys.Stdio.Capture.stdout_text()?
+        assert out8.contains("\"pdf_type\":\"text_based\"")
+        assert out8.contains("\"page_count\":8")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc9 = cmd_pdf2md(["--password", "wrong", "fixtures/encrypted-secret123.pdf"])
+        assert rc9 == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: PDF is encrypted\n"
+    }
+}
+
+test "cli: image-based PDF exits 2 with OCR error" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let rc = cmd_pdf2md(["fixtures/scan_with_native_header_text.pdf"])
+        assert rc == 2u8
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("Type: IMAGE-BASED (OCR required)\n")
+        assert err.contains("Pages: 1\n")
+        assert err.contains("This PDF requires OCR for text extraction.\n")
+        assert err.contains("Consider using MinerU or similar OCR tool.\n")
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc2 = cmd_pdf2md(["--raw", "fixtures/scan_with_native_header_text.pdf"])
+        assert rc2 == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: PDF requires OCR (type: ImageBased)\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc3 = cmd_pdf2md(["--json", "fixtures/scan_with_native_header_text.pdf"])
+        assert rc3 == 0u8
+        let out3 = std.sys.Stdio.Capture.stdout_text()?
+        assert out3.contains("\"pdf_type\":\"image_based\"")
+        assert out3.contains("\"has_text\":false")
+        assert out3.contains("\"markdown\":\"\"")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc4 = cmd_pdf2md(["--items-json", "fixtures/scan_with_native_header_text.pdf"])
+        assert rc4 == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("{\"total_items\":2,")
+    }
+}
+
+test "cli: zero-page PDF returns the reference parse error" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let rc = cmd_pdf2md(["--json", "fixtures/synth/no_pages.pdf"])
+        assert rc == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"error\":\"PDF parsing error: document has no readable pages\"}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc2 = cmd_pdf2md(["fixtures/synth/no_pages.pdf"])
+        assert rc2 == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: PDF parsing error: document has no readable pages\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc3 = cmd_pdf2md(["--items-json", "fixtures/synth/no_pages.pdf"])
+        assert rc3 == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"error\":\"PDF parsing error: document has no readable pages\"}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc4 = cmd_detect(["--json", "fixtures/synth/no_pages.pdf"])
+        assert rc4 == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"error\":\"PDF parsing error: document has no readable pages\"}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc5 = cmd_detect(["fixtures/synth/no_pages.pdf"])
+        assert rc5 == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: PDF parsing error: document has no readable pages\n"
+    }
+}
+
+test "cli: OCR flags match the non-OCR build errors" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let rc = cmd_pdf2md(["--ocr", "auto", "fixtures/synth/link.pdf"])
+        assert rc == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: this pdf2md build does not include OCR; rebuild with --features ocr\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc2 = cmd_pdf2md(["--ocr", "auto", "--json", "fixtures/synth/link.pdf"])
+        assert rc2 == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"schema_version\":1,\"error\":\"this pdf2md build does not include OCR; rebuild with --features ocr\"}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc3 = cmd_pdf2md(["--ocr", "auto", "--items-json", "fixtures/synth/link.pdf"])
+        assert rc3 == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: --ocr cannot be combined with --items-json, --detect-only, or --analyze\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc4 = cmd_pdf2md(["--ocr", "auto", "--detect-only", "fixtures/synth/link.pdf"])
+        assert rc4 == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: --ocr cannot be combined with --items-json, --detect-only, or --analyze\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc5 = cmd_pdf2md(["--ocr", "auto", "--analyze", "fixtures/synth/link.pdf"])
+        assert rc5 == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: --ocr cannot be combined with --items-json, --detect-only, or --analyze\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc6 = cmd_pdf2md(["--ocr-dpi", "150", "fixtures/synth/link.pdf"])
+        assert rc6 == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: OCR options require --ocr off, --ocr auto, or --ocr force\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc7 = cmd_pdf2md(["--ocr-dpi", "150", "--json", "fixtures/synth/link.pdf"])
+        assert rc7 == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"schema_version\":1,\"error\":\"OCR options require --ocr off, --ocr auto, or --ocr force\"}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc8 = cmd_pdf2md(["fixtures/synth/link.pdf", "--ocr"])
+        assert rc8 == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: --ocr requires a value\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc9 = cmd_pdf2md(["fixtures/synth/link.pdf", "--password"])
+        assert rc9 == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: --password requires a value\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc10 = cmd_pdf2md(["fixtures/synth/link.pdf", "--select-pages"])
+        assert rc10 == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: --select-pages requires a value (e.g. 1,3,5-10)\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc11 = cmd_pdf2md(["--select-pages", "0", "fixtures/synth/link.pdf"])
+        assert rc11 == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: invalid --select-pages value: page numbers are 1-indexed\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc12 = cmd_pdf2md(["--select-pages", "3-1", "fixtures/synth/link.pdf"])
+        assert rc12 == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: invalid --select-pages value: invalid range: 3-1\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc13 = cmd_pdf2md(["--select-pages", "abc", "fixtures/synth/link.pdf"])
+        assert rc13 == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: invalid --select-pages value: invalid page number: abc\n"
+    }
+}
+
+test "cli: usage and help exit 1" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let rc = cmd_pdf2md([])
+        assert rc == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("Usage: pdf_inspector pdf2md <pdf_file> [output_file]\n")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc2 = cmd_pdf2md(["--help"])
+        assert rc2 == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("Usage: pdf_inspector pdf2md <pdf_file> [output_file]\n")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc3 = cmd_detect([])
+        assert rc3 == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("Usage: pdf_inspector detect <pdf_file> [--json] [--analyze]\n")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc4 = cmd_detect(["-h"])
+        assert rc4 == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("Usage: pdf_inspector detect <pdf_file> [--json] [--analyze]\n")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc5 = cmd_dump_ops([])
+        assert rc5 == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: pdf_inspector dump_ops <pdf> [page] [search]\n"
+    }
+}
+
+test "cli: dump_ops prints lopdf Operation Debug format" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let rc = cmd_dump_ops(["fixtures/synth/link.pdf"])
+        assert rc == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "Operation { operator: \"BT\", operands: [] }\nOperation { operator: \"Tf\", operands: [/F1, 12] }\nOperation { operator: \"Td\", operands: [72, 700] }\nOperation { operator: \"Tj\", operands: [(Link text)] }\nOperation { operator: \"ET\", operands: [] }\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc2 = cmd_dump_ops(["fixtures/synth/link.pdf", "1", "Tj"])
+        assert rc2 == 0u8
+        let out2 = std.sys.Stdio.Capture.stdout_text()?
+        assert out2 == "Operation { operator: \"Tj\", operands: [(Link text)] }\nOperation { operator: \"ET\", operands: [] }\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc3 = cmd_dump_ops(["fixtures/synth/actualtext.pdf"])
+        assert rc3 == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Operation { operator: \"BDC\", operands: [/Span, <</ActualText (Hello)>>] }\n")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc4 = cmd_dump_ops(["fixtures/synth/link.pdf", "99"])
+        assert rc4 == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: page 99 out of range\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc5 = cmd_dump_ops(["fixtures/thermo-freon12.pdf", "2"])
+        assert rc5 == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.len() > 0u64
+    }
+}
+
+test "cli: dump_ops parser formats operands like lopdf Debug" {
+    let data = std.bytes.of_str("1 2.5 /Name (lit) <4869> [1 (a)] << /K 1 >> true false null Tj % comment\n q")
+    let ops = parse_dump_ops(data)
+    assert ops.len() == 2u64
+    assert format_dump_op(ops[0]) == "Operation { operator: \"Tj\", operands: [1, 2.5, /Name, (lit), <4869>, [1 (a)], <</K 1>>, true, false, Null] }"
+    assert format_dump_op(ops[1]) == "Operation { operator: \"q\", operands: [] }"
+    let esc = parse_dump_ops(std.bytes.of_str("(a\\050b) <3> /A#20B Tj"))
+    assert esc.len() == 1u64
+    assert format_dump_op(esc[0]) == "Operation { operator: \"Tj\", operands: [(a(b), <30>, /A B] }"
+    let bi = parse_dump_ops(std.bytes.of_str("q BI /W 1 /H 1 /CS /G /BPC 8 ID \u{0} EI Q"))
+    assert bi.len() == 3u64
+    assert format_dump_op(bi[1]) == "Operation { operator: \"BI\", operands: [] }"
+    let partial = parse_dump_ops(std.bytes.of_str("(pr) 7.7 (operty)]TJ\n/TT3 1 Tf"))
+    assert partial.len() == 0u64
+}
+
+test "cli: f32 formatting matches Rust Display and fixed precision" {
+    assert format_f32_fixed(222.185, 2u64) == "222.18"
+    assert format_f32_fixed(2.625, 2u64) == "2.62"
+    assert format_f32_fixed(2.375, 2u64) == "2.38"
+    assert format_f32_fixed(2.125, 2u64) == "2.12"
+    assert format_f32_fixed(2.875, 2u64) == "2.88"
+    assert format_f32_fixed(-2.625, 2u64) == "-2.62"
+    assert format_f32_fixed(-0.0, 2u64) == "-0.00"
+    assert format_f32_fixed(0.0, 2u64) == "0.00"
+    assert format_f32_fixed(2.5, 0u64) == "2"
+    assert format_f32_fixed(3.5, 0u64) == "4"
+    assert format_f32_fixed(0.005, 2u64) == "0.00"
+    assert format_f32_fixed(0.006, 2u64) == "0.01"
+    assert format_rust_f32(1.0) == "1"
+    assert format_rust_f32(-0.0) == "-0"
+    assert format_rust_f32(0.0) == "0"
+    assert format_rust_f32(0.000001) == "0.000001"
+    assert format_rust_f32(1e20) == "100000000000000000000"
+    assert format_rust_f32(1e-7) == "0.0000001"
+    assert format_rust_f32(0.1) == "0.1"
+    assert format_rust_f32(0.95999) == "0.95999"
+    assert format_rust_f32(3.4028235e38) == "340282350000000000000000000000000000000"
+    assert format_rust_f32(1.1754944e-38) == "0.000000000000000000000000000000000000011754944"
+    assert format_rust_f32(1e-45) == "0.000000000000000000000000000000000000000000001"
+    assert format_rust_f32(46977.5625) == "46977.563"
+    assert format_rust_f32(-46977.5625) == "-46977.563"
+}
+
+test "cli: pdf2md --items-json appends form fields after page items and links" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let c1 = "BT /F1 12 Tf 72 700 Td (Hello) Tj ET"
+        let c2 = "BT /F1 12 Tf 72 700 Td (World) Tj ET"
+        let objects: Vec<str> = [
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [9 0 R 10 0 R] >> >>",
+            "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 7 0 R >> >> /Contents 4 0 R /Annots [8 0 R] >>",
+            "<< /Length ${c1.len()} >>\nstream\n$c1\nendstream",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 7 0 R >> >> /Contents 6 0 R /Annots [9 0 R] >>",
+            "<< /Length ${c2.len()} >>\nstream\n$c2\nendstream",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            "<< /Type /Annot /Subtype /Link /Rect [72 680 200 700] /A << /S /URI /URI (https://example.com) >> >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (customer) /V (Alice) /Rect [10 20 110 40] >>",
+            "<< /FT /Tx /T (page1field) /V (One) /Rect [50 50 150 70] /P 3 0 R >>",
+        ]
+        std.sys.Fs.write("form.pdf", cli_assemble(objects))?
+        let rc = cmd_pdf2md(["--items-json", "form.pdf"])
+        assert rc == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with("{\"total_items\":5,\"underlined_count\":0,\"items\":[")
+        let p_hello = out.find("\"text\":\"Hello\"") ?? 999999u64
+        let p_link = out.find("\"item_type\":\"link\"") ?? 999999u64
+        let p_world = out.find("\"text\":\"World\"") ?? 999999u64
+        let p_customer = out.find("\"text\":\"customer: Alice\"") ?? 999999u64
+        let p_page1 = out.find("\"text\":\"page1field: One\"") ?? 999999u64
+        assert p_hello < p_link
+        assert p_link < p_world
+        assert p_world < p_customer
+        assert p_customer < p_page1
+        assert out.contains("{\"text\":\"customer: Alice\",\"page\":2,\"x\":10.00,\"y\":20.00,\"width\":100.00,\"height\":20.00,\"rotation\":0.00,\"advance_known\":true,\"font\":\"\",\"font_tag\":\"\",\"font_size\":0.00,\"is_bold\":false,\"is_italic\":false,\"font_weight\":null,\"bold_source\":null,\"fixed_pitch\":null,\"fill_color\":null,\"stroke_color\":null,\"render_mode\":null,\"is_underline\":false,\"is_strikeout\":false,\"baseline_shift\":0.00,\"item_type\":\"form_field\",\"mcid\":null}")
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc2 = cmd_pdf2md(["--items-json", "--select-pages", "1", "form.pdf"])
+        assert rc2 == 0u8
+        let out2 = std.sys.Stdio.Capture.stdout_text()?
+        assert out2.contains("\"text\":\"Hello\"")
+        assert out2.contains("\"text\":\"page1field: One\"")
+        assert !out2.contains("\"text\":\"World\"")
+        assert !out2.contains("\"text\":\"customer: Alice\"")
+    }
+}
