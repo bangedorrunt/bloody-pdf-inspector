@@ -1,0 +1,372 @@
+namespace pdf_inspector
+
+// ---------------------------------------------------------------------------
+// What the names in a content stream resolve to — the XObject a `Do` names,
+// the pattern an `scn` names, each in the first of the resource dictionaries
+// in force that binds it — what a stream's dictionary says: its own
+// resources, a pattern's type, a form's `/Matrix` and `/BBox`, the components
+// of a colour space it names — and a stream's content, decoded within a
+// limit. Port of reference detector/content_resources.rs.
+// ---------------------------------------------------------------------------
+
+pub fn det_span_bytes(mut d: PdfDoc, sp: pdf.ByteSpan) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(sp.len)
+    pdf.push_span(mut out, d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+    out.into_vec()
+}
+
+/// `dict[key]` on a resolved dictionary (or stream dictionary), returning the
+/// raw value object id (a reference stays a reference).
+pub fn det_dict_get_bytes(mut d: PdfDoc, dict_id: pdf.ObjId, key: [u8]) -> Option<pdf.ObjId> {
+    let rid = pdf.resolve_obj(d.data, mut d.doc, dict_id) ?? dict_id
+    pdf.dict_get(d.data, d.doc.arena, d.doc.objstm_pool.view_of(), rid, key)
+}
+
+pub fn det_obj_name_bytes(mut d: PdfDoc, id: pdf.ObjId) -> Option<Vec<u8>> {
+    let rid = pdf.resolve_obj(d.data, mut d.doc, id) ?? id
+    match pdf.arena_get(d.doc.arena, rid) {
+        .Name(sp) => .Some(det_span_bytes(mut d, sp)),
+        _ => .None,
+    }
+}
+
+/// An integer object, direct or by reference; a real is not an integer here.
+pub fn det_obj_i64(mut d: PdfDoc, id: pdf.ObjId) -> Option<i64> {
+    let rid = pdf.resolve_obj(d.data, mut d.doc, id) ?? id
+    match pdf.arena_get(d.doc.arena, rid) {
+        .Int(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+/// A coordinate read at full precision: an integer straight into an `f64`, a
+/// real widened from the single precision the file format gives it.
+pub fn det_coordinate(mut d: PdfDoc, id: pdf.ObjId) -> Option<f64> {
+    let rid = pdf.resolve_obj(d.data, mut d.doc, id) ?? id
+    match pdf.arena_get(d.doc.arena, rid) {
+        .Int(v) => .Some(v.to_f64()),
+        .Real(sp) => {
+            let s = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+            let f = std.num.parse_f64(s) catch { std.Malformed { .. } => return .None }
+            .Some(f)
+        },
+        _ => .None,
+    }
+}
+
+/// The colour space object the `/ColorSpace` dictionary of `scope` binds to
+/// `name`, of a family known here or not; `None` when it binds none.
+pub fn colour_space_bound(mut d: PdfDoc, scope: pdf.ObjId, name: [u8]) -> Option<pdf.ObjId> {
+    let .Some(spaces0) = det_dict_get_bytes(mut d, scope, b"ColorSpace") else { return .None }
+    let rid = pdf.resolve_obj(d.data, mut d.doc, spaces0) ?? spaces0
+    if !(pdf.arena_get(d.doc.arena, rid) is .Dict { .. }) { return .None }
+    det_dict_get_bytes(mut d, rid, name)
+}
+
+/// The components of the colour space object `space`: a name, or an array led
+/// by its family's name — either direct or by reference.
+pub fn components_of_colour_space(mut d: PdfDoc, space: pdf.ObjId, depth: u8) -> Option<u32> {
+    if depth > 4u8 { return .None }
+    let rid = pdf.resolve_obj(d.data, mut d.doc, space) ?? space
+    match pdf.arena_get(d.doc.arena, rid) {
+        .Name(sp) => {
+            let name = det_span_bytes(mut d, sp)
+            device_colour_space_components(name)
+        },
+        .Array { start, len } => {
+            if len == 0 { return .None }
+            let first = d.doc.arena.items[start.to_u64()]
+            let frid = pdf.resolve_obj(d.data, mut d.doc, first) ?? first
+            let .Name(fsp) = pdf.arena_get(d.doc.arena, frid) else { return .None }
+            let family = det_span_bytes(mut d, fsp)
+            if det_bytes_eq(family, b"ICCBased") {
+                if len < 2 { return .None }
+                let second = d.doc.arena.items[start.to_u64() + 1]
+                let srid = pdf.resolve_obj(d.data, mut d.doc, second) ?? second
+                let .Stream { dict, .. } = pdf.arena_get(d.doc.arena, srid) else { return .None }
+                let .Some(nid) = det_dict_get_bytes(mut d, dict, b"N") else { return .None }
+                let .Some(n) = det_obj_i64(mut d, nid) else { return .None }
+                if n == 1 || n == 3 || n == 4 { return .Some(n.to_u32()) }
+                return .None
+            }
+            if det_bytes_eq(family, b"Indexed") || det_bytes_eq(family, b"I") || det_bytes_eq(family, b"Separation") {
+                return .Some(1)
+            }
+            if det_bytes_eq(family, b"DeviceN") {
+                if len < 2 { return .None }
+                let second = d.doc.arena.items[start.to_u64() + 1]
+                let srid = pdf.resolve_obj(d.data, mut d.doc, second) ?? second
+                match pdf.arena_get(d.doc.arena, srid) {
+                    .Array { len: nlen, .. } => return .Some(nlen),
+                    _ => return .None,
+                }
+            }
+            if det_bytes_eq(family, b"Pattern") { return .None }
+            device_colour_space_components(family)
+        },
+        _ => .None,
+    }
+}
+
+/// How many components the colour space `name` names in the first of
+/// `resources` binding it has — for the length of an inline image's data
+/// drawn in that space.
+pub fn colour_space_components(mut d: PdfDoc, resources: Vec<pdf.ObjId>, name: [u8]) -> Option<u32> {
+    for i in 0..resources.len() {
+        if colour_space_bound(mut d, resources[i], name) is .Some(space) {
+            return components_of_colour_space(mut d, space, 0)
+        }
+    }
+    .None
+}
+
+/// A stream's content decoded within `limit` bytes — a form's or a pattern
+/// cell's, for a scan that may execute no more than that: `None` when it
+/// would take more. A stream without a `/Filter` is its bytes, refused by
+/// their length before any copy; a filtered one is decoded by the bounded
+/// decoder, which reads no further than the limit before refusing it; one
+/// that cannot be decoded is read as its raw bytes, as the unbounded reading
+/// read it, when they fit.
+pub fn decoded_within(mut d: PdfDoc, stream_id: pdf.ObjId, limit: u64) -> Option<Vec<u8>> {
+    let rid = pdf.resolve_obj(d.data, mut d.doc, stream_id) ?? stream_id
+    let .Stream { dict, data_src, data_start, data_len } = pdf.arena_get(d.doc.arena, rid) else {
+        return .None
+    }
+    if !(data_src is .Main) { return .None }
+    if data_start > d.data.len() || data_len > d.data.len() - data_start { return .None }
+    let raw: Vec<u8> = d.data[data_start..(data_start + data_len)].to_vec()
+    if det_dict_get_bytes(mut d, dict, b"Filter") is .None {
+        if raw.len() <= limit { return .Some(raw) }
+        return .None
+    }
+    let lim1 = std.u64.saturating_add(limit, 1u64)
+    let res: Result<Vec<u8>, PdfError> = try { .Ok(decode_stream_dict(mut d, dict, raw.view_of(), lim1)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(v) => {
+            if v.len() <= limit { .Some(v) } else { .None }
+        },
+        .Err(e) => {
+            let exceeded = match e {
+                .Parse { message } => message.contains("OutputTooLarge"),
+                _ => false,
+            }
+            if exceeded { return .None }
+            if raw.len() <= limit { .Some(raw) } else { .None }
+        },
+    }
+}
+
+/// What a `Do` operand names, in the first of the resources binding it.
+pub enum XObjectDrawn {
+    Image,
+    Form(pdf.ObjId),
+}
+
+pub fn resolve_xobject(mut d: PdfDoc, resources: Vec<pdf.ObjId>, name: [u8]) -> Option<XObjectDrawn> {
+    for si in 0..resources.len() {
+        let scope = resources[si]
+        let .Some(x0) = det_dict_get_bytes(mut d, scope, b"XObject") else { continue }
+        let xrid = pdf.resolve_obj(d.data, mut d.doc, x0) ?? x0
+        if !(pdf.arena_get(d.doc.arena, xrid) is .Dict { .. }) { continue }
+        let .Some(entry) = det_dict_get_bytes(mut d, xrid, name) else { continue }
+        if !(pdf.arena_get(d.doc.arena, entry) is .Ref { .. }) { return .None }
+        let id = pdf.resolve_obj(d.data, mut d.doc, entry) ?? entry
+        let .Stream { dict, .. } = pdf.arena_get(d.doc.arena, id) else { return .None }
+        let .Some(st0) = det_dict_get_bytes(mut d, dict, b"Subtype") else { return .None }
+        let st_rid = pdf.resolve_obj(d.data, mut d.doc, st0) ?? st0
+        let .Name(stsp) = pdf.arena_get(d.doc.arena, st_rid) else { return .None }
+        let subtype = det_span_bytes(mut d, stsp)
+        if det_bytes_eq(subtype, b"Image") { return .Some(.Image) }
+        if det_bytes_eq(subtype, b"Form") { return .Some(.Form(id)) }
+        return .None
+    }
+    .None
+}
+
+/// A stream's `/Resources`, inline or by reference.
+pub fn stream_resources(mut d: PdfDoc, stream_id: pdf.ObjId) -> Option<pdf.ObjId> {
+    let rid = pdf.resolve_obj(d.data, mut d.doc, stream_id) ?? stream_id
+    let .Stream { dict, .. } = pdf.arena_get(d.doc.arena, rid) else { return .None }
+    let .Some(r0) = det_dict_get_bytes(mut d, dict, b"Resources") else { return .None }
+    let rrid = pdf.resolve_obj(d.data, mut d.doc, r0) ?? r0
+    if pdf.arena_get(d.doc.arena, rrid) is .Dict { .. } { return .Some(rrid) }
+    .None
+}
+
+/// The pattern `name` names, in the first of `resources` binding it: a
+/// stream for a tiling pattern, a dictionary for a shading pattern.
+pub fn resolve_pattern(mut d: PdfDoc, resources: Vec<pdf.ObjId>, name: [u8]) -> Option<(pdf.ObjId, pdf.ObjId)> {
+    for si in 0..resources.len() {
+        let scope = resources[si]
+        let .Some(p0) = det_dict_get_bytes(mut d, scope, b"Pattern") else { continue }
+        let prid = pdf.resolve_obj(d.data, mut d.doc, p0) ?? p0
+        if !(pdf.arena_get(d.doc.arena, prid) is .Dict { .. }) { continue }
+        let .Some(entry) = det_dict_get_bytes(mut d, prid, name) else { continue }
+        if !(pdf.arena_get(d.doc.arena, entry) is .Ref { .. }) { return .None }
+        let id = pdf.resolve_obj(d.data, mut d.doc, entry) ?? entry
+        if pdf.arena_get(d.doc.arena, id) is .Null { return .None }
+        return .Some((id, id))
+    }
+    .None
+}
+
+/// A pattern's `/PatternType`: 1 for tiling, 2 for shading.
+pub fn pattern_type(mut d: PdfDoc, dict_id: pdf.ObjId) -> Option<i64> {
+    let .Some(pt0) = det_dict_get_bytes(mut d, dict_id, b"PatternType") else { return .None }
+    det_obj_i64(mut d, pt0)
+}
+
+/// The first `n` numbers of `dict`'s `key` — a form's `/Matrix` or `/BBox` —
+/// the array and its numbers direct or by reference. An array with more
+/// entries is read by its first `n`; one with fewer, or with something other
+/// than a number among the first `n`, gives nothing.
+pub fn numbers_of(mut d: PdfDoc, dict_id: pdf.ObjId, key: [u8], n: u64) -> Option<Vec<f64>> {
+    let .Some(arr0) = det_dict_get_bytes(mut d, dict_id, key) else { return .None }
+    let rid = pdf.resolve_obj(d.data, mut d.doc, arr0) ?? arr0
+    let .Array { start, len } = pdf.arena_get(d.doc.arena, rid) else { return .None }
+    if len.to_u64() < n { return .None }
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let item = d.doc.arena.items[start.to_u64() + i]
+        let .Some(v) = det_coordinate(mut d, item) else { return .None }
+        out.push(v)
+    }
+    .Some(out)
+}
+
+/// The resource dictionaries a page's names resolve in, most specific first:
+/// its own `/Resources`, then those it inherits from its ancestors.
+pub fn page_resource_chain(mut d: PdfDoc, page: pdf.PageInfo) -> Vec<pdf.ObjId> {
+    let out: Vec<pdf.ObjId> = []
+    let pid_res: Result<pdf.ObjId, pdf.Error> = try { .Ok(pdf.get_obj(d.data, mut d.doc, page.obj_num)?) } catch { _ => .Err(.ObjectNotFound { obj_num: page.obj_num.to_u64() }) }
+    let .Ok(pid) = pid_res else { return out }
+    let cur = pid
+    for _ in 0..64u64 {
+        if !(pdf.arena_get(d.doc.arena, cur) is .Dict { .. }) { break }
+        if det_dict_get_bytes(mut d, cur, b"Resources") is .Some(r0) {
+            let rid = pdf.resolve_obj(d.data, mut d.doc, r0) ?? r0
+            if pdf.arena_get(d.doc.arena, rid) is .Dict { .. } {
+                out.push(rid)
+            }
+        }
+        let .Some(parent0) = det_dict_get_bytes(mut d, cur, b"Parent") else { break }
+        if !(pdf.arena_get(d.doc.arena, parent0) is .Ref { .. }) { break }
+        let next = pdf.resolve_obj(d.data, mut d.doc, parent0) ?? parent0
+        if next == cur { break }
+        cur = next
+    }
+    out
+}
+
+/// Look up a single font name in a resource dictionary, returning its
+/// indirect ObjectId if present.
+pub fn lookup_font_id(mut d: PdfDoc, resources: pdf.ObjId, font_name: [u8]) -> Option<pdf.ObjId> {
+    let .Some(f0) = det_dict_get_bytes(mut d, resources, b"Font") else { return .None }
+    let frid = pdf.resolve_obj(d.data, mut d.doc, f0) ?? f0
+    if !(pdf.arena_get(d.doc.arena, frid) is .Dict { .. }) { return .None }
+    let .Some(entry) = det_dict_get_bytes(mut d, frid, font_name) else { return .None }
+    if !(pdf.arena_get(d.doc.arena, entry) is .Ref { .. }) { return .None }
+    let id = pdf.resolve_obj(d.data, mut d.doc, entry) ?? entry
+    .Some(id)
+}
+
+/// Resolve font names (collected from a content stream) to ObjectIds using
+/// the given resource dictionary.
+pub fn resolve_font_names_to_ids(
+    mut d: PdfDoc,
+    resources: pdf.ObjId,
+    font_names: Vec<Vec<u8>>,
+    mut used_font_ids: Vec<pdf.ObjId>,
+) {
+    let .Some(f0) = det_dict_get_bytes(mut d, resources, b"Font") else { return }
+    let frid = pdf.resolve_obj(d.data, mut d.doc, f0) ?? f0
+    if !(pdf.arena_get(d.doc.arena, frid) is .Dict { .. }) { return }
+    for ni in 0..font_names.len() {
+        if lookup_font_id(mut d, resources, font_names[ni].view_of()) is .Some(id) {
+            if !vec_has_objid(used_font_ids, id) { used_font_ids.push(id) }
+        }
+    }
+}
+
+pub fn vec_has_objid(v: Vec<pdf.ObjId>, id: pdf.ObjId) -> bool {
+    for i in 0..v.len() {
+        if v[i] == id { return true }
+    }
+    false
+}
+
+/// Extracted font information from a Resource dictionary entry.
+pub struct DetFontInfo {
+    pub subtype: Option<Vec<u8>>
+    pub encoding: Option<Vec<u8>>
+    pub has_tounicode: bool
+    pub decodable_cmap: bool,
+    pub dict: pdf.ObjId
+}
+
+priv fn det_font_decodable_cmap(
+    mut d: PdfDoc,
+    id: pdf.ObjId,
+    mut font_cache: Vec<(pdf.ObjId, FontInfo)>,
+) -> bool {
+    for i in 0..font_cache.len() {
+        if font_cache[i].0 == id {
+            return font_cache[i].1.to_unicode is .Some(_)
+        }
+    }
+    let fi = parse_font(mut d, "", id)
+    let decodable = fi.to_unicode is .Some(_)
+    font_cache.push((id, fi))
+    decodable
+}
+
+/// Collect font entries from a Resources/Font dictionary into the font map.
+pub fn collect_fonts_from_resource_dict(
+    mut d: PdfDoc,
+    resources: pdf.ObjId,
+    mut font_map: Vec<(pdf.ObjId, DetFontInfo)>,
+    mut font_cache: Vec<(pdf.ObjId, FontInfo)>,
+) {
+    let .Some(f0) = det_dict_get_bytes(mut d, resources, b"Font") else { return }
+    let frid = pdf.resolve_obj(d.data, mut d.doc, f0) ?? f0
+    let .Dict { start, len } = pdf.arena_get(d.doc.arena, frid) else { return }
+    let entries: Vec<pdf.DictEntry> = Vec.with_capacity(len.to_u64())
+    {
+        let view = d.doc.arena.entries.view_of()
+        for i in 0..len.to_u64() { entries.push(view[start.to_u64() + i]) }
+    }
+    for i in 0..entries.len() {
+        let val = entries[i].val
+        if !(pdf.arena_get(d.doc.arena, val) is .Ref { .. }) { continue }
+        let font_obj_id = pdf.resolve_obj(d.data, mut d.doc, val) ?? val
+        if det_font_map_has(font_map, font_obj_id) { continue }
+        if !(pdf.arena_get(d.doc.arena, font_obj_id) is .Dict { .. }) { continue }
+        let subtype: Option<Vec<u8>> = if det_dict_get_bytes(mut d, font_obj_id, b"Subtype") is .Some(s) {
+            det_obj_name_bytes(mut d, s)
+        } else {
+            .None
+        }
+        let encoding: Option<Vec<u8>> = if det_dict_get_bytes(mut d, font_obj_id, b"Encoding") is .Some(e) {
+            det_obj_name_bytes(mut d, e)
+        } else {
+            .None
+        }
+        let has_tounicode = det_dict_get_bytes(mut d, font_obj_id, b"ToUnicode") is .Some(_)
+        let decodable_cmap = det_font_decodable_cmap(mut d, font_obj_id, mut font_cache)
+        font_map.push((font_obj_id, DetFontInfo { subtype, encoding, has_tounicode, decodable_cmap, dict: font_obj_id }))
+    }
+}
+
+pub fn det_font_map_has(font_map: Vec<(pdf.ObjId, DetFontInfo)>, id: pdf.ObjId) -> bool {
+    for i in 0..font_map.len() {
+        if font_map[i].0 == id { return true }
+    }
+    false
+}
+
+pub fn det_font_map_get(font_map: Vec<(pdf.ObjId, DetFontInfo)>, id: pdf.ObjId) -> Option<DetFontInfo> {
+    for i in 0..font_map.len() {
+        if font_map[i].0 == id { return .Some(font_map[i].1.clone()) }
+    }
+    .None
+}
