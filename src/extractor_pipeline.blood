@@ -672,38 +672,6 @@ priv fn pipeline_read_file_bytes(path: str) -> Result<Vec<u8>, PdfError> needs {
     let res: Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(path)?) } catch { e => .Err(e) }
     match res {
         .Ok(b) => .Ok(b),
-        .Err(_) => .Err(.Io { message: "failed to read file" }),
+        .Err(e) => .Err(.Io { message: io_error_message(path, e) }),
     }
-}
-
-/// Extract text from a PDF file as a plain string.
-pub fn extract_text(path: str) -> Result<str, PdfError> needs { std.sys.Fs } {
-    let bytes = pipeline_read_file_bytes(path)?
-    extract_text_mem(bytes)
-}
-
-/// Extract text from a PDF memory buffer as a plain string.
-pub fn extract_text_mem(buffer: [u8]) -> Result<str, PdfError> {
-    validate_pdf_bytes(buffer)?
-    let loaded: Result<PdfDoc, PdfError> = load_pdf_mem(buffer)
-    match loaded {
-        .Err(e) => .Err(e),
-        .Ok(doc) => extract_text_from_doc(mut doc),
-    }
-}
-
-/// Extract text from a loaded document as a plain string.
-pub fn extract_text_from_doc(mut d: PdfDoc) -> Result<str, PdfError> {
-    let ex = extract_positioned_text_from_doc(mut d, .None)
-    let out = ""
-    let last_page: u32 = 0u32
-    for i in 0..ex.items.len() {
-        if !(ex.items[i].item_type is .Text) { continue }
-        if ex.items[i].page != last_page {
-            if out.len() > 0 { out.push("\n") }
-            last_page = ex.items[i].page
-        }
-        out.push(ex.items[i].text)
-    }
-    .Ok(out)
 }
