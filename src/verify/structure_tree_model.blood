@@ -1,0 +1,366 @@
+namespace pdf_inspector.verify.structure_tree_model
+
+/// Abstract structure-tree traversal budget: charge nodes and work against
+/// the real `StructWalk` limits, mark truncation, and report exhaustion.
+@derive(Eq, Ord, Hash, Copy)
+pub struct StructWalkState {
+    pub budget: u8
+    pub work: u8
+    pub nodes: u8
+    pub work_spent: u8
+    pub truncated: bool
+    pub stalled: bool
+    pub exhausted: bool
+    pub last_op: u8
+    pub last_ok: bool
+    pub last_n: u8
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum StructWalkAct {
+    Charge
+    ChargeN { n: u8 }
+    SpendWork
+    NoteSkipped
+    Exhausted
+}
+
+/// `bug` 0 honest; 1 charge overdraws at zero budget; 2 charge_n overdraws
+/// past the budget; 3 a failed charge_n stalls without truncating; 4
+/// spend_work overdraws at zero work; 5 exhausted ignores a stall; 6
+/// note_skipped leaves the walk untruncated.
+@derive(Copy)
+pub struct StructWalkModel {
+    pub bug: u8,
+}
+
+priv fn initial_state() -> StructWalkState {
+    StructWalkState {
+        budget: 4u8, work: 4u8, nodes: 0u8, work_spent: 0u8,
+        truncated: false, stalled: false, exhausted: false,
+        last_op: 0u8, last_ok: false, last_n: 0u8,
+    }
+}
+
+priv fn action_name(a: StructWalkAct) -> str {
+    match a {
+        StructWalkAct.Charge => "charge",
+        StructWalkAct.ChargeN { n } => "charge-n ${n}",
+        StructWalkAct.SpendWork => "spend-work",
+        StructWalkAct.NoteSkipped => "note-skipped",
+        StructWalkAct.Exhausted => "exhausted",
+    }
+}
+
+impl verify.Named<StructWalkAct> for StructWalkModel {
+    fn action_name(_m: Self, a: StructWalkAct) -> str { action_name(a) }
+}
+
+priv fn model_step(m: StructWalkModel, s: StructWalkState, a: StructWalkAct) -> Option<StructWalkState> {
+    match a {
+        StructWalkAct.Charge => {
+            let out = s
+            out.last_op = 1u8
+            out.last_n = 0u8
+            if m.bug == 1u8 && s.budget == 0u8 {
+                out.nodes = s.nodes + 1u8
+                out.last_ok = true
+                return .Some(out)
+            }
+            if s.budget == 0u8 {
+                out.truncated = true
+                out.last_ok = false
+            } else {
+                out.budget = s.budget - 1u8
+                out.nodes = s.nodes + 1u8
+                out.last_ok = true
+            }
+            .Some(out)
+        },
+        StructWalkAct.ChargeN { n } => {
+            if n < 1u8 || n > 2u8 { return .None }
+            let out = s
+            out.last_op = 2u8
+            out.last_n = n
+            if m.bug == 2u8 && s.budget < n {
+                out.nodes = s.nodes + n
+                out.last_ok = true
+                return .Some(out)
+            }
+            if s.budget < n {
+                out.truncated = true
+                out.stalled = true
+                out.last_ok = false
+            } else {
+                out.budget = s.budget - n
+                out.nodes = s.nodes + n
+                out.last_ok = true
+            }
+            if m.bug == 3u8 && s.budget < n {
+                out.truncated = false
+            }
+            .Some(out)
+        },
+        StructWalkAct.SpendWork => {
+            let out = s
+            out.last_op = 3u8
+            out.last_n = 0u8
+            if m.bug == 4u8 && s.work == 0u8 {
+                out.work_spent = s.work_spent + 1u8
+                out.last_ok = true
+                return .Some(out)
+            }
+            if s.work == 0u8 {
+                out.truncated = true
+                out.last_ok = false
+            } else {
+                out.work = s.work - 1u8
+                out.work_spent = s.work_spent + 1u8
+                out.last_ok = true
+            }
+            .Some(out)
+        },
+        StructWalkAct.NoteSkipped => {
+            let out = s
+            out.last_op = 4u8
+            out.last_n = 0u8
+            out.last_ok = true
+            if m.bug != 6u8 { out.truncated = true }
+            .Some(out)
+        },
+        StructWalkAct.Exhausted => {
+            let out = s
+            out.last_op = 5u8
+            out.last_n = 0u8
+            let ex = if m.bug == 5u8 { s.budget == 0u8 } else { s.budget == 0u8 || s.stalled }
+            if ex { out.truncated = true }
+            out.exhausted = ex
+            out.last_ok = ex
+            .Some(out)
+        },
+    }
+}
+
+priv fn model_check(s: StructWalkState, mut broken: Vec<verify.FailureId>) {
+    if s.nodes + s.budget != 4u8 {
+        broken.push(verify.FailureId.invariant("node-conservation", verify.FailureKind.Custom("bad-node-budget")))
+    }
+    if s.work_spent + s.work != 4u8 {
+        broken.push(verify.FailureId.invariant("work-conservation", verify.FailureKind.Custom("bad-work-budget")))
+    }
+    if s.budget > 4u8 || s.work > 4u8 || s.nodes > 4u8 || s.work_spent > 4u8 {
+        broken.push(verify.FailureId.invariant("range", verify.FailureKind.Custom("bad-range")))
+    }
+    if s.stalled && !s.truncated {
+        broken.push(verify.FailureId.invariant("stalled-truncated", verify.FailureKind.Custom("stalled-not-truncated")))
+    }
+    if s.last_op == 1u8 {
+        if s.last_ok {
+            if s.budget > 3u8 || s.nodes < 1u8 {
+                broken.push(verify.FailureId.invariant("charge-result", verify.FailureKind.Custom("bad-charge")))
+            }
+        } else if s.budget != 0u8 || !s.truncated {
+            broken.push(verify.FailureId.invariant("charge-result", verify.FailureKind.Custom("bad-charge")))
+        }
+    }
+    if s.last_op == 2u8 {
+        if s.last_ok {
+            if s.budget + s.last_n > 4u8 || s.nodes < s.last_n {
+                broken.push(verify.FailureId.invariant("charge-n-result", verify.FailureKind.Custom("bad-charge-n")))
+            }
+        } else if s.budget >= s.last_n || !s.stalled || !s.truncated {
+            broken.push(verify.FailureId.invariant("charge-n-result", verify.FailureKind.Custom("bad-charge-n")))
+        }
+    }
+    if s.last_op == 3u8 {
+        if s.last_ok {
+            if s.work > 3u8 || s.work_spent < 1u8 {
+                broken.push(verify.FailureId.invariant("spend-work-result", verify.FailureKind.Custom("bad-spend-work")))
+            }
+        } else if s.work != 0u8 || !s.truncated {
+            broken.push(verify.FailureId.invariant("spend-work-result", verify.FailureKind.Custom("bad-spend-work")))
+        }
+    }
+    if s.last_op == 4u8 && !s.truncated {
+        broken.push(verify.FailureId.invariant("note-skipped", verify.FailureKind.Custom("skipped-not-truncated")))
+    }
+    if s.last_op == 5u8 {
+        let want = s.budget == 0u8 || s.stalled
+        if s.exhausted != want {
+            broken.push(verify.FailureId.invariant("exhausted-result", verify.FailureKind.Custom("bad-exhausted")))
+        }
+        if s.exhausted && !s.truncated {
+            broken.push(verify.FailureId.invariant("exhausted-result", verify.FailureKind.Custom("bad-exhausted")))
+        }
+    }
+}
+
+impl verify.Model<StructWalkState, StructWalkAct> for StructWalkModel {
+    fn init(_m: Self, mut out: Vec<StructWalkState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(_m: Self, _s: StructWalkState, mut out: Vec<StructWalkAct>) {
+        out.push(StructWalkAct.Charge)
+        out.push(StructWalkAct.ChargeN { n: 1u8 })
+        out.push(StructWalkAct.ChargeN { n: 2u8 })
+        out.push(StructWalkAct.SpendWork)
+        out.push(StructWalkAct.NoteSkipped)
+        out.push(StructWalkAct.Exhausted)
+    }
+
+    fn step(m: Self, s: StructWalkState, a: StructWalkAct) -> Option<StructWalkState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: StructWalkState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conformance SUT over the real StructWalk budget/work methods
+// ---------------------------------------------------------------------------
+
+pub struct StructWalkSut {
+    pub w: pdf_inspector.StructWalk,
+    pub last_op: u8,
+    pub last_ok: bool,
+    pub last_n: u8,
+    pub last_exhausted: bool,
+}
+
+priv fn new_sut() -> StructWalkSut {
+    let w = pdf_inspector.StructWalk.new()
+    w.budget = 4u64
+    w.work = 4u64
+    StructWalkSut { w, last_op: 0u8, last_ok: false, last_n: 0u8, last_exhausted: false }
+}
+
+impl verify.Sut<StructWalkState, StructWalkAct> for StructWalkSut {
+    fn reset(mut sut: Self) {
+        sut.w = pdf_inspector.StructWalk.new()
+        sut.w.budget = 4u64
+        sut.w.work = 4u64
+        sut.last_op = 0u8
+        sut.last_ok = false
+        sut.last_n = 0u8
+        sut.last_exhausted = false
+    }
+
+    fn apply(mut sut: Self, a: StructWalkAct) fails { verify.Refused } {
+        match a {
+            StructWalkAct.Charge => {
+                sut.last_op = 1u8
+                sut.last_n = 0u8
+                sut.last_ok = sut.w.charge()
+            },
+            StructWalkAct.ChargeN { n } => {
+                if n < 1u8 || n > 2u8 { fail verify.Refused {} }
+                sut.last_op = 2u8
+                sut.last_n = n
+                sut.last_ok = sut.w.charge_n(n.to_u64())
+            },
+            StructWalkAct.SpendWork => {
+                sut.last_op = 3u8
+                sut.last_n = 0u8
+                sut.last_ok = sut.w.spend_work()
+            },
+            StructWalkAct.NoteSkipped => {
+                sut.last_op = 4u8
+                sut.last_n = 0u8
+                sut.w.note_skipped()
+                sut.last_ok = true
+            },
+            StructWalkAct.Exhausted => {
+                sut.last_op = 5u8
+                sut.last_n = 0u8
+                sut.last_exhausted = sut.w.exhausted()
+                sut.last_ok = sut.last_exhausted
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> StructWalkState {
+        let budget = sut.w.budget.to_u8()
+        let work = sut.w.work.to_u8()
+        StructWalkState {
+            budget, work, nodes: 4u8 - budget, work_spent: 4u8 - work,
+            truncated: sut.w.truncated, stalled: sut.w.stalled,
+            exhausted: sut.last_exhausted, last_op: sut.last_op,
+            last_ok: sut.last_ok, last_n: sut.last_n,
+        }
+    }
+}
+
+/// Deliberately broken SUT over the real StructWalk: `bug` 1 reports a
+/// refused charge as accepted, 2 reports a refused charge_n as not stalled,
+/// 3 inverts the exhausted result.
+pub struct BrokenStructWalkSut {
+    pub w: pdf_inspector.StructWalk,
+    pub last_op: u8,
+    pub last_ok: bool,
+    pub last_n: u8,
+    pub last_exhausted: bool,
+    pub bug: u8,
+}
+
+impl verify.Sut<StructWalkState, StructWalkAct> for BrokenStructWalkSut {
+    fn reset(mut sut: Self) {
+        sut.w = pdf_inspector.StructWalk.new()
+        sut.w.budget = 4u64
+        sut.w.work = 4u64
+        sut.last_op = 0u8
+        sut.last_ok = false
+        sut.last_n = 0u8
+        sut.last_exhausted = false
+    }
+
+    fn apply(mut sut: Self, a: StructWalkAct) fails { verify.Refused } {
+        match a {
+            StructWalkAct.Charge => {
+                sut.last_op = 1u8
+                sut.last_n = 0u8
+                let ok = sut.w.charge()
+                sut.last_ok = if sut.bug == 1u8 { true } else { ok }
+            },
+            StructWalkAct.ChargeN { n } => {
+                if n < 1u8 || n > 2u8 { fail verify.Refused {} }
+                sut.last_op = 2u8
+                sut.last_n = n
+                let ok = sut.w.charge_n(n.to_u64())
+                sut.last_ok = ok
+                if sut.bug == 2u8 && !ok { sut.w.stalled = false }
+            },
+            StructWalkAct.SpendWork => {
+                sut.last_op = 3u8
+                sut.last_n = 0u8
+                sut.last_ok = sut.w.spend_work()
+            },
+            StructWalkAct.NoteSkipped => {
+                sut.last_op = 4u8
+                sut.last_n = 0u8
+                sut.w.note_skipped()
+                sut.last_ok = true
+            },
+            StructWalkAct.Exhausted => {
+                sut.last_op = 5u8
+                sut.last_n = 0u8
+                let ex = sut.w.exhausted()
+                sut.last_exhausted = if sut.bug == 3u8 { !ex } else { ex }
+                sut.last_ok = sut.last_exhausted
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> StructWalkState {
+        let budget = sut.w.budget.to_u8()
+        let work = sut.w.work.to_u8()
+        StructWalkState {
+            budget, work, nodes: 4u8 - budget, work_spent: 4u8 - work,
+            truncated: sut.w.truncated, stalled: sut.w.stalled,
+            exhausted: sut.last_exhausted, last_op: sut.last_op,
+            last_ok: sut.last_ok, last_n: sut.last_n,
+        }
+    }
+}

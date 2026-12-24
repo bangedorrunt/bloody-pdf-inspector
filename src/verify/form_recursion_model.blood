@@ -1,0 +1,401 @@
+namespace pdf_inspector.verify.form_recursion_model
+
+/// Abstract Form XObject recursion walk: descend into fresh forms up to the
+/// depth cap, stop on a repeated form (cycle), and finish the walk.
+@derive(Eq, Ord, Hash, Copy)
+pub struct FormState {
+    pub phase: u8
+    pub depth: u8
+    pub entered: u8
+    pub cycle_blocked: bool
+    pub depth_blocked: bool
+    pub last_action: u8
+    pub last_blocked: u8
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum FormAct {
+    DescendFresh
+    DescendCycle
+    Finish
+}
+
+/// `bug` 0 honest; 1 ignores the depth cap; 2 enters a repeated form;
+/// 3 loses the cycle flag; 4 loses the depth flag; 5 finish drops the
+/// entered count.
+@derive(Copy)
+pub struct FormModel {
+    pub bug: u8,
+}
+
+priv fn initial_state() -> FormState {
+    FormState {
+        phase: 0u8, depth: 0u8, entered: 0u8,
+        cycle_blocked: false, depth_blocked: false,
+        last_action: 0u8, last_blocked: 0u8,
+    }
+}
+
+priv fn action_name(a: FormAct) -> str {
+    match a {
+        FormAct.DescendFresh => "descend-fresh",
+        FormAct.DescendCycle => "descend-cycle",
+        FormAct.Finish => "finish",
+    }
+}
+
+impl verify.Named<FormAct> for FormModel {
+    fn action_name(_m: Self, a: FormAct) -> str { action_name(a) }
+}
+
+priv fn model_step(m: FormModel, s: FormState, a: FormAct) -> Option<FormState> {
+    match a {
+        FormAct.DescendFresh => {
+            if s.phase != 0u8 || s.cycle_blocked { return .None }
+            let out = s
+            out.last_action = 1u8
+            if m.bug == 1u8 {
+                out.depth = s.depth + 1u8
+                out.entered = s.entered + 1u8
+                out.last_blocked = 0u8
+                return .Some(out)
+            }
+            if s.depth >= 8u8 {
+                out.depth_blocked = if m.bug == 4u8 { false } else { true }
+                out.last_blocked = 2u8
+                return .Some(out)
+            }
+            out.depth = s.depth + 1u8
+            out.entered = s.entered + 1u8
+            out.last_blocked = 0u8
+            .Some(out)
+        },
+        FormAct.DescendCycle => {
+            if s.phase != 0u8 || s.cycle_blocked || s.depth == 0u8 || s.depth_blocked { return .None }
+            let out = s
+            out.last_action = 2u8
+            if m.bug == 2u8 {
+                out.depth = s.depth + 1u8
+                out.entered = s.entered + 1u8
+                out.last_blocked = 0u8
+                return .Some(out)
+            }
+            out.cycle_blocked = true
+            out.last_blocked = if m.bug == 3u8 { 0u8 } else { 1u8 }
+            .Some(out)
+        },
+        FormAct.Finish => {
+            if s.phase != 0u8 { return .None }
+            let out = s
+            out.phase = 1u8
+            out.last_action = 3u8
+            out.last_blocked = 0u8
+            if m.bug == 5u8 { out.entered = 0u8 }
+            .Some(out)
+        },
+    }
+}
+
+priv fn model_check(s: FormState, mut broken: Vec<verify.FailureId>) {
+    if s.phase > 1u8 {
+        broken.push(verify.FailureId.invariant("phase-range", verify.FailureKind.Custom("bad-phase")))
+    }
+    if s.depth > 8u8 || s.entered > 8u8 {
+        broken.push(verify.FailureId.invariant("depth-range", verify.FailureKind.Custom("bad-depth")))
+    }
+    if s.entered != s.depth {
+        broken.push(verify.FailureId.invariant("entered-matches-depth", verify.FailureKind.Custom("bad-entered")))
+    }
+    if s.cycle_blocked && s.depth == 0u8 {
+        broken.push(verify.FailureId.invariant("cycle-needs-depth", verify.FailureKind.Custom("bad-cycle")))
+    }
+    if s.depth_blocked && s.depth != 8u8 {
+        broken.push(verify.FailureId.invariant("depth-flag", verify.FailureKind.Custom("bad-depth-flag")))
+    }
+    if s.last_action == 2u8 && s.last_blocked == 0u8 {
+        broken.push(verify.FailureId.invariant("cycle-entered", verify.FailureKind.Custom("cycle-entered")))
+    }
+    if s.last_blocked == 1u8 && !s.cycle_blocked {
+        broken.push(verify.FailureId.invariant("cycle-flag", verify.FailureKind.Custom("cycle-flag")))
+    }
+    if s.last_blocked == 2u8 {
+        if s.depth != 8u8 {
+            broken.push(verify.FailureId.invariant("depth-cap", verify.FailureKind.Custom("bad-depth-cap")))
+        }
+        if !s.depth_blocked {
+            broken.push(verify.FailureId.invariant("depth-flag", verify.FailureKind.Custom("bad-depth-flag")))
+        }
+    }
+    if s.last_action == 3u8 && s.phase != 1u8 {
+        broken.push(verify.FailureId.invariant("finish-phase", verify.FailureKind.Custom("bad-finish")))
+    }
+}
+
+impl verify.Model<FormState, FormAct> for FormModel {
+    fn init(_m: Self, mut out: Vec<FormState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(_m: Self, s: FormState, mut out: Vec<FormAct>) {
+        if s.phase == 0u8 {
+            if !s.cycle_blocked {
+                out.push(FormAct.DescendFresh)
+                if s.depth > 0u8 && !s.depth_blocked { out.push(FormAct.DescendCycle) }
+            }
+            out.push(FormAct.Finish)
+        }
+    }
+
+    fn step(m: Self, s: FormState, a: FormAct) -> Option<FormState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: FormState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conformance SUT over real Form XObject recursion in analyze_page
+// ---------------------------------------------------------------------------
+
+pub struct FormSut {
+    pub phase: u8
+    pub fresh_count: u8,
+    pub cycle_built: bool,
+    pub depth: u8,
+    pub entered: u8,
+    pub cycle_blocked: bool,
+    pub depth_blocked: bool,
+    pub last_action: u8,
+    pub last_blocked: u8,
+}
+
+priv fn new_sut() -> FormSut {
+    FormSut {
+        phase: 0u8, fresh_count: 0u8, cycle_built: false,
+        depth: 0u8, entered: 0u8, cycle_blocked: false, depth_blocked: false,
+        last_action: 0u8, last_blocked: 0u8,
+    }
+}
+
+priv fn form_pad10(n: u64) -> str {
+    let s = ""
+    std.text.push_u64_pad_start(mut s, n, 10, std.text.Char(48))
+    s
+}
+
+priv fn form_assemble(objects: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let offsets: Vec<u64> = []
+    for i in 0..objects.len() {
+        offsets.push(out.len())
+        out.push_u64(i + 1)
+        out.push_str(" 0 obj\n")
+        out.push_str(objects[i])
+        out.push_str("\nendobj\n")
+    }
+    let xref = out.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(objects.len() + 1)
+    out.push_str("\n0000000000 65535 f \n")
+    for i in 0..offsets.len() {
+        out.push_str(form_pad10(offsets[i]))
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(objects.len() + 1)
+    out.push_str(" /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
+}
+
+priv fn form_build_pdf(fresh_count: u8, cycle_built: bool) -> Vec<u8> {
+    let objects: Vec<str> = []
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objects.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    let content_id = 5u64 + fresh_count.to_u64()
+    let resources = if fresh_count > 0u8 {
+        "<< /Font << /F1 4 0 R >> /XObject << /Fm0 5 0 R >> >>"
+    } else {
+        "<< /Font << /F1 4 0 R >> >>"
+    }
+    objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources ${resources} /Contents ${content_id} 0 R >>")
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    for i in 0..fresh_count {
+        let body = "BT /F1 12 Tf 72 700 Td (F${i}) Tj ET"
+        let xobj_entry = if i + 1u8 < fresh_count {
+            "/FmNext ${5u64 + i.to_u64() + 1u64} 0 R"
+        } else if cycle_built {
+            "/Fm0 5 0 R"
+        } else {
+            ""
+        }
+        let xobj_op = if i + 1u8 < fresh_count {
+            "/FmNext Do"
+        } else if cycle_built {
+            "/Fm0 Do"
+        } else {
+            ""
+        }
+        let content = if xobj_op.len() > 0u64 { "${body} ${xobj_op}" } else { body }
+        let form_res = if xobj_entry.len() > 0u64 {
+            "<< /Font << /F1 4 0 R >> /XObject << ${xobj_entry} >> >>"
+        } else {
+            "<< /Font << /F1 4 0 R >> >>"
+        }
+        objects.push("<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources ${form_res} /Length ${content.len()} >>\nstream\n${content}\nendstream")
+    }
+    let page_content = if fresh_count > 0u8 { "/Fm0 Do" } else { "" }
+    objects.push("<< /Length ${page_content.len()} >>\nstream\n${page_content}\nendstream")
+    form_assemble(objects)
+}
+
+priv fn form_observe_real(fresh_count: u8, cycle_built: bool) -> (u8, bool, bool) {
+    let pdf = form_build_pdf(fresh_count, cycle_built)
+    let loaded = pdf_inspector.load_pdf_mem(pdf)
+    match loaded {
+        .Ok(d) => {
+            let doc = d
+            let a = pdf_inspector.analyze_page(mut doc, doc.pages[0])
+            let entered = a.text_operator_count.to_u8()
+            let cycle_blocked = cycle_built && entered == fresh_count
+            let depth_blocked = fresh_count > 8u8 && entered == 8u8
+            (entered, cycle_blocked, depth_blocked)
+        },
+        .Err(_) => (0u8, false, false),
+    }
+}
+
+impl verify.Sut<FormState, FormAct> for FormSut {
+    fn reset(mut sut: Self) {
+        sut.phase = 0u8
+        sut.fresh_count = 0u8
+        sut.cycle_built = false
+        sut.depth = 0u8
+        sut.entered = 0u8
+        sut.cycle_blocked = false
+        sut.depth_blocked = false
+        sut.last_action = 0u8
+        sut.last_blocked = 0u8
+    }
+
+    fn apply(mut sut: Self, a: FormAct) fails { verify.Refused } {
+        match a {
+            FormAct.DescendFresh => {
+                if sut.phase != 0u8 || sut.cycle_blocked { fail verify.Refused {} }
+                sut.fresh_count += 1u8
+                sut.last_action = 1u8
+            },
+            FormAct.DescendCycle => {
+                if sut.phase != 0u8 || sut.cycle_blocked || sut.fresh_count == 0u8 || sut.depth_blocked { fail verify.Refused {} }
+                sut.cycle_built = true
+                sut.last_action = 2u8
+            },
+            FormAct.Finish => {
+                if sut.phase != 0u8 { fail verify.Refused {} }
+                sut.phase = 1u8
+                sut.last_action = 3u8
+            },
+        }
+        let (entered, cycle_blocked, depth_blocked) = form_observe_real(sut.fresh_count, sut.cycle_built)
+        sut.entered = entered
+        sut.depth = entered
+        sut.cycle_blocked = cycle_blocked
+        sut.depth_blocked = depth_blocked
+        sut.last_blocked = if sut.last_action == 1u8 && sut.fresh_count > 8u8 && entered == 8u8 {
+            2u8
+        } else if sut.last_action == 2u8 && sut.cycle_built && entered == sut.fresh_count {
+            1u8
+        } else {
+            0u8
+        }
+    }
+
+    fn observe(sut: Self) -> FormState {
+        FormState {
+            phase: sut.phase, depth: sut.depth, entered: sut.entered,
+            cycle_blocked: sut.cycle_blocked, depth_blocked: sut.depth_blocked,
+            last_action: sut.last_action, last_blocked: sut.last_blocked,
+        }
+    }
+}
+
+/// Deliberately broken SUT over the real form recursion: `bug` 1 reports
+/// every fresh form entered past the depth cap, 2 reports a cycle entered,
+/// 3 drops the depth flag, 4 drops the entered count on finish.
+pub struct BrokenFormSut {
+    pub phase: u8
+    pub fresh_count: u8,
+    pub cycle_built: bool,
+    pub depth: u8,
+    pub entered: u8,
+    pub cycle_blocked: bool,
+    pub depth_blocked: bool,
+    pub last_action: u8,
+    pub last_blocked: u8,
+    pub bug: u8,
+}
+
+impl verify.Sut<FormState, FormAct> for BrokenFormSut {
+    fn reset(mut sut: Self) {
+        sut.phase = 0u8
+        sut.fresh_count = 0u8
+        sut.cycle_built = false
+        sut.depth = 0u8
+        sut.entered = 0u8
+        sut.cycle_blocked = false
+        sut.depth_blocked = false
+        sut.last_action = 0u8
+        sut.last_blocked = 0u8
+    }
+
+    fn apply(mut sut: Self, a: FormAct) fails { verify.Refused } {
+        match a {
+            FormAct.DescendFresh => {
+                if sut.phase != 0u8 || sut.cycle_blocked { fail verify.Refused {} }
+                sut.fresh_count += 1u8
+                sut.last_action = 1u8
+            },
+            FormAct.DescendCycle => {
+                if sut.phase != 0u8 || sut.cycle_blocked || sut.fresh_count == 0u8 || sut.depth_blocked { fail verify.Refused {} }
+                sut.cycle_built = true
+                sut.last_action = 2u8
+            },
+            FormAct.Finish => {
+                if sut.phase != 0u8 { fail verify.Refused {} }
+                sut.phase = 1u8
+                sut.last_action = 3u8
+            },
+        }
+        let (entered, cycle_blocked, depth_blocked) = form_observe_real(sut.fresh_count, sut.cycle_built)
+        let e = entered
+        let cb = cycle_blocked
+        let db = depth_blocked
+        if sut.bug == 1u8 && sut.fresh_count > 8u8 { e = sut.fresh_count }
+        if sut.bug == 2u8 && sut.cycle_built { cb = false; e = sut.fresh_count + 1u8 }
+        if sut.bug == 3u8 && sut.fresh_count > 8u8 { db = false }
+        if sut.bug == 4u8 && sut.last_action == 3u8 { e = 0u8 }
+        sut.entered = e
+        sut.depth = e
+        sut.cycle_blocked = cb
+        sut.depth_blocked = db
+        sut.last_blocked = if sut.last_action == 1u8 && sut.fresh_count > 8u8 && entered == 8u8 {
+            2u8
+        } else if sut.last_action == 2u8 && sut.cycle_built && entered == sut.fresh_count {
+            1u8
+        } else {
+            0u8
+        }
+    }
+
+    fn observe(sut: Self) -> FormState {
+        FormState {
+            phase: sut.phase, depth: sut.depth, entered: sut.entered,
+            cycle_blocked: sut.cycle_blocked, depth_blocked: sut.depth_blocked,
+            last_action: sut.last_action, last_blocked: sut.last_blocked,
+        }
+    }
+}

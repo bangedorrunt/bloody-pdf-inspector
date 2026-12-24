@@ -1,0 +1,204 @@
+namespace pdf_inspector
+
+// ---------------------------------------------------------------------------
+// TIFF predictor 2 (bpc 1/2/4/8/16 and partial rows) over synthetic PDFs
+// ---------------------------------------------------------------------------
+
+priv fn rp_pad10(n: u64) -> str {
+    let s = ""
+    std.text.push_u64_pad_start(mut s, n, 10, std.text.Char(48))
+    s
+}
+
+priv fn rp_assemble_stream(stream_dict: str, stream_data: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let offsets: Vec<u64> = []
+    offsets.push(out.len())
+    out.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    offsets.push(out.len())
+    out.push_str("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+    offsets.push(out.len())
+    out.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>\nendobj\n")
+    offsets.push(out.len())
+    out.push_str("4 0 obj\n")
+    out.push_str(stream_dict)
+    out.push_str("\nstream\n")
+    out.push_bytes(stream_data.view_of())
+    out.push_str("\nendstream\nendobj\n")
+    let xref = out.len()
+    out.push_str("xref\n0 5\n0000000000 65535 f \n")
+    for i in 0..offsets.len() {
+        out.push_str(rp_pad10(offsets[i]))
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
+}
+
+priv fn rp_build_pdf(encoded: Vec<u8>, predictor: i64, colors: i64, bpc: i64, columns: i64) -> Vec<u8> {
+    let compressed = std.compress.deflate.deflate_zlib(encoded)
+    let dict = "<< /Filter /FlateDecode /DecodeParms << /Predictor ${predictor} /Colors ${colors} /BitsPerComponent ${bpc} /Columns ${columns} >> /Length ${compressed.len()} >>"
+    rp_assemble_stream(dict, compressed)
+}
+
+priv fn rp_decode(encoded: Vec<u8>, predictor: i64, colors: i64, bpc: i64, columns: i64) -> Vec<u8> {
+    let pdf = rp_build_pdf(encoded, predictor, colors, bpc, columns)
+    let loaded = load_pdf_mem(pdf)
+    match loaded {
+        .Ok(d) => {
+            let doc = d
+            page_content_bytes(mut doc, doc.pages[0])
+        },
+        .Err(_) => [],
+    }
+}
+
+priv fn rp_bytes_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn rp_enc8(raw: Vec<u8>, row_bytes: u64, bpp: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let rows = (raw.len() + row_bytes - 1u64) / row_bytes
+    for r in 0..rows {
+        let base = r * row_bytes
+        let row_len = std.num.min<u64>(row_bytes, raw.len() - base)
+        for c in 0..row_len {
+            let left: u32 = if c >= bpp { raw[base + c - bpp].to_u32() } else { 0u32 }
+            let v = (raw[base + c].to_u32() + 256u32 - left) % 256u32
+            out.push(v.to_u8())
+        }
+    }
+    out
+}
+
+priv fn rp_enc16(raw: Vec<u8>, colors: u64, columns: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let row_bytes = columns * colors * 2u64
+    let rows = (raw.len() + row_bytes - 1u64) / row_bytes
+    for r in 0..rows {
+        let base = r * row_bytes
+        let row_len = std.num.min<u64>(row_bytes, raw.len() - base)
+        let samples = row_len / 2u64
+        for s in 0..samples {
+            let off = base + s * 2u64
+            let raw16: u32 = raw[off].to_u32() * 256u32 + raw[off + 1u64].to_u32()
+            let left16: u32 = 0u32
+            if s >= colors {
+                let loff = base + (s - colors) * 2u64
+                left16 = raw[loff].to_u32() * 256u32 + raw[loff + 1u64].to_u32()
+            }
+            let enc = (raw16 + 65536u32 - left16) % 65536u32
+            out.push((enc >> 8u32).to_u8())
+            out.push((enc & 0xFFu32).to_u8())
+        }
+    }
+    out
+}
+
+priv fn rp_enc_packed(raw: Vec<u8>, bpc: u64, colors: u64, columns: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let per_byte = 8u64 / bpc
+    let mask: u32 = (1u32 << bpc.to_u32()) - 1u32
+    let row_bytes = (columns * colors * bpc + 7u64) / 8u64
+    let rows = (raw.len() + row_bytes - 1u64) / row_bytes
+    for r in 0..rows {
+        let base = r * row_bytes
+        let row_len = std.num.min<u64>(row_bytes, raw.len() - base)
+        let enc_row: Vec<u8> = Vec.filled(row_len, 0u8)
+        let total_samples = std.num.min<u64>(columns * colors, row_len * per_byte)
+        for s in 0..total_samples {
+            let byte_off = s / per_byte
+            let shift = (per_byte - 1u64 - (s % per_byte)) * bpc
+            let raw_v: u32 = (raw[base + byte_off].to_u32() >> shift.to_u8()) & mask
+            let left_v: u32 = if s >= colors {
+                let ls = s - colors
+                let loff = ls / per_byte
+                let lshift = (per_byte - 1u64 - (ls % per_byte)) * bpc
+                (raw[base + loff].to_u32() >> lshift.to_u8()) & mask
+            } else { 0u32 }
+            let enc_v = (raw_v + mask + 1u32 - left_v) % (mask + 1u32)
+            let cur = enc_row[byte_off].to_u32()
+            let cleared = cur & (0xFFu32 ^ (mask << shift.to_u8()))
+            enc_row[byte_off] = (cleared | (enc_v << shift.to_u8())).to_u8()
+        }
+        for i in 0..enc_row.len() { out.push(enc_row[i]) }
+    }
+    out
+}
+
+test "regression tiff predictor: bpc 8 full and partial rows" {
+    let full: Vec<u8> = [10u8, 20u8, 30u8, 40u8, 5u8, 10u8, 15u8, 20u8]
+    let enc_full = rp_enc8(full.clone(), 4u64, 1u64)
+    assert rp_bytes_eq(rp_decode(enc_full, 2i64, 1i64, 8i64, 4i64), full)
+
+    let partial: Vec<u8> = [10u8, 20u8, 30u8, 40u8, 5u8, 10u8]
+    let enc_partial = rp_enc8(partial.clone(), 4u64, 1u64)
+    assert rp_bytes_eq(rp_decode(enc_partial, 2i64, 1i64, 8i64, 4i64), partial)
+
+    let rgb: Vec<u8> = [10u8, 20u8, 15u8, 30u8, 20u8, 40u8, 7u8, 9u8, 12u8, 14u8, 17u8, 19u8]
+    let enc_rgb = rp_enc8(rgb.clone(), 6u64, 2u64)
+    assert rp_bytes_eq(rp_decode(enc_rgb, 2i64, 2i64, 8i64, 3i64), rgb)
+}
+
+test "regression tiff predictor: bpc 16 full and partial rows" {
+    let full: Vec<u8> = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8]
+    let enc_full = rp_enc16(full.clone(), 1u64, 2u64)
+    assert rp_bytes_eq(rp_decode(enc_full, 2i64, 1i64, 16i64, 2i64), full)
+
+    let partial: Vec<u8> = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8]
+    let enc_partial = rp_enc16(partial.clone(), 1u64, 2u64)
+    assert rp_bytes_eq(rp_decode(enc_partial, 2i64, 1i64, 16i64, 2i64), partial)
+
+    let two: Vec<u8> = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8]
+    let enc_two = rp_enc16(two.clone(), 2u64, 2u64)
+    assert rp_bytes_eq(rp_decode(enc_two, 2i64, 2i64, 16i64, 2i64), two)
+}
+
+test "regression tiff predictor: bpc 4 full and partial rows" {
+    let full: Vec<u8> = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+    let enc_full = rp_enc_packed(full.clone(), 4u64, 1u64, 4u64)
+    assert rp_bytes_eq(rp_decode(enc_full, 2i64, 1i64, 4i64, 4i64), full)
+
+    let partial: Vec<u8> = [0x12u8, 0x34u8, 0x56u8]
+    let enc_partial = rp_enc_packed(partial.clone(), 4u64, 1u64, 4u64)
+    assert rp_bytes_eq(rp_decode(enc_partial, 2i64, 1i64, 4i64, 4i64), partial)
+}
+
+test "regression tiff predictor: bpc 2 full and partial rows" {
+    let full: Vec<u8> = [0x6Cu8, 0x1Bu8]
+    let enc_full = rp_enc_packed(full.clone(), 2u64, 1u64, 4u64)
+    assert rp_bytes_eq(rp_decode(enc_full, 2i64, 1i64, 2i64, 4i64), full)
+
+    let partial: Vec<u8> = [0x6Cu8, 0x55u8, 0xB4u8]
+    let enc_partial = rp_enc_packed(partial.clone(), 2u64, 1u64, 8u64)
+    assert rp_bytes_eq(rp_decode(enc_partial, 2i64, 1i64, 2i64, 8i64), partial)
+}
+
+test "regression tiff predictor: bpc 1 full and partial rows" {
+    let full: Vec<u8> = [0xB2u8, 0x69u8]
+    let enc_full = rp_enc_packed(full.clone(), 1u64, 1u64, 8u64)
+    assert rp_bytes_eq(rp_decode(enc_full, 2i64, 1i64, 1i64, 8i64), full)
+
+    let partial: Vec<u8> = [0xB2u8, 0x69u8, 0xD2u8]
+    let enc_partial = rp_enc_packed(partial.clone(), 1u64, 1u64, 16u64)
+    assert rp_bytes_eq(rp_decode(enc_partial, 2i64, 1i64, 1i64, 16i64), partial)
+}
+
+test "regression tiff predictor: unsupported bit depth is rejected" {
+    let bytes = rp_build_pdf([0u8, 0u8], 2i64, 1i64, 3i64, 1i64)
+    let loaded = load_pdf_mem(bytes)
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    let doc = d
+    let res: Result<pdf.ObjId, pdf.Error> = try { .Ok(pdf.get_obj(doc.data, mut doc.doc, 4)?) } catch { err => .Err(err) }
+    let .Ok(id) = res else { assert false; return }
+    let out = stream_bytes(mut doc, id)
+    assert out is .Err(_)
+}
+

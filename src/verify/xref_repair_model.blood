@@ -1,0 +1,416 @@
+namespace pdf_inspector.verify.xref_repair_model
+
+/// Abstract xref repair candidate walk: probe startxref candidates newest
+/// first; garbage is skipped, a short classic table is rebuilt, a conforming
+/// table or an unsupported target stops the search.
+@derive(Eq, Ord, Hash, Copy)
+pub struct XrefState {
+    pub phase: u8
+    pub n: u8
+    pub k0: u8
+    pub k1: u8
+    pub k2: u8
+    pub index: u8
+    pub outcome: u8
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum XrefAct {
+    SetCandidates { n: u8, k0: u8, k1: u8, k2: u8 }
+    Probe
+}
+
+/// `bug` 0 honest; 1 garbage stops the search; 2 a conforming table keeps
+/// searching earlier candidates; 3 a short table is not rebuilt; 4 an
+/// unsupported target is skipped; 5 garbage-only input reports a rebuild.
+@derive(Copy)
+pub struct XrefModel {
+    pub bug: u8,
+}
+
+priv fn initial_state() -> XrefState {
+    XrefState {
+        phase: 0u8, n: 0u8, k0: 0u8, k1: 0u8, k2: 0u8, index: 0u8, outcome: 0u8,
+    }
+}
+
+priv fn action_name(a: XrefAct) -> str {
+    match a {
+        XrefAct.SetCandidates { n, k0, k1, k2 } => "set-candidates ${n} ${k0} ${k1} ${k2}",
+        XrefAct.Probe => "probe",
+    }
+}
+
+impl verify.Named<XrefAct> for XrefModel {
+    fn action_name(_m: Self, a: XrefAct) -> str { action_name(a) }
+}
+
+priv fn kind_at(s: XrefState, i: u8) -> u8 {
+    if i == 0u8 { s.k0 } else if i == 1u8 { s.k1 } else { s.k2 }
+}
+
+priv fn first_non_garbage(s: XrefState) -> Option<u8> {
+    for i in 0..s.n {
+        if kind_at(s, i) != 0u8 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn has_short(s: XrefState) -> bool {
+    for i in 0..s.n {
+        if kind_at(s, i) == 1u8 { return true }
+    }
+    false
+}
+
+priv fn model_step(m: XrefModel, s: XrefState, a: XrefAct) -> Option<XrefState> {
+    match a {
+        XrefAct.SetCandidates { n, k0, k1, k2 } => {
+            if s.phase != 0u8 || n < 1u8 || n > 3u8 { return .None }
+            if k0 > 3u8 || k1 > 3u8 || k2 > 3u8 { return .None }
+            if n < 2u8 && k1 != 0u8 { return .None }
+            if n < 3u8 && k2 != 0u8 { return .None }
+            .Some(XrefState { phase: 1u8, n, k0, k1, k2, index: 0u8, outcome: 0u8 })
+        },
+        XrefAct.Probe => {
+            if s.phase != 1u8 || s.outcome != 0u8 { return .None }
+            let out = s
+            if s.index >= s.n {
+                out.outcome = 2u8
+                out.phase = 2u8
+                return .Some(out)
+            }
+            let kind = kind_at(s, s.index)
+            if kind == 0u8 {
+                if m.bug == 1u8 {
+                    out.outcome = 2u8
+                    out.phase = 2u8
+                    return .Some(out)
+                }
+                out.index = s.index + 1u8
+                if out.index == s.n {
+                    out.outcome = if m.bug == 5u8 { 1u8 } else { 2u8 }
+                    out.phase = 2u8
+                }
+                return .Some(out)
+            }
+            if kind == 1u8 {
+                out.outcome = if m.bug == 3u8 { 2u8 } else { 1u8 }
+                out.phase = 2u8
+                return .Some(out)
+            }
+            if kind == 2u8 {
+                if m.bug == 2u8 {
+                    out.index = s.index + 1u8
+                    if out.index == s.n {
+                        out.outcome = 2u8
+                        out.phase = 2u8
+                    }
+                    return .Some(out)
+                }
+                out.outcome = 2u8
+                out.phase = 2u8
+                return .Some(out)
+            }
+            if m.bug == 4u8 {
+                out.index = s.index + 1u8
+                if out.index == s.n {
+                    out.outcome = 2u8
+                    out.phase = 2u8
+                }
+                return .Some(out)
+            }
+            out.outcome = 2u8
+            out.phase = 2u8
+            .Some(out)
+        },
+    }
+}
+
+priv fn model_check(s: XrefState, mut broken: Vec<verify.FailureId>) {
+    if s.phase > 2u8 {
+        broken.push(verify.FailureId.invariant("phase-range", verify.FailureKind.Custom("bad-phase")))
+    }
+    if s.phase == 0u8 {
+        if s.n != 0u8 || s.k0 != 0u8 || s.k1 != 0u8 || s.k2 != 0u8 || s.index != 0u8 || s.outcome != 0u8 {
+            broken.push(verify.FailureId.invariant("idle-clean", verify.FailureKind.Custom("idle-dirty")))
+        }
+        return
+    }
+    if s.n < 1u8 || s.n > 3u8 || s.k0 > 3u8 || s.k1 > 3u8 || s.k2 > 3u8 || s.index > s.n {
+        broken.push(verify.FailureId.invariant("input-range", verify.FailureKind.Custom("bad-input")))
+    }
+    if s.phase == 1u8 {
+        if s.outcome != 0u8 || s.index >= s.n {
+            broken.push(verify.FailureId.invariant("loaded-clean", verify.FailureKind.Custom("loaded-dirty")))
+        }
+        return
+    }
+    if s.outcome != 1u8 && s.outcome != 2u8 {
+        broken.push(verify.FailureId.invariant("decided", verify.FailureKind.Custom("undecided")))
+    }
+    if s.outcome == 1u8 {
+        if !has_short(s) {
+            broken.push(verify.FailureId.invariant("rebuilt-without-short", verify.FailureKind.Custom("no-short")))
+        }
+        match first_non_garbage(s) {
+            .Some(fg) => if kind_at(s, fg) != 1u8 {
+                broken.push(verify.FailureId.invariant("rebuilt-first-short", verify.FailureKind.Custom("not-short-first")))
+            },
+            .None => broken.push(verify.FailureId.invariant("rebuilt-without-short", verify.FailureKind.Custom("no-short"))),
+        }
+    }
+    if s.outcome == 2u8 {
+        match first_non_garbage(s) {
+            .Some(fg) => if kind_at(s, fg) == 1u8 {
+                broken.push(verify.FailureId.invariant("short-not-rebuilt", verify.FailureKind.Custom("short-not-rebuilt")))
+            },
+            .None => {},
+        }
+    }
+}
+
+impl verify.Model<XrefState, XrefAct> for XrefModel {
+    fn init(_m: Self, mut out: Vec<XrefState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(_m: Self, s: XrefState, mut out: Vec<XrefAct>) {
+        if s.phase == 0u8 {
+            for n in 1..=3u8 {
+                let k1_max: u8 = if n >= 2u8 { 3u8 } else { 0u8 }
+                let k2_max: u8 = if n >= 3u8 { 3u8 } else { 0u8 }
+                for k0 in 0..=3u8 {
+                    for k1 in 0..=k1_max {
+                        for k2 in 0..=k2_max {
+                            out.push(XrefAct.SetCandidates { n, k0, k1, k2 })
+                        }
+                    }
+                }
+            }
+        } else if s.phase == 1u8 && s.outcome == 0u8 {
+            out.push(XrefAct.Probe)
+        }
+    }
+
+    fn step(m: Self, s: XrefState, a: XrefAct) -> Option<XrefState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: XrefState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conformance SUT over real rebuild_short_xref_entries
+// ---------------------------------------------------------------------------
+
+pub struct XrefSut {
+    pub phase: u8
+    pub n: u8
+    pub k0: u8
+    pub k1: u8
+    pub k2: u8
+    pub index: u8
+    pub outcome: u8
+}
+
+priv fn new_sut() -> XrefSut {
+    XrefSut { phase: 0u8, n: 0u8, k0: 0u8, k1: 0u8, k2: 0u8, index: 0u8, outcome: 0u8 }
+}
+
+priv fn xr_kind_at(k0: u8, k1: u8, k2: u8, i: u8) -> u8 {
+    if i == 0u8 { k0 } else if i == 1u8 { k1 } else { k2 }
+}
+
+priv fn xr_write_target(mut out: std.bytes.Bytes, kind: u8) {
+    if kind == 0u8 {
+        out.push_str("junk junk junk\n")
+    } else if kind == 1u8 {
+        out.push_str("xref\n0 1\n0000000000 65535 f\ntrailer\n<< /Size 1 >>\n")
+    } else if kind == 2u8 {
+        out.push_str("xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 >>\n")
+    } else {
+        out.push_str("1 0 obj\n<< /Type /XRef /Size 1 /W [1 1 1] /Length 0 >>\nstream\n\nendstream\nendobj\n")
+    }
+}
+
+/// Build a buffer whose startxref candidates, newest first, are the first
+/// `n` kinds in `k0, k1, k2`.
+priv fn xr_build_case(k0: u8, k1: u8, k2: u8, n: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.7\n")
+    let i: u8 = n
+    while i > 1u8 {
+        i -= 1u8
+        let off = out.len()
+        xr_write_target(mut out, xr_kind_at(k0, k1, k2, i))
+        out.push_str("startxref\n")
+        out.push_u64(off)
+        out.push_str("\n%%EOF\n")
+    }
+    let off0 = out.len()
+    xr_write_target(mut out, k0)
+    out.push_str("startxref\n")
+    out.push_u64(off0)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
+}
+
+impl verify.Sut<XrefState, XrefAct> for XrefSut {
+    fn reset(mut sut: Self) {
+        sut.phase = 0u8
+        sut.n = 0u8
+        sut.k0 = 0u8
+        sut.k1 = 0u8
+        sut.k2 = 0u8
+        sut.index = 0u8
+        sut.outcome = 0u8
+    }
+
+    fn apply(mut sut: Self, a: XrefAct) fails { verify.Refused } {
+        match a {
+            XrefAct.SetCandidates { n, k0, k1, k2 } => {
+                if sut.phase != 0u8 || n < 1u8 || n > 3u8 { fail verify.Refused {} }
+                if k0 > 3u8 || k1 > 3u8 || k2 > 3u8 { fail verify.Refused {} }
+                if n < 2u8 && k1 != 0u8 { fail verify.Refused {} }
+                if n < 3u8 && k2 != 0u8 { fail verify.Refused {} }
+                sut.n = n
+                sut.k0 = k0
+                sut.k1 = k1
+                sut.k2 = k2
+                sut.index = 0u8
+                sut.outcome = 0u8
+                sut.phase = 1u8
+            },
+            XrefAct.Probe => {
+                if sut.phase != 1u8 || sut.outcome != 0u8 { fail verify.Refused {} }
+                if sut.index >= sut.n {
+                    sut.outcome = 2u8
+                    sut.phase = 2u8
+                    return
+                }
+                let first = xr_kind_at(sut.k0, sut.k1, sut.k2, sut.index)
+                let single = xr_build_case(first, 0u8, 0u8, 1u8)
+                let rebuilt = pdf_inspector.rebuild_short_xref_entries(single)
+                if rebuilt is .Some(_) {
+                    sut.outcome = 1u8
+                    sut.phase = 2u8
+                    return
+                }
+                let probe = xr_build_case(first, 1u8, 0u8, 2u8)
+                let skipped = pdf_inspector.rebuild_short_xref_entries(probe)
+                if skipped is .Some(_) {
+                    sut.index += 1u8
+                    if sut.index == sut.n {
+                        sut.outcome = 2u8
+                        sut.phase = 2u8
+                    }
+                } else {
+                    sut.outcome = 2u8
+                    sut.phase = 2u8
+                }
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> XrefState {
+        XrefState {
+            phase: sut.phase, n: sut.n, k0: sut.k0, k1: sut.k1, k2: sut.k2,
+            index: sut.index, outcome: sut.outcome,
+        }
+    }
+}
+
+/// Deliberately broken SUT over the real xref rebuild: `bug` 1 treats garbage
+/// as a stop, 2 continues past a conforming table, 3 refuses to rebuild a
+/// short table, 4 skips an unsupported target, 5 rebuilds garbage-only input.
+pub struct BrokenXrefSut {
+    pub phase: u8
+    pub n: u8
+    pub k0: u8
+    pub k1: u8
+    pub k2: u8
+    pub index: u8
+    pub outcome: u8
+    pub bug: u8,
+}
+
+impl verify.Sut<XrefState, XrefAct> for BrokenXrefSut {
+    fn reset(mut sut: Self) {
+        sut.phase = 0u8
+        sut.n = 0u8
+        sut.k0 = 0u8
+        sut.k1 = 0u8
+        sut.k2 = 0u8
+        sut.index = 0u8
+        sut.outcome = 0u8
+    }
+
+    fn apply(mut sut: Self, a: XrefAct) fails { verify.Refused } {
+        match a {
+            XrefAct.SetCandidates { n, k0, k1, k2 } => {
+                if sut.phase != 0u8 || n < 1u8 || n > 3u8 { fail verify.Refused {} }
+                if k0 > 3u8 || k1 > 3u8 || k2 > 3u8 { fail verify.Refused {} }
+                if n < 2u8 && k1 != 0u8 { fail verify.Refused {} }
+                if n < 3u8 && k2 != 0u8 { fail verify.Refused {} }
+                sut.n = n
+                sut.k0 = k0
+                sut.k1 = k1
+                sut.k2 = k2
+                sut.index = 0u8
+                sut.outcome = 0u8
+                sut.phase = 1u8
+            },
+            XrefAct.Probe => {
+                if sut.phase != 1u8 || sut.outcome != 0u8 { fail verify.Refused {} }
+                if sut.index >= sut.n {
+                    sut.outcome = 2u8
+                    sut.phase = 2u8
+                    return
+                }
+                let first = xr_kind_at(sut.k0, sut.k1, sut.k2, sut.index)
+                let single = xr_build_case(first, 0u8, 0u8, 1u8)
+                let rebuilt = pdf_inspector.rebuild_short_xref_entries(single)
+                if rebuilt is .Some(_) {
+                    sut.outcome = if sut.bug == 3u8 { 2u8 } else { 1u8 }
+                    sut.phase = 2u8
+                    return
+                }
+                let probe = xr_build_case(first, 1u8, 0u8, 2u8)
+                let skipped = pdf_inspector.rebuild_short_xref_entries(probe)
+                if skipped is .Some(_) {
+                    if sut.bug == 1u8 {
+                        sut.outcome = 2u8
+                        sut.phase = 2u8
+                        return
+                    }
+                    sut.index += 1u8
+                    if sut.index == sut.n {
+                        sut.outcome = if sut.bug == 5u8 { 1u8 } else { 2u8 }
+                        sut.phase = 2u8
+                    }
+                } else {
+                    if sut.bug == 2u8 || sut.bug == 4u8 {
+                        sut.index += 1u8
+                        if sut.index == sut.n {
+                            sut.outcome = 2u8
+                            sut.phase = 2u8
+                        }
+                    } else {
+                        sut.outcome = 2u8
+                        sut.phase = 2u8
+                    }
+                }
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> XrefState {
+        XrefState {
+            phase: sut.phase, n: sut.n, k0: sut.k0, k1: sut.k1, k2: sut.k2,
+            index: sut.index, outcome: sut.outcome,
+        }
+    }
+}

@@ -1,0 +1,125 @@
+namespace pdf_inspector.verify.content_stream_model
+
+test "content stream model: exhaustive exploration and conformance over real extract_page" {
+    let sp = verify.spec<ContentModel, ContentState, ContentAct>(ContentModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "content_stream_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "content_stream_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "content stream model: planted pop-no-restore bug is caught" {
+    let mutant = verify.spec<ContentModel, ContentState, ContentAct>(ContentModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "content_stream_model_mutant_pop" }).verdict
+    let verdict = verify.breaks("pop-no-restore", proof, op: .Some("pop-restore"), kind: .Some(verify.FailureKind.Custom("pop-not-restored")))
+    verdict.assert_caught()
+}
+
+test "content stream model: planted show-in-actual bug is caught" {
+    let mutant = verify.spec<ContentModel, ContentState, ContentAct>(ContentModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "content_stream_model_mutant_show" }).verdict
+    let verdict = verify.breaks("show-in-actual", proof, op: .Some("show-in-actual"), kind: .Some(verify.FailureKind.Custom("show-inside-actual")))
+    verdict.assert_caught()
+}
+
+test "content stream model: planted nested-actual bug is caught" {
+    let mutant = verify.spec<ContentModel, ContentState, ContentAct>(ContentModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "content_stream_model_mutant_nested" }).verdict
+    let verdict = verify.breaks("nested-actual", proof, op: .Some("nested-actual"), kind: .Some(verify.FailureKind.Custom("nested-actual-emits")))
+    verdict.assert_caught()
+}
+
+test "content stream model: planted actual-glyph-text bug is caught" {
+    let mutant = verify.spec<ContentModel, ContentState, ContentAct>(ContentModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "content_stream_model_mutant_actual_text" }).verdict
+    let verdict = verify.breaks("actual-glyph-text", proof, op: .Some("actual-text"), kind: .Some(verify.FailureKind.Custom("bad-actual-text")))
+    verdict.assert_caught()
+}
+
+test "content stream model: planted bad-mode bug is caught" {
+    let mutant = verify.spec<ContentModel, ContentState, ContentAct>(ContentModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "content_stream_model_mutant_mode" }).verdict
+    let verdict = verify.breaks("bad-mode", proof, op: .Some("mode-range"), kind: .Some(verify.FailureKind.Custom("bad-mode")))
+    verdict.assert_caught()
+}
+
+test "content stream model: planted depth-overflow bug is caught" {
+    let mutant = verify.spec<ContentModel, ContentState, ContentAct>(ContentModel { bug: 6 })
+    let proof = mutant.try_explore(.{ name: "content_stream_model_mutant_depth" }).verdict
+    let verdict = verify.breaks("depth-overflow", proof, op: .Some("depth-range"), kind: .Some(verify.FailureKind.Custom("bad-depth")))
+    verdict.assert_caught()
+}
+
+test "content stream model: honest proof survives the mutation gate" {
+    let honest = verify.spec<ContentModel, ContentState, ContentAct>(ContentModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "content_stream_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "content stream model: conformance catches a broken SUT that does not restore paint on pop" {
+    let sp = verify.spec<ContentModel, ContentState, ContentAct>(ContentModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "content_stream_model_sut_pop" })
+    let broken = new_broken_sut(1u8)
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "content_stream_model_sut_pop" })
+    let verdict = verify.breaks("sut-pop", proof, op: .Some("pop"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "content stream model: conformance catches a broken SUT that emits a show inside ActualText" {
+    let sp = verify.spec<ContentModel, ContentState, ContentAct>(ContentModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "content_stream_model_sut_show" })
+    let broken = new_broken_sut(2u8)
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "content_stream_model_sut_show" })
+    let verdict = verify.breaks("sut-show", proof, op: .Some("show 1"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "content stream model: conformance catches a broken SUT that emits on a nested end-marked" {
+    let sp = verify.spec<ContentModel, ContentState, ContentAct>(ContentModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "content_stream_model_sut_nested" })
+    let broken = new_broken_sut(3u8)
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "content_stream_model_sut_nested" })
+    let verdict = verify.breaks("sut-nested", proof, op: .Some("end-marked"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "content stream model: conformance catches a broken SUT that emits glyph text for ActualText" {
+    let sp = verify.spec<ContentModel, ContentState, ContentAct>(ContentModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "content_stream_model_sut_actual_text" })
+    let broken = new_broken_sut(4u8)
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "content_stream_model_sut_actual_text" })
+    let verdict = verify.breaks("sut-actual-text", proof, op: .Some("end-marked"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "content stream model: conformance catches a broken SUT that sets an invalid render mode" {
+    let sp = verify.spec<ContentModel, ContentState, ContentAct>(ContentModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "content_stream_model_sut_mode" })
+    let broken = new_broken_sut(5u8)
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "content_stream_model_sut_mode" })
+    let verdict = verify.breaks("sut-mode", proof, op: .Some("set-mode 0"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "content stream model: conformance catches a broken SUT that overflows the graphics depth" {
+    let sp = verify.spec<ContentModel, ContentState, ContentAct>(ContentModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "content_stream_model_sut_depth" })
+    let broken = new_broken_sut(6u8)
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "content_stream_model_sut_depth" })
+    let verdict = verify.breaks("sut-depth", proof, op: .Some("push"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+

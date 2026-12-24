@@ -1,0 +1,321 @@
+namespace pdf_inspector.verify.encryption_model
+
+/// Abstract PDF encryption/password protocol: load a document, try a
+/// password, and decide plain / decrypted / encrypted error.
+@derive(Eq, Ord, Hash, Copy)
+pub struct EncryptionState {
+    pub phase: u8
+    pub encrypted: bool
+    pub empty_ok: bool
+    pub password_kind: u8
+    pub outcome: u8
+    pub fallback_tried: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum EncryptionAct {
+    Load { encrypted: bool, empty_ok: bool }
+    TryPassword { kind: u8 }
+}
+
+/// `bug` 0 honest; 1 wrong password never retries the empty password;
+/// 2 an unencrypted document errors; 3 a wrong password is accepted;
+/// 4 an accepted empty password is rejected; 5 the fallback flag is lost.
+@derive(Copy)
+pub struct EncryptionModel {
+    pub bug: u8,
+}
+
+priv fn initial_state() -> EncryptionState {
+    EncryptionState {
+        phase: 0u8, encrypted: false, empty_ok: false,
+        password_kind: 0u8, outcome: 0u8, fallback_tried: false,
+    }
+}
+
+priv fn action_name(a: EncryptionAct) -> str {
+    match a {
+        EncryptionAct.Load { encrypted, empty_ok } => "load ${encrypted} ${empty_ok}",
+        EncryptionAct.TryPassword { kind } => "try-password ${kind}",
+    }
+}
+
+impl verify.Named<EncryptionAct> for EncryptionModel {
+    fn action_name(_m: Self, a: EncryptionAct) -> str { action_name(a) }
+}
+
+priv fn model_step(m: EncryptionModel, s: EncryptionState, a: EncryptionAct) -> Option<EncryptionState> {
+    match a {
+        EncryptionAct.Load { encrypted, empty_ok } => {
+            if s.phase != 0u8 { return .None }
+            if !encrypted && empty_ok { return .None }
+            .Some(EncryptionState {
+                phase: 1u8, encrypted, empty_ok,
+                password_kind: 0u8, outcome: 0u8, fallback_tried: false,
+            })
+        },
+        EncryptionAct.TryPassword { kind } => {
+            if s.phase != 1u8 || kind > 3u8 { return .None }
+            let out = s
+            out.phase = 2u8
+            out.password_kind = kind
+            if !s.encrypted {
+                out.outcome = if m.bug == 2u8 { 3u8 } else { 1u8 }
+                return .Some(out)
+            }
+            if kind == 1u8 || kind == 2u8 {
+                out.outcome = 2u8
+                return .Some(out)
+            }
+            if kind == 0u8 {
+                if s.empty_ok {
+                    out.outcome = if m.bug == 4u8 { 3u8 } else { 2u8 }
+                } else {
+                    out.outcome = 3u8
+                }
+                return .Some(out)
+            }
+            out.fallback_tried = if m.bug == 5u8 { false } else { true }
+            if s.empty_ok {
+                out.outcome = if m.bug == 1u8 { 3u8 } else { 2u8 }
+            } else {
+                out.outcome = if m.bug == 3u8 { 2u8 } else { 3u8 }
+            }
+            .Some(out)
+        },
+    }
+}
+
+priv fn model_check(s: EncryptionState, mut broken: Vec<verify.FailureId>) {
+    if s.phase > 2u8 {
+        broken.push(verify.FailureId.invariant("phase-range", verify.FailureKind.Custom("bad-phase")))
+    }
+    if s.phase == 0u8 {
+        if s.encrypted || s.empty_ok || s.password_kind != 0u8 || s.outcome != 0u8 || s.fallback_tried {
+            broken.push(verify.FailureId.invariant("idle-clean", verify.FailureKind.Custom("idle-dirty")))
+        }
+        return
+    }
+    if s.phase == 1u8 {
+        if s.password_kind != 0u8 || s.outcome != 0u8 || s.fallback_tried {
+            broken.push(verify.FailureId.invariant("loaded-clean", verify.FailureKind.Custom("loaded-dirty")))
+        }
+        return
+    }
+    if s.outcome == 0u8 {
+        broken.push(verify.FailureId.invariant("decided", verify.FailureKind.Custom("undecided")))
+    }
+    if s.outcome == 3u8 && !s.encrypted {
+        broken.push(verify.FailureId.invariant("plain-error", verify.FailureKind.Custom("plain-error")))
+    }
+    if s.outcome == 3u8 && s.password_kind == 0u8 && s.empty_ok {
+        broken.push(verify.FailureId.invariant("empty-rejected", verify.FailureKind.Custom("empty-rejected")))
+    }
+    if s.outcome == 3u8 && s.password_kind == 3u8 && s.empty_ok {
+        broken.push(verify.FailureId.invariant("fallback-missing", verify.FailureKind.Custom("fallback-missing")))
+    }
+    if s.outcome == 2u8 && s.password_kind == 3u8 && !s.empty_ok {
+        broken.push(verify.FailureId.invariant("wrong-accepted", verify.FailureKind.Custom("wrong-accepted")))
+    }
+    if s.outcome == 2u8 && s.password_kind == 3u8 && !s.fallback_tried {
+        broken.push(verify.FailureId.invariant("fallback-flag", verify.FailureKind.Custom("fallback-flag")))
+    }
+    if s.outcome == 1u8 && s.encrypted {
+        broken.push(verify.FailureId.invariant("plain-encrypted", verify.FailureKind.Custom("plain-encrypted")))
+    }
+    if s.outcome == 2u8 && !s.encrypted {
+        broken.push(verify.FailureId.invariant("decrypted-plain", verify.FailureKind.Custom("decrypted-plain")))
+    }
+    if s.outcome == 2u8 && s.password_kind == 0u8 && !s.empty_ok {
+        broken.push(verify.FailureId.invariant("empty-accepted", verify.FailureKind.Custom("empty-accepted")))
+    }
+    if s.fallback_tried && !(s.encrypted && s.password_kind == 3u8) {
+        broken.push(verify.FailureId.invariant("fallback-scope", verify.FailureKind.Custom("fallback-scope")))
+    }
+}
+
+impl verify.Model<EncryptionState, EncryptionAct> for EncryptionModel {
+    fn init(_m: Self, mut out: Vec<EncryptionState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(_m: Self, s: EncryptionState, mut out: Vec<EncryptionAct>) {
+        if s.phase == 0u8 {
+            out.push(EncryptionAct.Load { encrypted: false, empty_ok: false })
+            out.push(EncryptionAct.Load { encrypted: true, empty_ok: false })
+            out.push(EncryptionAct.Load { encrypted: true, empty_ok: true })
+        } else if s.phase == 1u8 {
+            for kind in 0..=3u8 {
+                out.push(EncryptionAct.TryPassword { kind })
+            }
+        }
+    }
+
+    fn step(m: Self, s: EncryptionState, a: EncryptionAct) -> Option<EncryptionState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: EncryptionState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conformance SUT over real decrypt_pdf_bytes on the encryption fixtures
+// ---------------------------------------------------------------------------
+
+pub struct EncryptionSut {
+    pub plain: Vec<u8>,
+    pub encrypted: Vec<u8>,
+    pub empty_user: Vec<u8>,
+    pub phase: u8,
+    pub encrypted_flag: bool,
+    pub empty_ok: bool,
+    pub password_kind: u8,
+    pub outcome: u8,
+    pub fallback_tried: bool,
+}
+
+priv fn new_sut(move plain: Vec<u8>, move encrypted: Vec<u8>, move empty_user: Vec<u8>) -> EncryptionSut {
+    EncryptionSut {
+        plain, encrypted, empty_user,
+        phase: 0u8, encrypted_flag: false, empty_ok: false,
+        password_kind: 0u8, outcome: 0u8, fallback_tried: false,
+    }
+}
+
+priv fn password_for(kind: u8) -> Option<str> {
+    if kind == 0u8 { .None }
+    else if kind == 1u8 { .Some("user") }
+    else if kind == 2u8 { .Some("owner") }
+    else { .Some("wrong") }
+}
+
+impl verify.Sut<EncryptionState, EncryptionAct> for EncryptionSut {
+    fn reset(mut sut: Self) {
+        sut.phase = 0u8
+        sut.encrypted_flag = false
+        sut.empty_ok = false
+        sut.password_kind = 0u8
+        sut.outcome = 0u8
+        sut.fallback_tried = false
+    }
+
+    fn apply(mut sut: Self, a: EncryptionAct) fails { verify.Refused } {
+        match a {
+            EncryptionAct.Load { encrypted, empty_ok } => {
+                if sut.phase != 0u8 { fail verify.Refused {} }
+                if !encrypted && empty_ok { fail verify.Refused {} }
+                sut.encrypted_flag = encrypted
+                sut.empty_ok = empty_ok
+                sut.phase = 1u8
+            },
+            EncryptionAct.TryPassword { kind } => {
+                if sut.phase != 1u8 || kind > 3u8 { fail verify.Refused {} }
+                let data: Vec<u8> = if !sut.encrypted_flag {
+                    sut.plain.clone()
+                } else if sut.empty_ok {
+                    sut.empty_user.clone()
+                } else {
+                    sut.encrypted.clone()
+                }
+                let pw = password_for(kind)
+                let res = pdf_inspector.decrypt_pdf_bytes(data, pw)
+                sut.password_kind = kind
+                sut.fallback_tried = sut.encrypted_flag && kind == 3u8
+                if !sut.encrypted_flag {
+                    sut.outcome = 1u8
+                } else {
+                    match res {
+                        .Ok(_) => sut.outcome = 2u8,
+                        .Err(_) => sut.outcome = 3u8,
+                    }
+                }
+                sut.phase = 2u8
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> EncryptionState {
+        EncryptionState {
+            phase: sut.phase, encrypted: sut.encrypted_flag, empty_ok: sut.empty_ok,
+            password_kind: sut.password_kind, outcome: sut.outcome,
+            fallback_tried: sut.fallback_tried,
+        }
+    }
+}
+
+/// Deliberately broken SUT over the real decryptor: `bug` 1 ignores the
+/// empty-password fallback, 2 errors on an unencrypted document, 3 accepts a
+/// wrong password, 4 rejects an accepted empty password, 5 loses the
+/// fallback flag.
+pub struct BrokenEncryptionSut {
+    pub plain: Vec<u8>,
+    pub encrypted: Vec<u8>,
+    pub empty_user: Vec<u8>,
+    pub phase: u8,
+    pub encrypted_flag: bool,
+    pub empty_ok: bool,
+    pub password_kind: u8,
+    pub outcome: u8,
+    pub fallback_tried: bool,
+    pub bug: u8,
+}
+
+impl verify.Sut<EncryptionState, EncryptionAct> for BrokenEncryptionSut {
+    fn reset(mut sut: Self) {
+        sut.phase = 0u8
+        sut.encrypted_flag = false
+        sut.empty_ok = false
+        sut.password_kind = 0u8
+        sut.outcome = 0u8
+        sut.fallback_tried = false
+    }
+
+    fn apply(mut sut: Self, a: EncryptionAct) fails { verify.Refused } {
+        match a {
+            EncryptionAct.Load { encrypted, empty_ok } => {
+                if sut.phase != 0u8 { fail verify.Refused {} }
+                if !encrypted && empty_ok { fail verify.Refused {} }
+                sut.encrypted_flag = encrypted
+                sut.empty_ok = empty_ok
+                sut.phase = 1u8
+            },
+            EncryptionAct.TryPassword { kind } => {
+                if sut.phase != 1u8 || kind > 3u8 { fail verify.Refused {} }
+                let data: Vec<u8> = if !sut.encrypted_flag {
+                    sut.plain.clone()
+                } else if sut.empty_ok {
+                    sut.empty_user.clone()
+                } else {
+                    sut.encrypted.clone()
+                }
+                let pw = password_for(kind)
+                let res = pdf_inspector.decrypt_pdf_bytes(data, pw)
+                sut.password_kind = kind
+                sut.fallback_tried = sut.encrypted_flag && kind == 3u8
+                if !sut.encrypted_flag {
+                    sut.outcome = if sut.bug == 2u8 { 3u8 } else { 1u8 }
+                } else {
+                    match res {
+                        .Ok(_) => sut.outcome = 2u8,
+                        .Err(_) => sut.outcome = 3u8,
+                    }
+                    if sut.bug == 1u8 && kind == 3u8 && sut.empty_ok { sut.outcome = 3u8 }
+                    if sut.bug == 3u8 && kind == 3u8 && !sut.empty_ok { sut.outcome = 2u8 }
+                    if sut.bug == 4u8 && kind == 0u8 && sut.empty_ok { sut.outcome = 3u8 }
+                    if sut.bug == 5u8 && kind == 3u8 && sut.empty_ok { sut.fallback_tried = false }
+                }
+                sut.phase = 2u8
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> EncryptionState {
+        EncryptionState {
+            phase: sut.phase, encrypted: sut.encrypted_flag, empty_ok: sut.empty_ok,
+            password_kind: sut.password_kind, outcome: sut.outcome,
+            fallback_tried: sut.fallback_tried,
+        }
+    }
+}
