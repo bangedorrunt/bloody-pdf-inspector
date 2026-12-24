@@ -159,6 +159,14 @@ pub fn FontInfo.display_name(f: FontInfo) -> str {
     if f.base_font.len() > 0 { f.base_font.clone() } else { f.resource_name.clone() }
 }
 
+/// The name a TextItem carries for its font: the BaseFont family name, except
+/// Distiller's CID resource convention (`C2_0`, `C0_1`) which is kept as-is.
+pub fn item_font_name(resource_name: str, base_font: str) -> str {
+    if resource_name.starts_with("C2_") || resource_name.starts_with("C0_") { return resource_name.clone() }
+    if base_font.len() > 0 { return base_font.clone() }
+    resource_name.clone()
+}
+
 pub fn FontInfo.width_of(f: FontInfo, code: u16) -> u16 {
     if f.widths.lookup(code) is .Some(w) { return w }
     f.default_width
@@ -227,60 +235,6 @@ pub fn build_page_fonts_cached(mut d: PdfDoc, page: pdf.PageInfo, mut cache: Vec
 pub fn find_font(fonts: Vec<FontInfo>, name: str) -> Option<view FontInfo> from { fonts } {
     for i in 0..fonts.len() {
         if fonts[i].resource_name == name { return fonts.get_view(i) }
-    }
-    .None
-}
-
-priv fn base14_table_index(base_font: str) -> Option<u8> {
-    let name: str = base_font.clone()
-    if base_font.contains("+") {
-        let idx = base_font.find("+") ?? 0
-        if idx == 6 {
-            let prefix = base_font[0..6]
-            let all_upper = true
-            for c in prefix.chars() {
-                if !(c >= 65u32 && c <= 90u32) { all_upper = false; break }
-            }
-            if all_upper { name = base_font[7..].clone() }
-        }
-    }
-    let lower = name.lower()
-    let bold = lower.contains("bold")
-    let italic = lower.contains("italic") || lower.contains("oblique")
-    let base: Option<u8> = .None
-    if lower.contains("courier") { base = .Some(0) }
-    else if lower.contains("helvetica") || lower.contains("arial") { base = .Some(4) }
-    else if lower.contains("times") { base = .Some(8) }
-    let .Some(b) = base else { return .None }
-    let idx = b
-    if bold { idx += 1 }
-    if italic { idx += 2 }
-    .Some(idx)
-}
-
-priv fn base14_char_width(idx: u8, c: u32) -> Option<u16> {
-    let table: [(u32, u16); 189] = match idx {
-        0 => WIDTH_COURIER,
-        1 => WIDTH_COURIER_BOLD,
-        2 => WIDTH_COURIER_OBLIQUE,
-        3 => WIDTH_COURIER_BOLDOBLIQUE,
-        4 => WIDTH_HELVETICA,
-        5 => WIDTH_HELVETICA_BOLD,
-        6 => WIDTH_HELVETICA_OBLIQUE,
-        7 => WIDTH_HELVETICA_BOLDOBLIQUE,
-        8 => WIDTH_TIMES_ROMAN,
-        9 => WIDTH_TIMES_BOLD,
-        10 => WIDTH_TIMES_ITALIC,
-        11 => WIDTH_TIMES_BOLDITALIC,
-        _ => return .None,
-    }
-    let lo: u64 = 0
-    let hi: u64 = table.len()
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        let key = table[mid].0
-        if key == c { return .Some(table[mid].1) }
-        if key < c { lo = mid + 1 } else { hi = mid }
     }
     .None
 }
@@ -918,11 +872,12 @@ pub fn parse_font(mut d: PdfDoc, resource_name: str, font_id: pdf.ObjId) -> Font
     }
     // Base-14 built-in metrics when /Widths is absent.
     if f.widths.len() == 0 {
-        if base14_table_index(f.base_font) is .Some(ti) {
+        if is_base14_font(f.base_font) {
+            f.default_width = 500
             for code in 0..256u64 {
                 let b = code.to_u8()
                 if simple_code_char(f, b) is .Some(cp) {
-                    if base14_char_width(ti, cp) is .Some(w) {
+                    if base14_char_width_by_name(f.base_font, cp) is .Some(w) {
                         f.widths.insert(b.to_u16(), w)
                     }
                 }

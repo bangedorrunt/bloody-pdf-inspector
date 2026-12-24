@@ -134,7 +134,7 @@ priv fn parse_name(data: [u8], start: u64) -> (str, u64) {
     (out, i)
 }
 
-priv fn parse_number_token(data: [u8], start: u64) -> (f64, u64) {
+priv fn parse_number_token(data: [u8], start: u64) -> (f64, u64, bool) {
     let i = start
     let neg = false
     if i < data.len() && (data[i] == '+' || data[i] == '-') {
@@ -192,9 +192,9 @@ priv fn parse_number_token(data: [u8], start: u64) -> (f64, u64) {
             i = save
         }
     }
-    if !any_digit { return (0.0, i) }
+    if !any_digit { return (0.0, i, false) }
     if neg { mut_val = -mut_val }
-    (mut_val, i)
+    (mut_val, i, true)
 }
 
 priv fn kw_eq(data: [u8], start: u64, end: u64, lit: [u8]) -> bool {
@@ -298,9 +298,13 @@ priv fn parse_keyword(data: [u8], start: u64) -> (str, u64) {
     let i = start
     while i < data.len() {
         let b = data[i]
-        if is_pdf_ws(b) || is_pdf_delim(b) { break }
-        i += 1
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '*' || b == '\'' || b == '"' {
+            i += 1
+        } else {
+            break
+        }
     }
+    if i == start { return ("", start) }
     (intern_keyword(data, start, i), i)
 }
 
@@ -385,7 +389,8 @@ priv fn parse_operand(data: [u8], pos: u64) -> Option<(Operand, u64)> {
         return .Some((.Array(items), i))
     }
     if (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' {
-        let (v, ni) = parse_number_token(data, p)
+        let (v, ni, any_digit) = parse_number_token(data, p)
+        if !any_digit { return .None }
         return .Some((.Num(v), ni))
     }
     .None
@@ -401,18 +406,17 @@ pub fn tokenize(data: [u8]) -> Vec<Op> {
         if p >= data.len() { break }
         let b = data[p]
         if b == ']' || b == '>' || b == ')' || b == '}' {
-            i = p + 1
-            continue
+            break
         }
         if b == '(' || b == '<' || b == '/' || b == '[' || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' {
-            let .Some((op, ni)) = parse_operand(data, p) else { i = p + 1; continue }
+            let .Some((op, ni)) = parse_operand(data, p) else { break }
             operands.push(op)
             i = ni
             continue
         }
         let (kw, ni) = parse_keyword(data, p)
         i = ni
-        if kw.len() == 0 { i = p + 1; continue }
+        if kw.len() == 0 { break }
         if kw == "BI" {
             i = skip_inline_image(data, i)
             ops.push(Op { operator: "BI", operands: [] })
@@ -1509,8 +1513,9 @@ pub fn extract_page(
     let votes = RtlVotes { candidates: [], logical_ops: 0u32, visual_ops: 0u32 }
     let fill_rects: Vec<PdfRect> = []
     let clip_rects: Vec<PdfRect> = []
-    interpret_ops(mut d, ops, fonts, xobjects, page.inh_resources, page_num, include_invisible, 0, mut st, mut items, mut rects, mut lines, mut cmap_stats, mut votes, mut fill_rects, mut clip_rects)
-    let underline_rects: Vec<PdfRect> = rects.clone()
+    let painted_rects: Vec<PdfRect> = []
+    interpret_ops(mut d, ops, fonts, xobjects, page.inh_resources, page_num, include_invisible, 0, mut st, mut items, mut rects, mut lines, mut cmap_stats, mut votes, mut fill_rects, mut clip_rects, mut painted_rects)
+    let underline_rects: Vec<PdfRect> = painted_rects.clone()
     for r in fill_rects { underline_rects.push(r) }
     if rects.len() == 0 {
         dedup_rects(mut clip_rects)
@@ -1646,6 +1651,7 @@ priv fn interpret_ops(
     mut votes: RtlVotes,
     mut fill_rects: Vec<PdfRect>,
     mut clip_rects: Vec<PdfRect>,
+    mut painted_rects: Vec<PdfRect>,
 ) {
     if depth > 8 { return }
     for oi in 0..ops.len() {
@@ -1928,7 +1934,7 @@ priv fn interpret_ops(
                                             st.clip_path = .None
                                             st.clip_pending = false
                                             st.clip_text_pending = false
-                                            interpret_ops(mut d, form_ops, form_fonts, form_xobjects, form_resources, page_num, include_invisible, depth + 1, mut st, mut items, mut rects, mut lines, mut cmap_stats, mut votes, mut fill_rects, mut clip_rects)
+                                            interpret_ops(mut d, form_ops, form_fonts, form_xobjects, form_resources, page_num, include_invisible, depth + 1, mut st, mut items, mut rects, mut lines, mut cmap_stats, mut votes, mut fill_rects, mut clip_rects, mut painted_rects)
                                             st.clip_active = saved_clip_active
                                             st.clip_saved = saved_clip_saved
                                             st.clip_path = saved_clip_path
@@ -1958,7 +1964,7 @@ priv fn interpret_ops(
                                         let ymin = std.f32.min(std.f32.min(y0, y1), std.f32.min(y2, y3))
                                         let ymax = std.f32.max(std.f32.max(y0, y1), std.f32.max(y2, y3))
                                         items.push(TextItem {
-                                            text: "", x: xmin, y: ymin, width: xmax - xmin, height: ymax - ymin,
+                                            text: "[Image: $xname]", x: xmin, y: ymin, width: xmax - xmin, height: ymax - ymin,
                                             rotation: 0.0, advance_known: true, font: "", font_tag: "",
                                             legacy_symbol_rewrite: false, font_size: 0.0, page: page_num,
                                             is_bold: false, is_italic: false, font_weight: .None, bold_source: .None,
@@ -1988,7 +1994,9 @@ priv fn interpret_ops(
                     let ry = std.f32.min(p0.1, p1.1)
                     let rw = std.f32.abs(p1.0 - p0.0)
                     let rh = std.f32.abs(p1.1 - p0.1)
-                    rects.push(PdfRect { x: rx, y: ry, width: rw, height: rh, page: page_num })
+                    let rect = PdfRect { x: rx, y: ry, width: rw, height: rh, page: page_num }
+                    rects.push(rect)
+                    st.pending_rects.push(rect)
                 }
             },
             "m" => {
@@ -2035,7 +2043,7 @@ priv fn interpret_ops(
                 }
                 st.pending_lines.clear()
                 st.pending_subpaths.clear()
-                for i in 0..st.pending_rects.len() { rects.push(st.pending_rects[i]) }
+                for i in 0..st.pending_rects.len() { painted_rects.push(st.pending_rects[i]) }
                 st.pending_rects.clear()
                 st.path_start = .None
                 st.path_current = .None
@@ -2051,7 +2059,7 @@ priv fn interpret_ops(
                     if axis_rect_from_segs(sub, st.ctm, page_num) is .Some(r) { fill_rects.push(r) }
                 }
                 st.pending_subpaths.clear()
-                for i in 0..st.pending_rects.len() { rects.push(st.pending_rects[i]) }
+                for i in 0..st.pending_rects.len() { painted_rects.push(st.pending_rects[i]) }
                 st.pending_rects.clear()
                 st.pending_lines.clear()
                 st.path_start = .None
@@ -2074,7 +2082,7 @@ priv fn interpret_ops(
                 }
                 st.pending_lines.clear()
                 st.pending_subpaths.clear()
-                for i in 0..st.pending_rects.len() { rects.push(st.pending_rects[i]) }
+                for i in 0..st.pending_rects.len() { painted_rects.push(st.pending_rects[i]) }
                 st.pending_rects.clear()
                 st.path_start = .None
                 st.path_current = .None
@@ -2284,7 +2292,7 @@ priv fn emit_actual_text(
     let geom = run_geometry(combined, if advance_ts is .Some(_) { .Some(adv) } else { .None }, at.estimate_ts * reflection, rendered_size, font.type3_y_flip)
     cast_rotation_vote(mut st, combined, paint_size * paint_scale)
     note_rtl_vote(mut votes, items.len(), at.text, combined, st.text_rendering_mode, st.fill_is_white)
-    let display = font.display_name()
+    let display = item_font_name(font.resource_name, font.base_font)
     let mcid: Option<i64> = if at.mcid is .Some(m) { .Some(m) } else { current_mcid(st) }
     let paint = if at.glyph_paint is .Some(p) { p } else { st.paint }
     let painted_bold = at.glyph_count > 0 && paint_is_paintable_subtype(font.subtype) && paint_adds_bold(paint, at.text, rendered_size, font.base_font, st.ctm)
@@ -2590,7 +2598,7 @@ priv fn push_text_item(
     page_num: u32,
     mut items: Vec<TextItem>,
 ) {
-    let display = font.display_name()
+    let display = item_font_name(font.resource_name, font.base_font)
     let painted_bold = paint_is_paintable_subtype(font.subtype) && paint_adds_bold(st.paint, text, rendered_size, font.base_font, st.ctm)
     let base_bold_source: Option<BoldSource> = if font.bold_source is .Some(bs) { .Some(bs) } else if font.is_bold { .Some(.FontName) } else { .None }
     let bold_source: Option<BoldSource> = if base_bold_source is .Some(_) { base_bold_source } else if painted_bold { .Some(.Painted) } else { .None }
