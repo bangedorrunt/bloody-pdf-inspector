@@ -3,10 +3,22 @@ namespace pdf_inspector
 // Core line-to-markdown conversion loop with table/image interleaving.
 // Ported from reference/pdf-inspector/src/markdown/convert.rs.
 
+pub const CHART_SEPARATOR_PAD: f32 = 8.0
+
+pub struct ChartProseOrder {
+    pub split_x: f32
+    pub chart_region: (f32, f32, f32, f32)
+}
+
 pub struct PositionedMarkdown {
     pub y: f32
     pub x: f32
     pub markdown: str
+    pub chart_order: Option<ChartProseOrder>
+}
+
+pub fn PositionedMarkdown.new(y: f32, x: f32, markdown: str, chart_order: Option<ChartProseOrder>) -> PositionedMarkdown {
+    PositionedMarkdown { y, x, markdown: markdown.clone(), chart_order: chart_order.clone() }
 }
 
 pub fn starts_with_section_number(t: str) -> bool {
@@ -502,13 +514,199 @@ pub fn detect_overused_struct_heading_levels(lines: Vec<TextLine>, struct_roles:
     overused
 }
 
+pub fn chart_stream_position(y: f32, x: f32, claimed_by_chart: bool, order: ChartProseOrder) -> (u8, u8) {
+    let (_x0, y0, _x1, y1) = order.chart_region
+    let low = std.f32.min(y0, y1) - CHART_SEPARATOR_PAD
+    let high = std.f32.max(y0, y1) + CHART_SEPARATOR_PAD
+    let in_chart_zone = claimed_by_chart || (y >= low && y <= high)
+    let zone: u8 = if in_chart_zone { 1u8 } else if y > high { 0u8 } else { 2u8 }
+    let column: u8 = if in_chart_zone || x < order.split_x { 0u8 } else { 1u8 }
+    (zone, column)
+}
+
+pub fn positioned_block_precedes_line(block: PositionedMarkdown, line: TextLine) -> bool {
+    let order = match block.chart_order {
+        .Some(o) => o,
+        .None => return block.y > line.y,
+    }
+    let line_x = if line.items.len() > 0 { line.items[0].x } else { 0.0 }
+    let line_claimed_by_chart = false
+    for item in line.items {
+        if item_is_in_chart_region(item, [order.chart_region]) { line_claimed_by_chart = true; break }
+    }
+    let block_position = chart_stream_position(block.y, block.x, false, order)
+    let line_position = chart_stream_position(line.y, line_x, line_claimed_by_chart, order)
+    if block_position.0 != line_position.0 { return block_position.0 < line_position.0 }
+    if block_position.1 != line_position.1 { return block_position.1 < line_position.1 }
+    block.y > line.y
+}
+
+priv fn compare_positioned_blocks(a: (u8, u64, PositionedMarkdown), b: (u8, u64, PositionedMarkdown)) -> bool {
+    let (a_kind, a_idx, a_block) = a
+    let (b_kind, b_idx, b_block) = b
+    match (a_block.chart_order, b_block.chart_order) {
+        (.Some(a_order), .Some(b_order)) => {
+            let a_pos = chart_stream_position(a_block.y, a_block.x, false, a_order)
+            let b_pos = chart_stream_position(b_block.y, b_block.x, false, b_order)
+            if a_pos.0 != b_pos.0 { return a_pos.0 < b_pos.0 }
+            if a_pos.1 != b_pos.1 { return a_pos.1 < b_pos.1 }
+            if b_block.y != a_block.y { return b_block.y < a_block.y }
+            if a_block.x != b_block.x { return a_block.x < b_block.x }
+            if a_kind != b_kind { return a_kind < b_kind }
+            a_idx < b_idx
+        },
+        _ => {
+            if a_kind != b_kind { return a_kind < b_kind }
+            a_idx < b_idx
+        },
+    }
+}
+
+pub fn positioned_blocks_for_page(
+    page: u32,
+    page_tables: Vec<(u32, Vec<PositionedMarkdown>)>,
+    page_images: Vec<(u32, Vec<PositionedMarkdown>)>,
+) -> Vec<(u8, u64, PositionedMarkdown)> {
+    let blocks: Vec<(u8, u64, PositionedMarkdown)> = []
+    for i in 0..page_tables.len() {
+        if page_tables[i].0 != page { continue }
+        let tables = page_tables[i].1.clone()
+        for ti in 0..tables.len() { blocks.push((0u8, ti, tables[ti].clone())) }
+    }
+    for i in 0..page_images.len() {
+        if page_images[i].0 != page { continue }
+        let images = page_images[i].1.clone()
+        for ii in 0..images.len() { blocks.push((1u8, ii, images[ii].clone())) }
+    }
+    // insertion sort with compare_positioned_blocks
+    for a in 1..blocks.len() {
+        let key = blocks[a].clone()
+        let b = a
+        while b > 0 && compare_positioned_blocks(key.clone(), blocks[b - 1u64].clone()) {
+            blocks[b] = blocks[b - 1u64].clone()
+            b -= 1
+        }
+        blocks[b] = key
+    }
+    blocks
+}
+
+pub fn count_table_columns(table_md: str) -> u64 {
+    let lines = table_md.split("\n")
+    if lines.len() < 2u64 { return 0u64 }
+    let sep_line = lines[1]
+    if !sep_line.contains("---") { return 0u64 }
+    let pipes: u64 = 0u64
+    for c in sep_line.chars() { if c == 124u32 { pipes += 1u64 } }
+    if pipes >= 2u64 { pipes - 1u64 } else { 0u64 }
+}
+
+pub fn merge_continuation_tables(
+    page_tables: Vec<(u32, Vec<PositionedMarkdown>)>,
+    table_only_pages: Vec<u32>,
+) -> Vec<(u32, Vec<PositionedMarkdown>)> {
+    let sorted_pages: Vec<u32> = []
+    for pair in page_tables {
+        if !conv_contains_u32(sorted_pages, pair.0) { sorted_pages.push(pair.0) }
+    }
+    sorted_pages.sort()
+    if sorted_pages.len() < 2u64 { return page_tables.clone() }
+    let tables = page_tables.clone()
+    let i: u64 = 0u64
+    while i < sorted_pages.len() {
+        let first_page = sorted_pages[i]
+        let first_tables = page_tables_for(tables.clone(), first_page)
+        if first_tables.len() != 1u64 { i += 1u64; continue }
+        if !conv_contains_u32(table_only_pages, first_page) { i += 1u64; continue }
+        let first_col_count = count_table_columns(first_tables[0].markdown)
+        if first_col_count == 0u64 { i += 1u64; continue }
+        let continuation_pages: Vec<u32> = []
+        let j = i + 1u64
+        while j < sorted_pages.len() {
+            let next_page = sorted_pages[j]
+            let prev_page = if continuation_pages.len() == 0 { first_page } else { continuation_pages[continuation_pages.len() - 1u64] }
+            if next_page != prev_page + 1u32 { break }
+            if !conv_contains_u32(table_only_pages, next_page) { break }
+            let next_tables = page_tables_for(tables.clone(), next_page)
+            if next_tables.len() != 1u64 { break }
+            let next_col_count = count_table_columns(next_tables[0].markdown)
+            if next_col_count != first_col_count { break }
+            continuation_pages.push(next_page)
+            j += 1u64
+        }
+        if continuation_pages.len() > 0u64 {
+            let extra_rows = ""
+            for ci in 0..continuation_pages.len() {
+                let cont_tables = page_tables_for(tables.clone(), continuation_pages[ci])
+                if cont_tables.len() > 0u64 {
+                    let table_md = cont_tables[0].markdown
+                    let lines = table_md.split("\n")
+                    for li in 0..lines.len() {
+                        if li >= 2u64 {
+                            extra_rows.push(lines[li])
+                            extra_rows.push("\n")
+                        }
+                    }
+                }
+            }
+            for ti in 0..tables.len() {
+                if tables[ti].0 == first_page && tables[ti].1.len() > 0u64 {
+                    tables[ti].1[0].markdown.push(extra_rows)
+                    break
+                }
+            }
+            let kept: Vec<(u32, Vec<PositionedMarkdown>)> = []
+            for ti in 0..tables.len() {
+                if !conv_contains_u32(continuation_pages, tables[ti].0) { kept.push(tables[ti].clone()) }
+            }
+            tables = kept
+            i = j
+        } else {
+            i += 1u64
+        }
+    }
+    tables
+}
+
+priv fn flush_page_blocks_full(
+    page: u32,
+    page_blocks: Vec<(u32, Vec<(u8, u64, PositionedMarkdown)>)>,
+    mut inserted_tables: Vec<(u32, u64)>,
+    mut inserted_images: Vec<(u32, u64)>,
+    mut output: str,
+    mut in_paragraph: bool,
+) {
+    for bi in 0..page_blocks.len() {
+        if page_blocks[bi].0 != page { continue }
+        let blocks = page_blocks[bi].1.clone()
+        for k in 0..blocks.len() {
+            let (kind, idx, block) = blocks[k]
+            let already = if kind == 0u8 {
+                contains_pair(inserted_tables, page, idx)
+            } else {
+                contains_pair(inserted_images, page, idx)
+            }
+            if already { continue }
+            if in_paragraph {
+                output.push("\n\n")
+                in_paragraph = false
+            }
+            output.push("\n")
+            output.push(block.markdown)
+            output.push("\n")
+            if kind == 0u8 { inserted_tables.push((page, idx)) }
+            else { inserted_images.push((page, idx)) }
+        }
+    }
+}
+
 pub fn to_markdown_from_lines_with_tables_and_images(
     lines: Vec<TextLine>,
     options: MarkdownOptions,
     page_tables: Vec<(u32, Vec<PositionedMarkdown>)>,
     page_images: Vec<(u32, Vec<PositionedMarkdown>)>,
 ) -> str {
-    to_markdown_from_lines_with_tables_and_images_roles(lines, options, page_tables, page_images, .None)
+    to_markdown_from_lines_with_tables_and_images_full(lines, options, page_tables, page_images, Map.new(), [], .None)
 }
 
 pub fn to_markdown_from_lines_with_tables_and_images_roles(
@@ -516,6 +714,18 @@ pub fn to_markdown_from_lines_with_tables_and_images_roles(
     options: MarkdownOptions,
     page_tables: Vec<(u32, Vec<PositionedMarkdown>)>,
     page_images: Vec<(u32, Vec<PositionedMarkdown>)>,
+    struct_roles: Option<Map<u32, Map<i64, StructRole>>>,
+) -> str {
+    to_markdown_from_lines_with_tables_and_images_full(lines, options, page_tables, page_images, Map.new(), [], struct_roles)
+}
+
+pub fn to_markdown_from_lines_with_tables_and_images_full(
+    lines: Vec<TextLine>,
+    options: MarkdownOptions,
+    page_tables: Vec<(u32, Vec<PositionedMarkdown>)>,
+    page_images: Vec<(u32, Vec<PositionedMarkdown>)>,
+    page_chart_regions: Map<u32, Vec<(f32, f32, f32, f32)>>,
+    band_split_pages: Vec<u32>,
     struct_roles: Option<Map<u32, Map<i64, StructRole>>>,
 ) -> str {
     if lines.len() == 0 && page_tables.len() == 0 && page_images.len() == 0 { return "" }
@@ -531,17 +741,27 @@ pub fn to_markdown_from_lines_with_tables_and_images_roles(
     let lines = merge_heading_lines_roles(lines, base_size, heading_tiers, struct_roles)
     let para_threshold = compute_paragraph_threshold(lines, base_size)
     let lines = merge_wrapped_bold_heading_groups(lines, base_size, para_threshold)
-    for li in 0..lines.len() {
-    }
     let isolated_lines = find_isolated_lines(lines, base_size, para_threshold)
     let (wrapped_bold_paragraph_lines, wrapped_quoted_paragraph_lines) = find_wrapped_bold_paragraph_lines(lines, base_size, para_threshold)
     let sequence_excluded_lines: Vec<u64> = []
     for i in 0..wrapped_bold_paragraph_lines.len() { sequence_excluded_lines.push(wrapped_bold_paragraph_lines[i]) }
+    for li in 0..lines.len() {
+        let line = lines[li]
+        if page_chart_regions.lookup(line.page) is .Some(regions) {
+            let hit = false
+            for item in line.items {
+                if item_is_in_chart_region(item, regions) { hit = true; break }
+            }
+            if hit && !contains_u64_val(sequence_excluded_lines, li) { sequence_excluded_lines.push(li) }
+        }
+    }
     match struct_roles {
         .Some(roles) => {
             for li in 0..lines.len() {
                 if resolve_line_struct_role(lines[li], roles) is .Some(role) {
-                    if role.is_non_heading_content() { sequence_excluded_lines.push(li) }
+                    if role.is_non_heading_content() && !contains_u64_val(sequence_excluded_lines, li) {
+                        sequence_excluded_lines.push(li)
+                    }
                 }
             }
         },
@@ -575,6 +795,11 @@ pub fn to_markdown_from_lines_with_tables_and_images_roles(
         if !conv_contains_u32(all_content_pages, p) { all_content_pages.push(p) }
     }
     all_content_pages.sort()
+    let page_blocks: Vec<(u32, Vec<(u8, u64, PositionedMarkdown)>)> = []
+    for pi in 0..all_content_pages.len() {
+        let p = all_content_pages[pi]
+        page_blocks.push((p, positioned_blocks_for_page(p, page_tables.clone(), page_images.clone())))
+    }
 
     for line_idx in 0..lines.len() {
         let line = lines[line_idx]
@@ -584,7 +809,7 @@ pub fn to_markdown_from_lines_with_tables_and_images_roles(
                     flush_code_block(mut output, mut pending_code)
                     in_code_block = false
                 }
-                flush_page_blocks(current_page, page_tables, page_images, mut inserted_tables, mut inserted_images, mut output, mut in_paragraph)
+                flush_page_blocks_full(current_page, page_blocks.clone(), mut inserted_tables, mut inserted_images, mut output, mut in_paragraph)
                 if in_paragraph {
                     output.push("\n\n")
                     in_paragraph = false
@@ -595,7 +820,7 @@ pub fn to_markdown_from_lines_with_tables_and_images_roles(
                 let p = all_content_pages[pi]
                 if p <= current_page { continue }
                 if p >= line.page { break }
-                flush_page_blocks(p, page_tables, page_images, mut inserted_tables, mut inserted_images, mut output, mut in_paragraph)
+                flush_page_blocks_full(p, page_blocks.clone(), mut inserted_tables, mut inserted_images, mut output, mut in_paragraph)
                 if in_paragraph {
                     output.push("\n\n")
                     in_paragraph = false
@@ -613,52 +838,48 @@ pub fn to_markdown_from_lines_with_tables_and_images_roles(
             }
         }
 
-        // Insert tables and images that precede this line.
-        let tables = page_tables_for(page_tables, current_page)
-        for ti in 0..tables.len() {
-            if tables[ti].y > line.y && !contains_pair(inserted_tables, current_page, ti) {
-                if in_code_block {
-                    flush_code_block(mut output, mut pending_code)
-                    in_code_block = false
+        // Insert tables and images through one ordered stream.
+        for bi in 0..page_blocks.len() {
+            if page_blocks[bi].0 != current_page { continue }
+            let blocks = page_blocks[bi].1.clone()
+            for k in 0..blocks.len() {
+                let (kind, idx, block) = blocks[k]
+                let already = if kind == 0u8 {
+                    contains_pair(inserted_tables, current_page, idx)
+                } else {
+                    contains_pair(inserted_images, current_page, idx)
                 }
-                if in_paragraph {
-                    output.push("\n\n")
-                    in_paragraph = false
-                    paragraph_in_wrapped_bold_run = false
+                if positioned_block_precedes_line(block, line) && !already {
+                    if in_code_block {
+                        flush_code_block(mut output, mut pending_code)
+                        in_code_block = false
+                    }
+                    if in_paragraph {
+                        output.push("\n\n")
+                        in_paragraph = false
+                        paragraph_in_wrapped_bold_run = false
+                    }
+                    output.push("\n")
+                    output.push(block.markdown)
+                    output.push("\n")
+                    if kind == 0u8 { inserted_tables.push((current_page, idx)) }
+                    else { inserted_images.push((current_page, idx)) }
                 }
-                output.push("\n")
-                output.push(tables[ti].markdown)
-                output.push("\n")
-                inserted_tables.push((current_page, ti))
-            }
-        }
-        let images = page_images_for(page_images, current_page)
-        for ii in 0..images.len() {
-            if images[ii].y > line.y && !contains_pair(inserted_images, current_page, ii) {
-                if in_code_block {
-                    flush_code_block(mut output, mut pending_code)
-                    in_code_block = false
-                }
-                if in_paragraph {
-                    output.push("\n\n")
-                    in_paragraph = false
-                    paragraph_in_wrapped_bold_run = false
-                }
-                output.push("\n")
-                output.push(images[ii].markdown)
-                output.push("\n")
-                inserted_images.push((current_page, ii))
             }
         }
 
         let y_gap = prev_y - line.y
         let line_x = if line.items.len() > 0 { line.items[0].x } else { 0.0 }
         let is_para_break = std.f32.abs(y_gap) > para_threshold
+        let is_band_switch = conv_contains_u32(band_split_pages, line.page)
+            && std.f32.abs(y_gap) <= para_threshold
+            && std.f32.abs(prev_x - line_x) > 50.0
+            && prev_y < 1.0e29
         let line_all_bold = line.items.len() > 0
         for k in 0..line.items.len() { if !line.items[k].is_bold { line_all_bold = false; break } }
         let line_in_wrapped_bold_run = contains_u64_val(wrapped_bold_paragraph_lines, line_idx)
         let is_bold_to_regular_break = in_paragraph && paragraph_in_wrapped_bold_run && !line_in_wrapped_bold_run && !line_all_bold && y_gap > base_size * 1.2 && y_gap <= para_threshold
-        if (is_para_break || is_bold_to_regular_break) && in_paragraph {
+        if (is_para_break || is_band_switch || is_bold_to_regular_break) && in_paragraph {
             output.push("\n\n")
             in_paragraph = false
             paragraph_in_wrapped_bold_run = false
@@ -678,22 +899,11 @@ pub fn to_markdown_from_lines_with_tables_and_images_roles(
             .Some(roles) => resolve_line_struct_role(line, roles),
             .None => .None,
         }
-        let struct_is_code = match struct_role {
-            .Some(r) => r is .Code,
-            .None => false,
-        }
-        let struct_is_caption = match struct_role {
-            .Some(r) => r is .Caption,
-            .None => false,
-        }
-        let struct_is_li = match struct_role {
-            .Some(r) => r is .LI,
-            .None => false,
-        }
-        let non_heading_role = match struct_role {
-            .Some(r) => r.is_non_heading_content(),
-            .None => false,
-        }
+        let struct_is_code = match struct_role { .Some(r) => r is .Code, .None => false }
+        let struct_is_caption = match struct_role { .Some(r) => r is .Caption, .None => false }
+        let struct_is_li = match struct_role { .Some(r) => r is .LI, .None => false }
+        let struct_is_blockquote = match struct_role { .Some(r) => r is .BlockQuote, .None => false }
+        let non_heading_role = match struct_role { .Some(r) => r.is_non_heading_content(), .None => false }
         let struct_heading: Option<u64> = match struct_role {
             .Some(r) => match struct_role_heading_level(r) {
                 .Some(level) => {
@@ -704,7 +914,7 @@ pub fn to_markdown_from_lines_with_tables_and_images_roles(
             .None => .None,
         }
         let is_code_line = struct_is_code || (options.detect_code && (in_code_block || !in_paragraph) && line_is_monospace(line))
-        if !in_code_block && !is_code_line && !is_para_break && is_leader_continuation(plain_trimmed) && extend_leader(mut output, plain_trimmed) {
+        if !in_code_block && !is_code_line && !is_para_break && !is_band_switch && is_leader_continuation(plain_trimmed) && extend_leader(mut output, plain_trimmed) {
             prev_y = prior_y
             prev_x = prior_x
             continue
@@ -846,6 +1056,18 @@ pub fn to_markdown_from_lines_with_tables_and_images_roles(
             }
         }
 
+        if struct_is_blockquote {
+            if in_paragraph {
+                output.push("\n\n")
+                in_paragraph = false
+                paragraph_in_wrapped_bold_run = false
+            }
+            output.push("> ")
+            output.push(trimmed)
+            output.push("\n")
+            continue
+        }
+
         if is_code_line {
             if in_paragraph {
                 output.push("\n\n")
@@ -870,11 +1092,11 @@ pub fn to_markdown_from_lines_with_tables_and_images_roles(
     }
 
     if in_code_block { flush_code_block(mut output, mut pending_code) }
-    flush_page_blocks(current_page, page_tables, page_images, mut inserted_tables, mut inserted_images, mut output, mut in_paragraph)
+    flush_page_blocks_full(current_page, page_blocks.clone(), mut inserted_tables, mut inserted_images, mut output, mut in_paragraph)
     for pi in 0..all_content_pages.len() {
         let p = all_content_pages[pi]
         if p <= current_page { continue }
-        flush_page_blocks(p, page_tables, page_images, mut inserted_tables, mut inserted_images, mut output, mut in_paragraph)
+        flush_page_blocks_full(p, page_blocks.clone(), mut inserted_tables, mut inserted_images, mut output, mut in_paragraph)
     }
     if in_paragraph { output.push("\n") }
     clean_markdown(output, options)

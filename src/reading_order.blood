@@ -1,0 +1,384 @@
+namespace pdf_inspector
+
+// Region-graph evidence for page reading order.
+// Ported from reference/pdf-inspector/src/extractor/reading_order.rs.
+
+pub const RO_MIN_IMAGE_WIDTH: f32 = 60.0
+pub const RO_MIN_IMAGE_HEIGHT: f32 = 40.0
+pub const RO_MIN_ROW_GUTTER: f32 = 8.0
+pub const RO_SPLIT_CLUSTER_TOLERANCE: f32 = 20.0
+pub const RO_MIN_ALIGNED_ROWS: u64 = 4
+
+pub struct ColumnFlowBand {
+    pub split_x: f32
+    pub y_bottom: f32
+    pub y_top: f32
+}
+
+pub struct RegionNode {
+    pub full_width: bool
+    pub items: Vec<TextItem>
+}
+
+priv fn ro_page_x_bounds(items: [TextItem], images: [(f32, f32, f32, f32)]) -> Option<(f32, f32)> {
+    let text_min: f32 = std.f32.INFINITY
+    let text_max: f32 = std.f32.NEG_INFINITY
+    for item in items {
+        if item.x < text_min { text_min = item.x }
+        let r = item.x + effective_width(item)
+        if r > text_max { text_max = r }
+    }
+    let image_min: f32 = std.f32.INFINITY
+    let image_max: f32 = std.f32.NEG_INFINITY
+    for reg in images {
+        let lo = std.f32.min(reg.0, reg.2)
+        let hi = std.f32.max(reg.0, reg.2)
+        if lo < image_min { image_min = lo }
+        if hi > image_max { image_max = hi }
+    }
+    let x_min = std.f32.min(text_min, image_min)
+    let x_max = std.f32.max(text_max, image_max)
+    if std.f32.is_finite(x_min) && std.f32.is_finite(x_max) && x_max > x_min {
+        .Some((x_min, x_max))
+    } else {
+        .None
+    }
+}
+
+priv fn ro_group_rows(items: [TextItem]) -> Vec<(f32, Vec<u64>)> {
+    let y_tolerance: f32 = 3.0
+    let order: Vec<u64> = []
+    for i in 0..items.len() { order.push(i) }
+    order.sort_by { a, b =>
+        let ya = items[a].line_y()
+        let yb = items[b].line_y()
+        if ya > yb { .Less } else if ya < yb { .Greater } else { .Equal }
+    }
+    let rows: Vec<(f32, Vec<u64>)> = []
+    for idx in order {
+        let iy = items[idx].line_y()
+        let merged = false
+        if rows.len() > 0 {
+            let last = rows.len() - 1u64
+            if std.f32.abs(rows[last].0 - iy) <= y_tolerance {
+                rows[last].1.push(idx)
+                let sum: f32 = 0.0
+                for k in 0..rows[last].1.len() { sum += items[rows[last].1[k]].line_y() }
+                rows[last].0 = sum / rows[last].1.len().to_f32()
+                merged = true
+            }
+        }
+        if !merged {
+            rows.push((iy, [idx]))
+        }
+    }
+    for r in 0..rows.len() {
+        let members = rows[r].1.clone()
+        members.sort_by { a, b =>
+            if items[a].x < items[b].x { .Less } else if items[a].x > items[b].x { .Greater } else { .Equal }
+        }
+        rows[r].1 = members
+    }
+    rows
+}
+
+priv fn ro_side_is_prose(items: [TextItem], indices: [u64]) -> bool {
+    let text = ""
+    for k in 0..indices.len() {
+        if k > 0u64 { text.push(" ") }
+        text.push(items[indices[k]].text.trim())
+    }
+    let alphabetic_count: u64 = 0
+    let cjk_count: u64 = 0
+    for c in text.chars() {
+        if std.text.is_alphabetic(c) { alphabetic_count += 1 }
+        if is_cjk_char(c) { cjk_count += 1 }
+    }
+    (text.split_whitespace().len() >= 3u64 || cjk_count >= 10u64) && alphabetic_count >= 10u64
+}
+
+priv fn ro_aligned_row_split(items: [TextItem], row_items: [u64], x_min: f32, x_max: f32) -> Option<f32> {
+    if row_items.len() < 2u64 { return .None }
+    let page_width = x_max - x_min
+    let center_low = x_min + page_width * 0.25
+    let center_high = x_min + page_width * 0.75
+    let best_split: Option<f32> = .None
+    let best_gap: f32 = -1.0
+    for k in 0..(row_items.len() - 1u64) {
+        let left_idx = row_items[k]
+        let right_idx = row_items[k + 1u64]
+        let left_end = items[left_idx].x + effective_width(items[left_idx])
+        let right_start = items[right_idx].x
+        let gap = right_start - left_end
+        let split_x = (left_end + right_start) / 2.0
+        if gap < RO_MIN_ROW_GUTTER || split_x < center_low || split_x > center_high { continue }
+        let left: Vec<u64> = []
+        let right: Vec<u64> = []
+        for idx in row_items {
+            let cx = items[idx].x + effective_width(items[idx]) / 2.0
+            if cx < split_x { left.push(idx) } else { right.push(idx) }
+        }
+        if ro_side_is_prose(items, left) && ro_side_is_prose(items, right) {
+            if gap > best_gap {
+                best_gap = gap
+                best_split = .Some(split_x)
+            }
+        }
+    }
+    best_split
+}
+
+priv fn ro_local_flow_below_full_width_image(
+    items: [TextItem],
+    images: [(f32, f32, f32, f32)],
+    x_min: f32,
+    x_max: f32,
+) -> Option<ColumnFlowBand> {
+    let page_width = x_max - x_min
+    let full_width_images: Vec<(f32, f32, f32, f32)> = []
+    for reg in images {
+        let width = std.f32.abs(reg.2 - reg.0)
+        let height = std.f32.abs(reg.3 - reg.1)
+        if width >= page_width * 0.65 && height >= 60.0 { full_width_images.push(reg) }
+    }
+    if full_width_images.len() != 1u64 { return .None }
+    let (image_x0, _iy0, image_x1, _iy1) = full_width_images[0]
+    let anchor_width = std.f32.abs(image_x1 - image_x0)
+    let anchor_height = std.f32.abs(full_width_images[0].3 - full_width_images[0].1)
+    if anchor_width < page_width * 0.85
+        || anchor_height < anchor_width * 0.85
+        || anchor_height > anchor_width * 1.2
+    {
+        return .None
+    }
+    let image_bottom: f32 = std.f32.NEG_INFINITY
+    for reg in full_width_images {
+        let b = std.f32.min(reg.1, reg.3)
+        if b > image_bottom { image_bottom = b }
+    }
+    if !std.f32.is_finite(image_bottom) { return .None }
+    let below: Vec<TextItem> = []
+    for item in items {
+        if item.y < image_bottom && item.y >= image_bottom - 220.0 { below.push(item.clone()) }
+    }
+    let rows = ro_group_rows(below)
+    let candidates: Vec<(f32, f32)> = []
+    for row in rows {
+        if ro_aligned_row_split(below, row.1, x_min, x_max) is .Some(split) {
+            candidates.push((split, row.0))
+        }
+    }
+    if candidates.len() < RO_MIN_ALIGNED_ROWS { return .None }
+    let clusters: Vec<Vec<(f32, f32)>> = []
+    for candidate in candidates {
+        let placed = false
+        for ci in 0..clusters.len() {
+            let mean: f32 = {
+                let sum: f32 = 0.0
+                for entry in clusters[ci] { sum += entry.0 }
+                sum / clusters[ci].len().to_f32()
+            }
+            if std.f32.abs(mean - candidate.0) <= RO_SPLIT_CLUSTER_TOLERANCE {
+                clusters[ci].push(candidate)
+                placed = true
+                break
+            }
+        }
+        if !placed { clusters.push([candidate]) }
+    }
+    let dominant_idx: Option<u64> = .None
+    let dominant_len: u64 = 0
+    for ci in 0..clusters.len() {
+        if clusters[ci].len() > dominant_len {
+            dominant_len = clusters[ci].len()
+            dominant_idx = .Some(ci)
+        }
+    }
+    let .Some(di) = dominant_idx else { return .None }
+    if dominant_len < RO_MIN_ALIGNED_ROWS { return .None }
+    let dominant = clusters[di].clone()
+    let split_sum: f32 = 0.0
+    for entry in dominant { split_sum += entry.0 }
+    let split_x = split_sum / dominant.len().to_f32()
+    let y_top_max: f32 = std.f32.NEG_INFINITY
+    let y_bottom_min: f32 = std.f32.INFINITY
+    for entry in dominant {
+        if entry.1 > y_top_max { y_top_max = entry.1 }
+        if entry.1 < y_bottom_min { y_bottom_min = entry.1 }
+    }
+    let y_top = y_top_max + 3.0
+    let image_gap = image_bottom - y_top
+    if !(image_gap >= 60.0 && image_gap <= 120.0) { return .None }
+    let y_bottom = y_bottom_min - 3.0
+    if y_top - y_bottom > 130.0 { return .None }
+    .Some(ColumnFlowBand { split_x, y_bottom, y_top })
+}
+
+priv fn ro_paired_column_images(
+    items: [TextItem],
+    images: [(f32, f32, f32, f32)],
+    split_x: f32,
+    x_min: f32,
+    x_max: f32,
+) -> Option<ColumnFlowBand> {
+    let page_width = x_max - x_min
+    if split_x < x_min + page_width * 0.4 || split_x > x_min + page_width * 0.6 { return .None }
+    let qualifying: Vec<(f32, f32, f32, f32)> = []
+    for reg in images {
+        let image_left = std.f32.min(reg.0, reg.2)
+        let image_right = std.f32.max(reg.0, reg.2)
+        let confined = image_right <= split_x || image_left >= split_x
+        if confined
+            && std.f32.abs(reg.2 - reg.0) >= RO_MIN_IMAGE_WIDTH
+            && std.f32.abs(reg.3 - reg.1) >= RO_MIN_IMAGE_HEIGHT
+        {
+            qualifying.push(reg)
+        }
+    }
+    let wide_images: Vec<(f32, f32, f32, f32)> = []
+    for reg in qualifying {
+        if std.f32.abs(reg.2 - reg.0) >= page_width * 0.35 { wide_images.push(reg) }
+    }
+    if qualifying.len() < 3u64 || wide_images.len() < 3u64 { return .None }
+    let has_left = false
+    let has_right = false
+    for reg in qualifying {
+        if (reg.0 + reg.2) / 2.0 < split_x { has_left = true } else { has_right = true }
+    }
+    if !has_left || !has_right { return .None }
+    let image_y_min: f32 = std.f32.INFINITY
+    let image_y_max: f32 = std.f32.NEG_INFINITY
+    for reg in wide_images {
+        let lo = std.f32.min(reg.1, reg.3)
+        let hi = std.f32.max(reg.1, reg.3)
+        if lo < image_y_min { image_y_min = lo }
+        if hi > image_y_max { image_y_max = hi }
+    }
+    let has_vertical_stack = false
+    for i in 0..wide_images.len() {
+        let left = wide_images[i]
+        for j in (i + 1u64)..wide_images.len() {
+            let right = wide_images[j]
+            let same_side = ((left.0 + left.2) / 2.0 < split_x) == ((right.0 + right.2) / 2.0 < split_x)
+            let left_center = (left.1 + left.3) / 2.0
+            let right_center = (right.1 + right.3) / 2.0
+            let left_height = std.f32.abs(left.3 - left.1)
+            let right_height = std.f32.abs(right.3 - right.1)
+            let left_lo = std.f32.min(left.1, left.3)
+            let left_hi = std.f32.max(left.1, left.3)
+            let right_lo = std.f32.min(right.1, right.3)
+            let right_hi = std.f32.max(right.1, right.3)
+            let vertical_gap = if left_hi < right_lo {
+                right_lo - left_hi
+            } else if right_hi < left_lo {
+                left_lo - right_hi
+            } else {
+                0.0
+            }
+            if same_side
+                && std.f32.abs(left_center - right_center) >= std.f32.min(left_height, right_height) * 0.5
+                && vertical_gap <= std.f32.max(left_height, right_height) * 0.5
+            {
+                has_vertical_stack = true
+            }
+        }
+    }
+    if image_y_max - image_y_min < page_width * 0.45 || !has_vertical_stack { return .None }
+    let y_top_max: f32 = std.f32.NEG_INFINITY
+    for reg in qualifying {
+        let hi = std.f32.max(reg.1, reg.3)
+        if hi > y_top_max { y_top_max = hi }
+    }
+    let y_top = y_top_max + 3.0
+    let y_bottom_min: f32 = std.f32.INFINITY
+    for item in items {
+        let item_right = item.x + effective_width(item)
+        if item.y <= y_top && (item_right <= split_x || item.x >= split_x) {
+            if item.y < y_bottom_min { y_bottom_min = item.y }
+        }
+    }
+    if !std.f32.is_finite(y_bottom_min) { return .None }
+    let y_bottom = y_bottom_min - 3.0
+    let left_rows = ro_distinct_rows(items, split_x, y_top, false)
+    let right_rows = ro_distinct_rows(items, split_x, y_top, true)
+    let line_balance = std.num.min<u64>(left_rows, right_rows).to_f32()
+        / std.num.max<u64>(std.num.max<u64>(left_rows, right_rows), 1u64).to_f32()
+    if left_rows >= 5u64 && right_rows >= 5u64 && line_balance < 0.55 {
+        .Some(ColumnFlowBand { split_x, y_bottom, y_top })
+    } else {
+        .None
+    }
+}
+
+priv fn ro_distinct_rows(items: [TextItem], split_x: f32, y_top: f32, right: bool) -> u64 {
+    let ys: Vec<f32> = []
+    for item in items {
+        let cx = item.x + effective_width(item) / 2.0
+        if item.y <= y_top && (cx >= split_x) == right { ys.push(item.y) }
+    }
+    ys.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let distinct: Vec<f32> = []
+    for y in ys {
+        if distinct.len() == 0 || std.f32.abs(distinct[distinct.len() - 1u64] - y) > 3.0 {
+            distinct.push(y)
+        }
+    }
+    distinct.len()
+}
+
+pub fn infer_image_anchored_flow(
+    items: [TextItem],
+    images: [(f32, f32, f32, f32)],
+    detected_split: Option<f32>,
+) -> Option<ColumnFlowBand> {
+    if items.len() == 0 || images.len() == 0 { return .None }
+    let .Some((x_min, x_max)) = ro_page_x_bounds(items, images) else { return .None }
+    match detected_split {
+        .Some(split_x) => {
+            if ro_paired_column_images(items, images, split_x, x_min, x_max) is .Some(band) {
+                return .Some(band)
+            }
+        },
+        .None => {},
+    }
+    ro_local_flow_below_full_width_image(items, images, x_min, x_max)
+}
+
+pub fn build_region_graph(items: Vec<TextItem>, band: ColumnFlowBand) -> Vec<RegionNode> {
+    let above: Vec<TextItem> = []
+    let left: Vec<TextItem> = []
+    let right: Vec<TextItem> = []
+    let below: Vec<TextItem> = []
+    for item in items {
+        if item.line_y() > band.y_top {
+            above.push(item.clone())
+        } else if item.line_y() < band.y_bottom {
+            below.push(item.clone())
+        } else if item.x + effective_width(item) / 2.0 < band.split_x {
+            left.push(item.clone())
+        } else {
+            right.push(item.clone())
+        }
+    }
+    let joined = ""
+    for item in left { joined.push(item.text) }
+    for item in right { joined.push(item.text) }
+    let rtl = is_rtl_text(joined)
+    let ordered: Vec<(bool, Vec<TextItem>)> = []
+    ordered.push((true, above))
+    if rtl {
+        ordered.push((false, right))
+        ordered.push((false, left))
+    } else {
+        ordered.push((false, left))
+        ordered.push((false, right))
+    }
+    ordered.push((true, below))
+    let out: Vec<RegionNode> = []
+    for (full_width, region_items) in ordered {
+        if region_items.len() > 0 {
+            out.push(RegionNode { full_width, items: region_items.clone() })
+        }
+    }
+    out
+}
