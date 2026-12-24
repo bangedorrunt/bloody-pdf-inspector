@@ -14,7 +14,7 @@ pub fn clean_markdown(text: str, options: MarkdownOptions) -> str {
     t = remove_spaces_before_closing_brackets(t)
     t = remove_spaces_before_sentence_punctuation(t)
     while t.contains("\n\n\n") { t = t.replace("\n\n\n", "\n\n") }
-    let trimmed = t.trim()
+    let trimmed = trim_unicode(t)
     let out = trimmed.clone()
     out.push("\n")
     out

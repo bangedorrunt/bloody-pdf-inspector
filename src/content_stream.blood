@@ -521,6 +521,310 @@ pub fn clip_rect_of(st: InterpState) -> Option<ClipRect> {
     }
 }
 
+@derive(Copy)
+pub struct PaintColor {
+    pub space: u8
+    pub n: u64
+    pub values: [f32; 4]
+}
+
+pub fn paint_color_eq(a: PaintColor, b: PaintColor) -> bool {
+    a.space == b.space && a.n == b.n
+        && a.values[0] == b.values[0] && a.values[1] == b.values[1]
+        && a.values[2] == b.values[2] && a.values[3] == b.values[3]
+}
+
+@derive(Copy)
+pub struct PaintState {
+    pub render_mode: u8
+    pub fill_space: u8
+    pub fill_space_n: u64
+    pub stroke_space: u8
+    pub stroke_space_n: u64
+    pub fill: Option<PaintColor>
+    pub stroke: Option<PaintColor>
+    pub fill_srgb: Option<[u8; 3]>
+    pub stroke_srgb: Option<[u8; 3]>
+    pub width: f32
+    pub solid: bool
+    pub known_compositing: bool
+}
+
+pub fn PaintState.default() -> PaintState {
+    let black = PaintColor { space: 0u8, n: 1u64, values: [0.0, 0.0, 0.0, 0.0] }
+    PaintState {
+        render_mode: 0u8,
+        fill_space: 0u8,
+        fill_space_n: 1u64,
+        stroke_space: 0u8,
+        stroke_space_n: 1u64,
+        fill: .Some(black),
+        stroke: .Some(black),
+        fill_srgb: .Some([0u8, 0u8, 0u8]),
+        stroke_srgb: .Some([0u8, 0u8, 0u8]),
+        width: 1.0,
+        solid: true,
+        known_compositing: true,
+    }
+}
+
+priv fn paint_device_srgb(values: [f32; 4], n: u64) -> Option<[u8; 3]> {
+    if n == 1u64 {
+        let g = std.f32.clamp(values[0], 0.0, 1.0)
+        let b = std.f32.round(g * 255.0).to_u8()
+        return .Some([b, b, b])
+    }
+    if n == 3u64 {
+        let r = std.f32.round(std.f32.clamp(values[0], 0.0, 1.0) * 255.0).to_u8()
+        let g = std.f32.round(std.f32.clamp(values[1], 0.0, 1.0) * 255.0).to_u8()
+        let b = std.f32.round(std.f32.clamp(values[2], 0.0, 1.0) * 255.0).to_u8()
+        return .Some([r, g, b])
+    }
+    if n == 4u64 {
+        let k = std.f32.clamp(values[3], 0.0, 1.0)
+        let c = std.f32.round((1.0 - std.f32.min(1.0, std.f32.clamp(values[0], 0.0, 1.0) + k)) * 255.0).to_u8()
+        let m = std.f32.round((1.0 - std.f32.min(1.0, std.f32.clamp(values[1], 0.0, 1.0) + k)) * 255.0).to_u8()
+        let y = std.f32.round((1.0 - std.f32.min(1.0, std.f32.clamp(values[2], 0.0, 1.0) + k)) * 255.0).to_u8()
+        return .Some([c, m, y])
+    }
+    .None
+}
+
+priv fn paint_set_color(space: u8, space_n: u64, operands: Vec<Operand>) -> Option<PaintColor> {
+    if space == 255u8 || space == 4u8 { return .None }
+    if operands.len() != space_n { return .None }
+    let values: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..operands.len() {
+        let .Some(v) = operand_num(operands[i]) else { return .None }
+        if !std.f32.is_finite(v) || v < 0.0 || v > 1.0 { return .None }
+        values[i] = v
+    }
+    .Some(PaintColor { space, n: space_n, values })
+}
+
+priv fn paint_srgb_of(space: u8, space_n: u64, operands: Vec<Operand>) -> Option<[u8; 3]> {
+    if operands.len() > 4 { return .None }
+    if space == 255u8 || space == 4u8 { return .None }
+    if operands.len() != space_n { return .None }
+    let values: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..operands.len() {
+        let .Some(v) = operand_num(operands[i]) else { return .None }
+        if !std.f32.is_finite(v) { return .None }
+        values[i] = v
+    }
+    paint_device_srgb(values, space_n)
+}
+
+priv fn paint_initial_srgb(space: u8, space_n: u64) -> Option<[u8; 3]> {
+    if space == 0u8 || space == 1u8 || space == 2u8 { return .Some([0u8, 0u8, 0u8]) }
+    if space == 3u8 {
+        if space_n == 4u64 { return paint_device_srgb([0.0, 0.0, 0.0, 0.0], 4u64) }
+        return .Some([0u8, 0u8, 0u8])
+    }
+    .None
+}
+
+priv fn paint_lookup_space(mut d: PdfDoc, resources: Option<pdf.ObjId>, name: str) -> (u8, u64) {
+    if name == "DeviceGray" { return (0u8, 1u64) }
+    if name == "DeviceRGB" { return (1u8, 3u64) }
+    if name == "DeviceCMYK" { return (2u8, 4u64) }
+    if resources is .Some(res_id) {
+        if dict_get_dict(mut d, res_id, "ColorSpace") is .Some(cs_dict) {
+            if dict_get(mut d, cs_dict, name) is .Some(obj) {
+                let resolved = pdf.resolve_obj(d.data, mut d.doc, obj) ?? obj
+                match pdf.arena_get(d.doc.arena, resolved) {
+                    .Name { .. } => {
+                        if obj_name(mut d, resolved) is .Some(nm) {
+                            if nm == "DeviceGray" { return (0u8, 1u64) }
+                            if nm == "DeviceRGB" { return (1u8, 3u64) }
+                            if nm == "DeviceCMYK" { return (2u8, 4u64) }
+                        }
+                    },
+                    .Array { .. } => {
+                        if obj_array_items(mut d, resolved) is .Some(arr) && arr.len() >= 2 {
+                            let fam = obj_name(mut d, arr[0]) ?? ""
+                            if fam == "ICCBased" {
+                                let prof = pdf.resolve_obj(d.data, mut d.doc, arr[1]) ?? arr[1]
+                                if dict_get_int(mut d, prof, "N") is .Some(n) {
+                                    if n == 1 || n == 3 || n == 4 { return (3u8, n.to_u64()) }
+                                }
+                                return (255u8, 0u64)
+                            }
+                            if fam == "Indexed" || fam == "I" { return (4u8, 1u64) }
+                            return (255u8, 0u64)
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    (255u8, 0u64)
+}
+
+priv fn paint_dict_entries(mut d: PdfDoc, dict_id: pdf.ObjId) -> Vec<(str, pdf.ObjId)> {
+    let out: Vec<(str, pdf.ObjId)> = []
+    match pdf.arena_get(d.doc.arena, dict_id) {
+        .Dict { start, len } => {
+            let view = d.doc.arena.entries.view_of()
+            let s = start.to_u64()
+            let n = len.to_u64()
+            if s <= view.len() && n <= view.len() - s {
+                for i in 0..n {
+                    let e = view[s + i]
+                    let key = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), e.key)
+                    out.push((key, e.val))
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn paint_extgstate_harmless(mut d: PdfDoc, resources: Option<pdf.ObjId>, name: str) -> bool {
+    if resources is .Some(res_id) {
+        if dict_get_dict(mut d, res_id, "ExtGState") is .Some(gs_dict) {
+            if dict_get(mut d, gs_dict, name) is .Some(obj) {
+                let resolved = pdf.resolve_obj(d.data, mut d.doc, obj) ?? obj
+                if pdf.arena_get(d.doc.arena, resolved) is .Dict { .. } {
+                    let harmless = true
+                    let entries = paint_dict_entries(mut d, resolved)
+                    for i in 0..entries.len() {
+                        let (key, val) = entries[i]
+                        let rv = pdf.resolve_obj(d.data, mut d.doc, val) ?? val
+                        if key == "Type" {
+                            if obj_name(mut d, rv) is .Some(nm) {
+                                if nm != "ExtGState" { harmless = false; break }
+                            } else { harmless = false; break }
+                        } else if key == "SM" {
+                            if obj_f32(mut d, rv) is .Some(n) {
+                                if !std.f32.is_finite(n) || n < 0.0 || n > 1.0 { harmless = false; break }
+                            } else { harmless = false; break }
+                        } else if key == "OPM" {
+                            if obj_int(mut d, rv) is .Some(n) {
+                                if !(n == 0 || n == 1) { harmless = false; break }
+                            } else { harmless = false; break }
+                        } else {
+                            harmless = false
+                            break
+                        }
+                    }
+                    return harmless
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn observe_paint(mut st: InterpState, op: str, operands: Vec<Operand>, mut d: PdfDoc, resources: Option<pdf.ObjId>) {
+    if op == "Tr" {
+        if operands.len() > 0 {
+            if operand_num(operands[0]) is .Some(mode) {
+                st.text_rendering_mode = mode.to_i32()
+                if mode == std.f32.floor(mode) && mode >= 0.0 && mode <= 7.0 {
+                    st.paint.render_mode = mode.to_u8()
+                }
+            }
+        }
+    } else if op == "w" {
+        let w = std.f32.NAN
+        if operands.len() > 0 {
+            if operand_num(operands[0]) is .Some(v) { w = v }
+        }
+        st.paint.width = w
+    } else if op == "d" {
+        let solid = false
+        if operands.len() > 0 {
+            match operands[0] {
+                .Array(arr) => solid = arr.len() == 0,
+                _ => {},
+            }
+        }
+        st.paint.solid = solid
+    } else if op == "gs" {
+        let harmless = false
+        if operands.len() > 0 {
+            if operand_name(operands[0]) is .Some(nm) {
+                harmless = paint_extgstate_harmless(mut d, resources, nm)
+            }
+        }
+        st.paint.known_compositing = st.paint.known_compositing && harmless
+    } else if op == "cs" || op == "CS" {
+        let space: u8 = 255u8
+        let space_n: u64 = 0u64
+        if operands.len() > 0 {
+            if operand_name(operands[0]) is .Some(nm) {
+                let (sp, sn) = paint_lookup_space(mut d, resources, nm)
+                space = sp
+                space_n = sn
+            }
+        }
+        let initial = paint_initial_srgb(space, space_n)
+        if op == "cs" {
+            st.paint.fill_space = space
+            st.paint.fill_space_n = space_n
+            st.paint.fill = .None
+            st.paint.fill_srgb = initial
+        } else {
+            st.paint.stroke_space = space
+            st.paint.stroke_space_n = space_n
+            st.paint.stroke = .None
+            st.paint.stroke_srgb = initial
+        }
+    } else if op == "g" || op == "rg" || op == "k" {
+        let space: u8 = if op == "g" { 0u8 } else if op == "rg" { 1u8 } else { 2u8 }
+        let n: u64 = if op == "g" { 1u64 } else if op == "rg" { 3u64 } else { 4u64 }
+        st.paint.fill_space = space
+        st.paint.fill_space_n = n
+        st.paint.fill = paint_set_color(space, n, operands.clone())
+        st.paint.fill_srgb = paint_srgb_of(space, n, operands)
+    } else if op == "G" || op == "RG" || op == "K" {
+        let space: u8 = if op == "G" { 0u8 } else if op == "RG" { 1u8 } else { 2u8 }
+        let n: u64 = if op == "G" { 1u64 } else if op == "RG" { 3u64 } else { 4u64 }
+        st.paint.stroke_space = space
+        st.paint.stroke_space_n = n
+        st.paint.stroke = paint_set_color(space, n, operands.clone())
+        st.paint.stroke_srgb = paint_srgb_of(space, n, operands)
+    } else if op == "sc" || op == "scn" {
+        st.paint.fill = paint_set_color(st.paint.fill_space, st.paint.fill_space_n, operands.clone())
+        st.paint.fill_srgb = paint_srgb_of(st.paint.fill_space, st.paint.fill_space_n, operands)
+    } else if op == "SC" || op == "SCN" {
+        st.paint.stroke = paint_set_color(st.paint.stroke_space, st.paint.stroke_space_n, operands.clone())
+        st.paint.stroke_srgb = paint_srgb_of(st.paint.stroke_space, st.paint.stroke_space_n, operands)
+    }
+}
+
+pub fn paint_adds_bold(paint: PaintState, text: str, rendered_size: f32, font_name: str, ctm: [f32; 6]) -> bool {
+    if !(paint.render_mode == 2u8 || paint.render_mode == 6u8) { return false }
+    let family = std.text.ascii_lower_str(font_name)
+    let symbol_font = family.contains("wingdings") || family.contains("webdings") || family.contains("zapfdingbats")
+    if symbol_font || !paint.known_compositing || !paint.solid { return false }
+    let .Some(fill) = paint.fill else { return false }
+    let .Some(stroke) = paint.stroke else { return false }
+    if !paint_color_eq(fill, stroke) { return false }
+    let has_alnum = false
+    for c in text.chars() {
+        if std.text.is_alphanumeric(c) { has_alnum = true; break }
+    }
+    if !has_alnum { return false }
+    if !std.f32.is_finite(paint.width) || paint.width <= 0.0 { return false }
+    if !std.f32.is_finite(rendered_size) || rendered_size <= 0.0 { return false }
+    for i in 0..6 {
+        if !std.f32.is_finite(ctm[i]) { return false }
+    }
+    let determinant = ctm[0] * ctm[3] - ctm[1] * ctm[2]
+    if !std.f32.is_finite(determinant) || determinant == 0.0 { return false }
+    let scale = std.f32.min(std.f32.hypot(ctm[0], ctm[1]), std.f32.hypot(ctm[2], ctm[3]))
+    let stroke_w = paint.width * scale
+    std.f32.is_finite(stroke_w) && stroke_w >= rendered_size * 0.01
+}
+
+pub fn paint_is_paintable_subtype(subtype: str) -> bool {
+    subtype == "Type0" || subtype == "Type1" || subtype == "MMType1" || subtype == "TrueType"
+}
+
 priv fn observe_clip(mut st: InterpState, op: str, operands: Vec<Operand>) {
     if op == "q" {
         st.clip_saved.push(st.clip_active)
@@ -890,6 +1194,7 @@ pub struct SavedState {
     pub text_leading: f32
     pub current_font: str
     pub current_font_size: f32
+    pub paint: PaintState
 }
 
 pub struct ActualTextState {
@@ -950,6 +1255,7 @@ pub struct InterpState {
     pub clip_text_pending: bool
     pub shown_clip: Option<ClipRect>
     pub item_clips: Vec<Option<ClipRect>>
+    pub paint: PaintState
 }
 
 pub fn InterpState.default() -> InterpState {
@@ -988,6 +1294,7 @@ pub fn InterpState.default() -> InterpState {
         clip_text_pending: false,
         shown_clip: .None,
         item_clips: [],
+        paint: PaintState.default(),
     }
 }
 
@@ -1209,6 +1516,7 @@ priv fn interpret_ops(
         let name = op.operator
         let operands = op.operands
         observe_clip(mut st, name, operands.clone())
+        observe_paint(mut st, name, operands.clone(), mut d, resources)
         if name == "Tj" || name == "TJ" || name == "'" || name == "\"" {
             st.shown_clip = clip_rect_of(st)
         } else {
@@ -1228,6 +1536,7 @@ priv fn interpret_ops(
                     text_leading: st.text_leading,
                     current_font: st.current_font.clone(),
                     current_font_size: st.current_font_size,
+                    paint: st.paint,
                 })
             },
             "Q" => {
@@ -1236,6 +1545,7 @@ priv fn interpret_ops(
                         ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], text_rendering_mode: 0, line_width: 1.0,
                         fill_is_white: false, char_spacing: 0.0, word_spacing: 0.0, horizontal_scale: 1.0,
                         text_rise: 0.0, text_leading: 0.0, current_font: "", current_font_size: 12.0,
+                        paint: PaintState.default(),
                     }
                     st.ctm = s.ctm
                     st.text_rendering_mode = s.text_rendering_mode
@@ -1248,6 +1558,7 @@ priv fn interpret_ops(
                     st.text_leading = s.text_leading
                     st.current_font = s.current_font
                     st.current_font_size = s.current_font_size
+                    st.paint = s.paint
                 }
             },
             "cm" => {
@@ -1823,16 +2134,19 @@ priv fn emit_actual_text(
     note_rtl_vote(mut votes, items.len(), at.text, combined, st.text_rendering_mode, st.fill_is_white)
     let display = font.display_name()
     let mcid: Option<i64> = if at.mcid is .Some(m) { .Some(m) } else { current_mcid(st) }
+    let painted_bold = paint_is_paintable_subtype(font.subtype) && paint_adds_bold(st.paint, at.text, rendered_size, font.base_font, st.ctm)
+    let base_bold_source: Option<BoldSource> = if font.bold_source is .Some(bs) { .Some(bs) } else if font.is_bold { .Some(.FontName) } else { .None }
+    let bold_source: Option<BoldSource> = if base_bold_source is .Some(_) { base_bold_source } else if painted_bold { .Some(.Painted) } else { .None }
     items.push(TextItem {
         text: expand_ligatures(at.text),
         x: geom.x, y: geom.y, width: geom.width, height: geom.height,
         rotation: geom.rotation, advance_known: geom.advance_known,
         font: display, font_tag: paint_font_name,
         legacy_symbol_rewrite: false, font_size: rendered_size, page: page_num,
-        is_bold: font.is_bold, is_italic: font.is_italic, font_weight: font.font_weight,
-        bold_source: if font.is_bold { .Some(.FontName) } else { .None },
-        fixed_pitch: font.fixed_pitch, fill_color: .None, stroke_color: .None,
-        render_mode: .Some(st.text_rendering_mode.to_u8()),
+        is_bold: font.is_bold || painted_bold, is_italic: font.is_italic, font_weight: font.font_weight,
+        bold_source: bold_source,
+        fixed_pitch: font.fixed_pitch, fill_color: st.paint.fill_srgb, stroke_color: st.paint.stroke_srgb,
+        render_mode: .Some(st.paint.render_mode),
         is_underline: false, is_strikeout: false, layout_strikeout: false,
         item_type: .Text, mcid: mcid, baseline_shift: 0.0,
     })
@@ -2128,6 +2442,9 @@ priv fn push_text_item(
     mut items: Vec<TextItem>,
 ) {
     let display = font.display_name()
+    let painted_bold = paint_is_paintable_subtype(font.subtype) && paint_adds_bold(st.paint, text, rendered_size, font.base_font, st.ctm)
+    let base_bold_source: Option<BoldSource> = if font.bold_source is .Some(bs) { .Some(bs) } else if font.is_bold { .Some(.FontName) } else { .None }
+    let bold_source: Option<BoldSource> = if base_bold_source is .Some(_) { base_bold_source } else if painted_bold { .Some(.Painted) } else { .None }
     items.push(TextItem {
         text: expand_ligatures(text),
         x: geom.x,
@@ -2141,14 +2458,14 @@ priv fn push_text_item(
         legacy_symbol_rewrite: false,
         font_size: rendered_size,
         page: page_num,
-        is_bold: font.is_bold,
+        is_bold: font.is_bold || painted_bold,
         is_italic: font.is_italic,
         font_weight: font.font_weight,
-        bold_source: if font.is_bold { .Some(.FontName) } else { .None },
+        bold_source: bold_source,
         fixed_pitch: font.fixed_pitch,
-        fill_color: .None,
-        stroke_color: .None,
-        render_mode: .Some(st.text_rendering_mode.to_u8()),
+        fill_color: st.paint.fill_srgb,
+        stroke_color: st.paint.stroke_srgb,
+        render_mode: .Some(st.paint.render_mode),
         is_underline: false,
         is_strikeout: false,
         layout_strikeout: false,
