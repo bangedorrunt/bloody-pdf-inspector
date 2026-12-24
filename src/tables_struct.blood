@@ -907,14 +907,6 @@ pub enum RegionCoordSpace {
     Rotated90Cw,
 }
 
-/// Page rotation metadata used by the region helpers.
-@derive(Copy, Eq, Show)
-pub enum PageRotation {
-    Upright,
-    Ccw,
-    Cw,
-}
-
 pub fn RegionCoordSpace.from_rotation(rotation: PageRotation) -> RegionCoordSpace {
     match rotation {
         .Upright => .Standard,
@@ -2071,6 +2063,20 @@ pub fn tagged_tables_document(
         if tables.len() > 0 { out.push(PageTaggedTables { page: p, tables }) }
     }
     out
+}
+
+/// Per-page MCID -> StructRole map and tagged tables for a loaded document.
+pub fn structure_context(mut d: PdfDoc) -> (Option<Map<u32, Map<i64, StructRole>>>, Vec<StructTable>) {
+    let tree = match StructTree.from_doc(mut d) {
+        .Some(t) => t,
+        .None => return (.None, []),
+    }
+    let page_ids = doc_page_ids(d)
+    let roles = tree.mcid_to_roles(page_ids.clone())
+    let tables = tree.extract_tables(page_ids)
+    let has_roles = roles.keys_view().to_vec().len() > 0
+    let opt: Option<Map<u32, Map<i64, StructRole>>> = if has_roles { .Some(roles) } else { .None }
+    (opt, tables)
 }
 
 /// Per-page MCID -> StructRole map for a loaded document.

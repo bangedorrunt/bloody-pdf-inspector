@@ -439,11 +439,84 @@ priv fn flush_page_blocks(
     }
 }
 
+pub fn resolve_line_struct_role(line: TextLine, roles: Map<u32, Map<i64, StructRole>>) -> Option<StructRole> {
+    if roles.lookup(line.page) is .Some(page_roles) {
+        for item in line.items {
+            if item.mcid is .Some(mcid) {
+                if page_roles.lookup(mcid) is .Some(role) {
+                    let skip = match role {
+                        .Document => true,
+                        .Part => true,
+                        .Art => true,
+                        .Sect => true,
+                        .Div => true,
+                        .NonStruct => true,
+                        .Span => true,
+                        .Private => true,
+                        _ => false,
+                    }
+                    if !skip { return .Some(role) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn struct_role_heading_level(role: StructRole) -> Option<u64> {
+    match role {
+        .H => .Some(1u64),
+        .H1 => .Some(1u64),
+        .H2 => .Some(2u64),
+        .H3 => .Some(3u64),
+        .H4 => .Some(4u64),
+        .H5 => .Some(5u64),
+        .H6 => .Some(6u64),
+        _ => .None,
+    }
+}
+
+pub fn detect_overused_struct_heading_levels(lines: Vec<TextLine>, struct_roles: Option<Map<u32, Map<i64, StructRole>>>) -> Vec<u64> {
+    let overused: Vec<u64> = []
+    match struct_roles {
+        .None => return overused,
+        .Some(roles) => {
+            let level_counts: Map<u64, u64> = Map.new()
+            let total: u64 = 0
+            for line in lines {
+                if resolve_line_struct_role(line, roles) is .Some(role) {
+                    total += 1
+                    if struct_role_heading_level(role) is .Some(level) {
+                        let c = level_counts.lookup(level) ?? 0u64
+                        level_counts.insert(level, c + 1u64)
+                    }
+                }
+            }
+            if total < 20 { return overused }
+            for level in level_counts.keys_view().to_vec() {
+                let count = level_counts.lookup(level) ?? 0u64
+                if count.to_f32() / total.to_f32() > 0.15 { overused.push(level) }
+            }
+        },
+    }
+    overused
+}
+
 pub fn to_markdown_from_lines_with_tables_and_images(
     lines: Vec<TextLine>,
     options: MarkdownOptions,
     page_tables: Vec<(u32, Vec<PositionedMarkdown>)>,
     page_images: Vec<(u32, Vec<PositionedMarkdown>)>,
+) -> str {
+    to_markdown_from_lines_with_tables_and_images_roles(lines, options, page_tables, page_images, .None)
+}
+
+pub fn to_markdown_from_lines_with_tables_and_images_roles(
+    lines: Vec<TextLine>,
+    options: MarkdownOptions,
+    page_tables: Vec<(u32, Vec<PositionedMarkdown>)>,
+    page_images: Vec<(u32, Vec<PositionedMarkdown>)>,
+    struct_roles: Option<Map<u32, Map<i64, StructRole>>>,
 ) -> str {
     if lines.len() == 0 && page_tables.len() == 0 && page_images.len() == 0 { return "" }
 
@@ -455,7 +528,7 @@ pub fn to_markdown_from_lines_with_tables_and_images(
     let base_size = correct_base_size(lines, base_size)
     let lines = merge_drop_caps(lines, base_size)
     let heading_tiers = compute_heading_tiers(lines, base_size)
-    let lines = merge_heading_lines(lines, base_size, heading_tiers)
+    let lines = merge_heading_lines_roles(lines, base_size, heading_tiers, struct_roles)
     let para_threshold = compute_paragraph_threshold(lines, base_size)
     let lines = merge_wrapped_bold_heading_groups(lines, base_size, para_threshold)
     for li in 0..lines.len() {
@@ -464,6 +537,17 @@ pub fn to_markdown_from_lines_with_tables_and_images(
     let (wrapped_bold_paragraph_lines, wrapped_quoted_paragraph_lines) = find_wrapped_bold_paragraph_lines(lines, base_size, para_threshold)
     let sequence_excluded_lines: Vec<u64> = []
     for i in 0..wrapped_bold_paragraph_lines.len() { sequence_excluded_lines.push(wrapped_bold_paragraph_lines[i]) }
+    match struct_roles {
+        .Some(roles) => {
+            for li in 0..lines.len() {
+                if resolve_line_struct_role(lines[li], roles) is .Some(role) {
+                    if role.is_non_heading_content() { sequence_excluded_lines.push(li) }
+                }
+            }
+        },
+        .None => {},
+    }
+    let overused_heading_levels = detect_overused_struct_heading_levels(lines, struct_roles)
     let sequence_heading_levels = classify_heading_sequences(lines, base_size, heading_tiers, isolated_lines, sequence_excluded_lines)
 
     let output = ""
@@ -590,7 +674,36 @@ pub fn to_markdown_from_lines_with_tables_and_images(
         let plain_trimmed = plain_text.trim()
         if trimmed.len() == 0u64 { continue }
 
-        let is_code_line = options.detect_code && (in_code_block || !in_paragraph) && line_is_monospace(line)
+        let struct_role: Option<StructRole> = match struct_roles {
+            .Some(roles) => resolve_line_struct_role(line, roles),
+            .None => .None,
+        }
+        let struct_is_code = match struct_role {
+            .Some(r) => r is .Code,
+            .None => false,
+        }
+        let struct_is_caption = match struct_role {
+            .Some(r) => r is .Caption,
+            .None => false,
+        }
+        let struct_is_li = match struct_role {
+            .Some(r) => r is .LI,
+            .None => false,
+        }
+        let non_heading_role = match struct_role {
+            .Some(r) => r.is_non_heading_content(),
+            .None => false,
+        }
+        let struct_heading: Option<u64> = match struct_role {
+            .Some(r) => match struct_role_heading_level(r) {
+                .Some(level) => {
+                    if contains_u64_val(overused_heading_levels, level) { .None } else { .Some(level) }
+                },
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let is_code_line = struct_is_code || (options.detect_code && (in_code_block || !in_paragraph) && line_is_monospace(line))
         if !in_code_block && !is_code_line && !is_para_break && is_leader_continuation(plain_trimmed) && extend_leader(mut output, plain_trimmed) {
             prev_y = prior_y
             prev_x = prior_x
@@ -600,7 +713,7 @@ pub fn to_markdown_from_lines_with_tables_and_images(
             flush_code_block(mut output, mut pending_code)
             in_code_block = false
         }
-        if is_caption_line(plain_trimmed) {
+        if struct_is_caption || is_caption_line(plain_trimmed) {
             if in_paragraph {
                 output.push("\n\n")
                 in_paragraph = false
@@ -626,7 +739,7 @@ pub fn to_markdown_from_lines_with_tables_and_images(
             .Some(p) => { if p == line.page { toc_suppressed = true } },
             .None => {},
         }
-        if options.detect_headers && !contains_u64_val(wrapped_quoted_paragraph_lines, line_idx) && !is_code_line
+        if options.detect_headers && !non_heading_role && !contains_u64_val(wrapped_quoted_paragraph_lines, line_idx) && !is_code_line
             && !looks_like_list_continuation && plain_trimmed.len() > 3u64
             && plain_trimmed.split_whitespace().len() <= 15u64
             && !starts_with_bullet_marker(plain_trimmed) && !is_toc_entry_line(plain_trimmed)
@@ -663,7 +776,8 @@ pub fn to_markdown_from_lines_with_tables_and_images(
             }
         }
 
-        if heuristic_heading is .Some(level) {
+        let heading_level: Option<u64> = if struct_heading is .Some(_) { struct_heading } else { heuristic_heading }
+        if heading_level is .Some(level) {
             if in_paragraph {
                 output.push("\n\n")
                 in_paragraph = false
@@ -680,6 +794,20 @@ pub fn to_markdown_from_lines_with_tables_and_images(
             output.push("\n\n")
             if is_toc_marker_heading(plain_trimmed) { toc_suppress_page = .Some(line.page) }
             in_list = false
+            continue
+        }
+
+        if struct_is_li && !is_list_item(plain_trimmed) && !in_list {
+            if in_paragraph {
+                output.push("\n\n")
+                in_paragraph = false
+                paragraph_in_wrapped_bold_run = false
+            }
+            output.push("- ")
+            output.push(trimmed)
+            output.push("\n")
+            in_list = true
+            last_list_x = .Some(line_x)
             continue
         }
 

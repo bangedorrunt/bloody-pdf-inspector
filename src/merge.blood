@@ -94,7 +94,7 @@ pub fn inside_advance(item: TextItem, x: f32) -> bool {
     x >= std.f32.min(item.x, end) && x < std.f32.max(item.x, end)
 }
 
-pub fn sort_along_x_keeping_marks(items: Vec<TextItem>) -> Vec<TextItem> {
+pub fn sort_order_along_x_keeping_marks(items: Vec<TextItem>) -> Vec<u64> {
     let n = items.len()
     let keys: Vec<f32> = Vec.with_capacity<f32>(n)
     let previous_base: i64 = -1
@@ -118,8 +118,13 @@ pub fn sort_along_x_keeping_marks(items: Vec<TextItem>) -> Vec<TextItem> {
         }
         order[b] = key
     }
-    let out: Vec<TextItem> = Vec.with_capacity<TextItem>(n)
-    for i in 0..n { out.push(items[order[i]].clone()) }
+    order
+}
+
+pub fn sort_along_x_keeping_marks(items: Vec<TextItem>) -> Vec<TextItem> {
+    let order = sort_order_along_x_keeping_marks(items.clone())
+    let out: Vec<TextItem> = Vec.with_capacity<TextItem>(items.len())
+    for i in 0..order.len() { out.push(items[order[i]].clone()) }
     out
 }
 
@@ -441,7 +446,7 @@ priv fn merge_sort_by_x(items: Vec<TextItem>) -> Vec<TextItem> {
     out
 }
 
-pub fn merge_text_items_with_clips(items: Vec<TextItem>, visual_rtl: bool) -> Vec<TextItem> {
+pub fn merge_text_items_with_clips(items: Vec<TextItem>, clips: Vec<Option<ClipRect>>, visual_rtl: bool) -> Vec<TextItem> {
     if items.len() == 0 { return items.clone() }
     let line_groups = group_fragments_into_lines(items)
     // page direction
@@ -461,7 +466,12 @@ pub fn merge_text_items_with_clips(items: Vec<TextItem>, visual_rtl: bool) -> Ve
     for gi in 0..line_groups.len() {
         let fl = line_groups[gi]
         let group: Vec<TextItem> = Vec.with_capacity<TextItem>(fl.fragments.len())
-        for k in 0..fl.fragments.len() { group.push(items[fl.fragments[k]].clone()) }
+        let group_clips: Vec<Option<ClipRect>> = Vec.with_capacity<Option<ClipRect>>(fl.fragments.len())
+        for k in 0..fl.fragments.len() {
+            let idx = fl.fragments[k]
+            group.push(items[idx].clone())
+            if idx < clips.len() { group_clips.push(clips[idx]) } else { group_clips.push(.None) }
+        }
         let bidi = false
         for k in 0..group.len() {
             for c in group[k].text.chars() { if is_rtl_char(c) { bidi = true; break } }
@@ -508,19 +518,32 @@ pub fn merge_text_items_with_clips(items: Vec<TextItem>, visual_rtl: bool) -> Ve
             }
             let order = logical_line_order(bi, visual_rtl, glyph_floor, rtl_base)
             let reordered: Vec<TextItem> = Vec.with_capacity<TextItem>(group.len())
+            let reordered_clips: Vec<Option<ClipRect>> = Vec.with_capacity<Option<ClipRect>>(group.len())
             for k in 0..order.len() {
                 reordered.push(group[order[k].0].clone())
+                reordered_clips.push(group_clips[order[k].0])
                 display_index.push(order[k].0)
                 if visual_rtl { texts.push(order[k].1.clone()) } else { texts.push(group[order[k].0].text.clone()) }
             }
             group = reordered
+            group_clips = reordered_clips
         } else {
             preserve_stream_order = should_preserve_overlapping_stream_order(group)
-            if !preserve_stream_order { group = sort_along_x_keeping_marks(group) }
+            if !preserve_stream_order {
+                let order = sort_order_along_x_keeping_marks(group.clone())
+                let reordered: Vec<TextItem> = Vec.with_capacity<TextItem>(group.len())
+                let reordered_clips: Vec<Option<ClipRect>> = Vec.with_capacity<Option<ClipRect>>(group.len())
+                for k in 0..order.len() {
+                    reordered.push(group[order[k]].clone())
+                    reordered_clips.push(group_clips[order[k]])
+                }
+                group = reordered
+                group_clips = reordered_clips
+            }
             for k in 0..group.len() { texts.push(group[k].text.clone()) }
         }
         groups.push(MergeLineGroup {
-            page: fl.page, y: fl.y, group, texts, preserve_stream_order, bidi,
+            page: fl.page, y: fl.y, group, clips: group_clips, texts, preserve_stream_order, bidi,
             display_index, display_gaps, glyph_floor,
         })
     }
@@ -569,6 +592,7 @@ pub fn merge_text_items_with_clips(items: Vec<TextItem>, visual_rtl: bool) -> Ve
                 let x_gap_max = if lg.preserve_stream_order && is_standalone_bullet_text(text) { first.font_size * 1.2 } else { first.font_size * 0.5 }
                 if gap > x_gap_max { break }
                 if gap < -first.font_size * 0.5 && !lg.preserve_stream_order && !is_zero_width_mark(next) { break }
+                if separated_runs(group[j - 1u64], lg.clips[j - 1u64], next, lg.clips[j]) { break }
                 let digits_prev = text.trim().len() > 0 && all_digits(text.trim())
                 let digits_next = next_text.trim().len() > 0 && all_digits(next_text.trim())
                 if !lg.preserve_stream_order && std.f32.abs(next.y - first.y) > first.font_size * 0.3
@@ -659,6 +683,7 @@ pub struct MergeLineGroup {
     pub page: u32
     pub y: f32
     pub group: Vec<TextItem>
+    pub clips: Vec<Option<ClipRect>>
     pub texts: Vec<str>
     pub preserve_stream_order: bool
     pub bidi: bool

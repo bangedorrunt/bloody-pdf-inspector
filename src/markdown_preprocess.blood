@@ -4,21 +4,50 @@ namespace pdf_inspector
 // Ported from reference/pdf-inspector/src/markdown/preprocess.rs.
 
 pub fn effective_heading_level(line: TextLine, base_size: f32, heading_tiers: Vec<f32>) -> Option<u64> {
+    effective_heading_level_roles(line, base_size, heading_tiers, .None)
+}
+
+pub fn effective_heading_level_roles(line: TextLine, base_size: f32, heading_tiers: Vec<f32>, struct_roles: Option<Map<u32, Map<i64, StructRole>>>) -> Option<u64> {
+    if struct_roles is .Some(roles) {
+        if roles.lookup(line.page) is .Some(page_roles) {
+            for item in line.items {
+                if item.mcid is .Some(mcid) {
+                    if page_roles.lookup(mcid) is .Some(role) {
+                        let level: Option<u64> = match role {
+                            .H => .Some(1u64),
+                            .H1 => .Some(1u64),
+                            .H2 => .Some(2u64),
+                            .H3 => .Some(3u64),
+                            .H4 => .Some(4u64),
+                            .H5 => .Some(5u64),
+                            .H6 => .Some(6u64),
+                            _ => .None,
+                        }
+                        if level is .Some(_) { return level }
+                    }
+                }
+            }
+        }
+    }
     let font = if line.items.len() > 0 { line.items[0].font_size } else { base_size }
     detect_header_level(font, base_size, heading_tiers, line_is_mostly_bold(line))
 }
 
 pub fn merge_heading_lines(lines: Vec<TextLine>, base_size: f32, heading_tiers: Vec<f32>) -> Vec<TextLine> {
+    merge_heading_lines_roles(lines, base_size, heading_tiers, .None)
+}
+
+pub fn merge_heading_lines_roles(lines: Vec<TextLine>, base_size: f32, heading_tiers: Vec<f32>, struct_roles: Option<Map<u32, Map<i64, StructRole>>>) -> Vec<TextLine> {
     if lines.len() == 0 { return lines.clone() }
     let result: Vec<TextLine> = []
     for li in 0..lines.len() {
         let line = lines[li]
-        let line_level = effective_heading_level(line, base_size, heading_tiers)
+        let line_level = effective_heading_level_roles(line, base_size, heading_tiers, struct_roles)
         let line_font = if line.items.len() > 0 { line.items[0].font_size } else { base_size }
         let should_merge = false
         if result.len() > 0 && line_level is .Some(curr_level) {
             let prev = result[result.len() - 1u64]
-            let prev_level = effective_heading_level(prev, base_size, heading_tiers)
+            let prev_level = effective_heading_level_roles(prev, base_size, heading_tiers, struct_roles)
             let same_page = prev.page == line.page
             let same_level = prev_level == line_level
             let y_gap = prev.y - line.y
@@ -45,7 +74,7 @@ pub fn merge_heading_lines(lines: Vec<TextLine>, base_size: f32, heading_tiers: 
             for c in prev_trim.chars() { prev_last = c }
             let prev_terminal = prev_last == 46u32 || prev_last == 58u32 || prev_last == 59u32 || prev_last == 33u32 || prev_last == 63u32
             should_merge = line_level is .None
-                && effective_heading_level(prev, base_size, heading_tiers) is .None
+                && effective_heading_level_roles(prev, base_size, heading_tiers, struct_roles) is .None
                 && prev.page == line.page
                 && all_bold_prev && all_bold_curr
                 && y_gap > 0.0 && y_gap < line_font * 1.6

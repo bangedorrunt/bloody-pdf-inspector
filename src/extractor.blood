@@ -674,7 +674,7 @@ pub fn extract_document_with_invisible(mut d: PdfDoc, page_filter: Option<Vec<u3
             if !wanted { continue }
         }
         let ex = extract_page(mut d, d.pages[pi], page_num, include_invisible)
-        let merged_page = merge_text_items_with_clips(ex.items, ex.visual_rtl)
+        let merged_page = merge_text_items_with_clips(ex.items, ex.clips, ex.visual_rtl)
         let merged_page = merge_scripts(merged_page)
         for k in 0..merged_page.len() { items.push(merged_page[k].clone()) }
         for k in 0..ex.rects.len() { rects.push(ex.rects[k]) }
