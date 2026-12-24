@@ -1,0 +1,146 @@
+namespace pdf_inspector
+
+// ---------------------------------------------------------------------------
+// Page-number filtering (reference markdown/postprocess.rs)
+// ---------------------------------------------------------------------------
+
+test "regression page number: is_page_number_line patterns" {
+    assert is_page_number_line("1")
+    assert is_page_number_line("42")
+    assert is_page_number_line("123")
+    assert is_page_number_line("9999")
+    assert !is_page_number_line("12345")
+
+    assert is_page_number_line("Page 5")
+    assert is_page_number_line("page 12")
+    assert is_page_number_line("Page123")
+
+    assert is_page_number_line("Page 3 of 10")
+    assert is_page_number_line("page 1 of 5")
+    assert is_page_number_line("Page 3 of 10 Report header")
+
+    assert is_page_number_line("3 of 10")
+    assert is_page_number_line("- 5 -")
+    assert is_page_number_line("-12-")
+    assert is_page_number_line("Page of")
+    assert is_page_number_line("page of 10")
+
+    assert !is_page_number_line("")
+    assert !is_page_number_line("Hello World")
+    assert !is_page_number_line("Chapter 1")
+    assert !is_page_number_line("Total: 500")
+    assert !is_page_number_line("PAGE0-PARA2-END-MARKER-0")
+
+    assert is_page_number_line("Page 42 Chapter 5")
+    assert is_page_number_line("Page 42 explains the result")
+}
+
+test "regression page number: remove_page_numbers isolated and before break" {
+    let isolated = remove_page_numbers("Some text\n\n42\n\nMore text")
+    assert !isolated.contains("\n42\n")
+    assert isolated.contains("Some text")
+    assert isolated.contains("More text")
+
+    let before_break = remove_page_numbers("Content\n\n5\n---\nNext page")
+    assert !before_break.contains("\n5\n")
+
+    let in_context = remove_page_numbers("Line A\nLine B\n42\nLine C\nLine D")
+    assert in_context.contains("42")
+
+    let labeled = remove_page_numbers("Content\n\nPage 42 explains the result\n---\nEnd")
+    assert !labeled.contains("Page 42 explains the result")
+    assert labeled.contains("Content")
+    assert labeled.contains("End")
+
+    let prefixed = "PAGE0-PARA2-START substantive report text PAGE0-PARA2-END-MARKER-0"
+    assert remove_page_numbers(prefixed) == prefixed
+
+    let multiple = remove_page_numbers("\n1\n\nContent\n\n2\n\n---\nMore\n\n3\n")
+    assert !multiple.contains("\n1\n")
+    assert !multiple.contains("\n2\n")
+    assert !multiple.contains("\n3\n")
+
+    assert remove_page_numbers("") == ""
+}
+
+// ---------------------------------------------------------------------------
+// Chart regions (reference markdown/mod.rs)
+// ---------------------------------------------------------------------------
+
+priv fn rm_item(x: f32, y: f32, width: f32, text: str) -> TextItem {
+    TextItem {
+        text: text.clone(), x, y, width, height: 12.0, rotation: 0.0, advance_known: true,
+        font: "F1", font_tag: "F1", legacy_symbol_rewrite: false, font_size: 12.0,
+        page: 1u32, is_bold: false, is_italic: false, font_weight: .None,
+        bold_source: .None, fixed_pitch: .None, fill_color: .None, stroke_color: .None,
+        render_mode: .None, is_underline: false, is_strikeout: false,
+        layout_strikeout: false, item_type: .Text, mcid: .None, baseline_shift: 0.0,
+    }
+}
+
+test "regression chart: early layout excludes chart items before column detection" {
+    let items: Vec<TextItem> = []
+    for row in 0..20u64 {
+        let y = 100.0 + row.to_f32() * 14.0
+        items.push(rm_item(90.0, y, 180.0, "Left column prose line"))
+        items.push(rm_item(340.0, y, 180.0, "Right column prose line"))
+    }
+    for col in 0..12u64 {
+        items.push(rm_item(100.0 + col.to_f32() * 35.0, 620.0 - col.to_f32() * 4.0, 25.0, "Label"))
+    }
+    let chart_regions: Vec<(f32, f32, f32, f32)> = [(90.0, 540.0, 530.0, 700.0)]
+    let layout_items = items_outside_chart_regions(items.view_of(), chart_regions.view_of())
+    assert layout_items.len() == 40u64
+    let cols = detect_columns(layout_items.view_of(), 1u32, false)
+    assert cols.len() == 2u64
+}
+
+test "regression chart: padding claims labels but not adjacent prose" {
+    let regions: Vec<(f32, f32, f32, f32)> = [(100.0, 100.0, 500.0, 300.0)]
+    let label = rm_item(220.0, 90.0, 60.0, "January 2021")
+    assert item_is_in_chart_region(label, regions.view_of())
+
+    let long_label = rm_item(210.0, 90.0, 180.0, "Share of respondents by employment sector")
+    assert item_is_in_chart_region(long_label, regions.view_of())
+
+    let caption = rm_item(120.0, 310.0, 350.0, "Figure 3. Results across every survey phase and sector")
+    assert item_is_in_chart_region(caption, regions.view_of())
+
+    let wide_short_prose = rm_item(120.0, 90.0, 350.0, "Results improved across all sectors")
+    assert !item_is_in_chart_region(wide_short_prose, regions.view_of())
+
+    let prose = rm_item(120.0, 90.0, 350.0, "This paragraph continues below the chart into the next prose column")
+    assert !item_is_in_chart_region(prose, regions.view_of())
+
+    let bullet = rm_item(340.0, 90.0, 5.0, "•")
+    assert !item_is_in_chart_region(bullet, regions.view_of())
+}
+
+test "regression chart: page detects two short prose columns" {
+    let items: Vec<TextItem> = []
+    for row in 0..12u64 {
+        let y = 100.0 + row.to_f32() * 14.0
+        items.push(rm_item(90.0, y, 180.0, "A complete prose line in the left column"))
+        items.push(rm_item(340.0, y, 180.0, "A complete prose line in the right column"))
+    }
+    let split = chart_page_prose_column_split(items.view_of())
+    assert split is .Some(_)
+    let .Some(s) = split else { return }
+    assert s > 200.0 && s < 300.0
+}
+
+test "regression chart: page rejects non-overlapping prose anchors" {
+    let items: Vec<TextItem> = []
+    for row in 0..8u64 {
+        items.push(rm_item(90.0, 100.0 + row.to_f32() * 14.0, 180.0, "A complete prose line in the upper column"))
+        items.push(rm_item(340.0, 300.0 + row.to_f32() * 14.0, 180.0, "A complete prose line in the lower column"))
+    }
+    assert chart_page_prose_column_split(items.view_of()) is .None
+}
+
+test "regression chart: separator must span both prose columns" {
+    let split_x = 280.0
+    assert chart_spans_prose_split((100.0, 300.0, 500.0, 500.0), split_x)
+    assert !chart_spans_prose_split((90.0, 300.0, 260.0, 500.0), split_x)
+    assert !chart_spans_prose_split((300.0, 300.0, 520.0, 500.0), split_x)
+}
