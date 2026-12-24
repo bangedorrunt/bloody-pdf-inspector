@@ -41,7 +41,7 @@ test "fonts: fixture metadata faces expose OS/2, post, head and descriptor field
         assert demi.font_weight is .Some(600u16)
         assert demi.is_bold
         assert demi.bold_source is .Some(.FontName)
-        assert demi.fixed_pitch is .None
+        assert demi.fixed_pitch is .Some(false)
         assert demi.os2_weight is .Some(600u16)
         assert demi.os2_fs_selection is .Some(0x40u16)
         assert demi.post_is_fixed_pitch is .None
@@ -87,7 +87,7 @@ test "fonts: fixture metadata faces expose OS/2, post, head and descriptor field
         assert p1[mono_i].font_weight is .Some(400u16)
 
         let .Some(mono_plain_i) = font_index_by_base(p1, "FixtureMonoPlain") else { assert false; return }
-        assert p1[mono_plain_i].fixed_pitch is .None
+        assert p1[mono_plain_i].fixed_pitch is .Some(true)
         assert p1[mono_plain_i].post_is_fixed_pitch is .None
 
         let .Some(mono_flag_i) = font_index_by_base(p1, "FixtureMonoFlag") else { assert false; return }
@@ -191,7 +191,7 @@ test "fonts: shinagawa Japan1 predefined CMap decodes through CIDSystemInfo" {
         assert fonts.len() == 1u64
         assert fonts[0].to_unicode is .Some(_)
         assert fonts[0].font_weight is .Some(400u16)
-        assert fonts[0].fixed_pitch is .None
+        assert fonts[0].fixed_pitch is .Some(false)
     }
 }
 

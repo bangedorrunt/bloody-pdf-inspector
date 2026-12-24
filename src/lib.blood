@@ -170,11 +170,38 @@ pub fn classify_pdf_mem(buffer: [u8]) -> Result<PdfClassification, PdfError> {
 // File entry points
 // ---------------------------------------------------------------------------
 
+/// Format an I/O failure the way the reference CLI reports it:
+/// `IO error: <path>: <message> (os error N)`, with the working directory
+/// named for a relative path.
+pub fn io_error_message(fallback_path: str, e: std.sys.IoError) -> str needs { std.sys.Fs } {
+    let std.sys.IoError { kind, path: epath } = e
+    let kind_msg = match kind {
+        .NotFound => "No such file or directory (os error 2)",
+        .Denied => "Permission denied (os error 13)",
+        .Exists => "File exists (os error 17)",
+        .NotDir => "Not a directory (os error 20)",
+        .IsDir => "Is a directory (os error 21)",
+        .Invalid => "Invalid argument (os error 22)",
+        .NotEmpty => "Directory not empty (os error 66)",
+        .TimedOut => "Operation timed out (os error 60)",
+        .BrokenPipe => "Broken pipe (os error 32)",
+        .UnexpectedEof => "unexpected end of file",
+        .WouldBlock => "Resource temporarily unavailable (os error 35)",
+        .Other { code } => "Unknown error ${code} (os error ${code})",
+    }
+    let shown = if epath.len() > 0 { epath.clone() } else { fallback_path.clone() }
+    let is_abs = (shown.len() > 0 && shown.byte(0) == '/') || (shown.len() >= 2 && shown.byte(1) == ':')
+    if is_abs { return "${shown}: ${kind_msg}" }
+    let cwd = std.sys.Fs.resolve(".") catch { _ => "" }
+    if cwd.len() > 0 { return "${shown} (working directory ${cwd}): ${kind_msg}" }
+    "${shown}: ${kind_msg}"
+}
+
 priv fn read_file_bytes(path: str) -> Result<Vec<u8>, PdfError> needs { std.sys.Fs } {
     let res: Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(path)?) } catch { e => .Err(e) }
     match res {
         .Ok(b) => .Ok(b),
-        .Err(_) => .Err(.Io { message: "failed to read file" }),
+        .Err(e) => .Err(.Io { message: io_error_message(path, e) }),
     }
 }
 

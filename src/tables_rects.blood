@@ -129,22 +129,6 @@ pub fn union_rect_against_bands(mut uf: UnionFind, rects: [(f32, f32, f32, f32)]
     }
 }
 
-priv fn bucket_add(mut buckets: Vec<((i32, i32), Vec<u64>)>, key: (i32, i32), idx: u64) {
-    for bi in 0..buckets.len() {
-        if buckets[bi].0 == key { buckets[bi].1.push(idx); return }
-    }
-    let vals: Vec<u64> = []
-    vals.push(idx)
-    buckets.push((key, vals))
-}
-
-priv fn bucket_get(buckets: [((i32, i32), Vec<u64>)], key: (i32, i32)) -> Vec<u64> {
-    for b in buckets {
-        if b.0 == key { return b.1.clone() }
-    }
-    []
-}
-
 priv fn band_add(mut bands: Vec<(i32, Vec<u64>)>, key: i32, idx: u64) {
     for bi in 0..bands.len() {
         if bands[bi].0 == key { bands[bi].1.push(idx); return }

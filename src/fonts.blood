@@ -745,6 +745,28 @@ priv fn apply_type1_program_encoding(mut d: PdfDoc, font_id: pdf.ObjId, mut f: F
     }
 }
 
+priv fn apply_measured_pitch(mut f: FontInfo) {
+    if f.fixed_pitch is .Some(_) { return }
+    let count: u64 = 0
+    let low: u16 = 65535u16
+    let high: u16 = 0u16
+    let keys = f.widths.keys_view()
+    for i in 0..keys.len() {
+        let w = f.widths.lookup(keys[i]) ?? 0u16
+        if w == 0u16 { continue }
+        count += 1
+        if w < low { low = w }
+        if w > high { high = w }
+    }
+    if count == 0u64 { return }
+    let tolerance = std.f32.max(high.to_f32() * 0.002, 1.0)
+    if (high - low).to_f32() > tolerance {
+        f.fixed_pitch = .Some(false)
+        return
+    }
+    if count >= 12u64 { f.fixed_pitch = .Some(true) }
+}
+
 pub fn parse_font(mut d: PdfDoc, resource_name: str, font_id: pdf.ObjId) -> FontInfo {
     let f = FontInfo.default()
     f.resource_name = resource_name.clone()
@@ -818,12 +840,14 @@ pub fn parse_font(mut d: PdfDoc, resource_name: str, font_id: pdf.ObjId) -> Font
             f.to_unicode = .Some(mut_primary)
             f.to_unicode_remapped = mut_remapped
             f.to_unicode_fallback = mut_fallback
+            apply_measured_pitch(mut f)
             return f
         }
         let fallback_opt = build_fallback_tounicode_from_encoding(mut d, font_id)
         let fallback_opt: Option<ToUnicodeCMap> = if fallback_opt is .None { if identity && program is .Some(prog) { build_cmap_from_truetype(prog) } else { .None } } else { fallback_opt }
         if move fallback_opt is .Some(fb) {
             f.to_unicode = .Some(fb)
+            apply_measured_pitch(mut f)
             return f
         }
         if identity {
@@ -837,6 +861,7 @@ pub fn parse_font(mut d: PdfDoc, resource_name: str, font_id: pdf.ObjId) -> Font
                 }
             }
         }
+        apply_measured_pitch(mut f)
         return f
     }
 
@@ -967,6 +992,7 @@ pub fn parse_font(mut d: PdfDoc, resource_name: str, font_id: pdf.ObjId) -> Font
             f.to_unicode = .Some(cmap)
         }
     }
+    apply_measured_pitch(mut f)
     f
 }
 
