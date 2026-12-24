@@ -337,3 +337,48 @@ test "property: synthetic degenerate forms are widened exactly" {
         ok
     }
 }
+
+test "form bbox repair: widened rewrite preserves trailer Info and ID" {
+    let form_content = "BT /F1 24 Tf 72 700 Td (Drawn through the form) Tj ET"
+    let form = "<< /Type /XObject /Subtype /Form /BBox [0 0 0 0] /Resources << /Font << /F1 5 0 R >> >> /Length ${form_content.len()} >>\nstream\n$form_content\nendstream"
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> /XObject << /Fm1 6 0 R >> >> /Contents 4 0 R >>",
+        "<< /Length 35 >>\nstream\nq Q q 0 0 612 792 re W n /Fm1 Do Q\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        form,
+        "<< /Producer (Fixture Producer) /CreationDate (D:20260101000000Z) /ModDate (D:20260102000000Z) >>",
+    ]
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let offsets: Vec<u64> = []
+    for i in 0..objects.len() {
+        offsets.push(out.len())
+        out.push_u64(i + 1)
+        out.push_str(" 0 obj\n")
+        out.push_str(objects[i])
+        out.push_str("\nendobj\n")
+    }
+    let xref = out.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(objects.len() + 1)
+    out.push_str("\n0000000000 65535 f \n")
+    for i in 0..offsets.len() {
+        out.push_str(fbt_pad10(offsets[i]))
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(objects.len() + 1)
+    out.push_str(" /Root 1 0 R /Info 7 0 R /ID [<AABB><CCDD>] >>\nstartxref\n")
+    out.push_u64(xref)
+    out.push_str("\n%%EOF\n")
+    let bytes = out.into_vec()
+    let .Some((widened, count)) = widen_degenerate_form_bboxes_bytes(bytes) else { assert false; return }
+    assert count == 1u64
+    let d = load_pdf_mem(widened)?
+    let info = read_document_info(mut d)
+    assert info.producer is .Some("Fixture Producer")
+    assert info.creation_date is .Some("D:20260101000000Z")
+    assert info.mod_date is .Some("D:20260102000000Z")
+}
