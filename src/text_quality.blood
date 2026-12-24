@@ -1,0 +1,437 @@
+namespace pdf_inspector
+
+// Text-quality detection: deciding when an extracted text layer is too broken
+// to serve and a page should fall back to OCR.
+//
+// Ported from reference/pdf-inspector/src/text_quality.rs (pin fb599f2).
+//
+// Extraction can produce plausible-looking bytes that are actually garbage —
+// failed CID→Unicode mappings, broken ToUnicode CMaps, mojibake. These
+// detectors catch that and let callers set `needs_ocr`. They come in two
+// layers, sharing the same primitives:
+//
+// - **Markdown-level** (`detect_encoding_issues_full`, plus the existing
+//   `is_garbage_text` and `is_cid_garbage` in `encoding.blood`) run on a
+//   page's final markdown string. Used as a backstop on the
+//   region-extraction and whole-document paths.
+// - **Item/span-level** (`analyze_text_quality_full`,
+//   `region_items_have_decoding_issue`) run on individual `TextItem`s and
+//   accumulate per-page evidence, so localized garbled spans on an otherwise
+//   clean page are caught without a single span having to condemn the page.
+//
+// Detection classes, roughly by signal:
+// - **Replacement runs**: U+FFFD clusters (`has_replacement_text_run`).
+// - **Private-use / C1-control runs**: CID passthrough landing in PUA or the
+//   C1 block (`has_private_use_text_run`, `has_cid_control_token`).
+// - **Dollar-as-space**: `Word$Word$Word` from broken CMaps
+//   (`has_dollar_as_space_pattern`).
+// - **Non-alphanumeric dominance**: symbol soup (`is_garbage_text`).
+// - **Substitution-cipher letter statistics**: pure-ASCII output whose letter
+//   distribution is a permutation of natural language (`CipherGarbleStats`).
+//
+// `encoding.blood` already defines `detect_encoding_issues` (U+FFFD and
+// dollar-as-space only) and `extractor.blood` defines `analyze_text_quality`
+// (per-span replacement flagging without page evidence). The names here are
+// suffixed `_full` where they carry the complete reference behavior, so both
+// can coexist until the caller switches over.
+
+/// English letter frequencies (percent, a–z). Used as a natural-language
+/// reference: every Latin-script language in the eval corpus (Swedish,
+/// Finnish, Turkish, German, romaji) scores ≥ 0.80 cosine similarity against
+/// it, while substitution-cipher text scores ~0.53.
+pub const ENGLISH_LETTER_FREQ: [f64; 26] = [
+    8.2, 1.5, 2.8, 4.3, 12.7, 2.2, 2.0, 6.1, 7.0, 0.15, 0.8, 4.0, 2.4, 6.7, 7.5, 1.9, 0.1, 6.0,
+    6.3, 9.1, 2.8, 1.0, 2.4, 0.15, 2.0, 0.07,
+]
+
+/// Letter statistics for detecting substitution-cipher garbling: broken
+/// ToUnicode CMaps that shift every character by a per-range constant (e.g.
+/// `Certificate` extracted as `8VceZWZTReV`). Such text is 100% printable
+/// ASCII with word-like token lengths, so it defeats `is_garbage_text` and
+/// produces no replacement characters — it needs its own discriminator.
+pub struct CipherGarbleStats {
+    /// Case-folded ASCII letter histogram.
+    pub letter_counts: [u32; 26],
+    pub ascii_letters: u64,
+    pub ascii_vowels: u64,
+    /// Accented Latin letters (Latin-1 Supplement through Latin Extended-B,
+    /// plus Latin Extended Additional). Count toward Latin dominance only.
+    pub latin_ext_letters: u64,
+    pub non_latin_letters: u64,
+    /// Adjacent ASCII-letter pairs, and how many of them switch from
+    /// lowercase straight to uppercase mid-word.
+    pub letter_bigrams: u64,
+    pub case_shift_bigrams: u64,
+}
+
+pub fn CipherGarbleStats.new() -> CipherGarbleStats {
+    CipherGarbleStats {
+        letter_counts: [0u32; 26],
+        ascii_letters: 0,
+        ascii_vowels: 0,
+        latin_ext_letters: 0,
+        non_latin_letters: 0,
+        letter_bigrams: 0,
+        case_shift_bigrams: 0,
+    }
+}
+
+pub fn CipherGarbleStats.add_text(mut s: CipherGarbleStats, text: str) {
+    let prev: Option<u32> = .None
+    for ch in text.chars() {
+        let cp: u32 = ch
+        if (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32) {
+            let lower = if cp >= 65u32 && cp <= 90u32 { cp + 32u32 } else { cp }
+            let idx = (lower - 97u32).to_u64()
+            s.letter_counts[idx] += 1u32
+            s.ascii_letters += 1
+            if lower == 97u32 || lower == 101u32 || lower == 105u32 || lower == 111u32 || lower == 117u32 {
+                s.ascii_vowels += 1
+            }
+            if prev is .Some(p) {
+                s.letter_bigrams += 1
+                if p >= 97u32 && p <= 122u32 && cp >= 65u32 && cp <= 90u32 {
+                    s.case_shift_bigrams += 1
+                }
+            }
+            prev = .Some(cp)
+        } else {
+            if std.text.is_alphabetic(ch) {
+                if (cp >= 0xC0u32 && cp <= 0x24Fu32) || (cp >= 0x1E00u32 && cp <= 0x1EFFu32) {
+                    s.latin_ext_letters += 1
+                } else {
+                    s.non_latin_letters += 1
+                }
+            }
+            prev = .None
+        }
+    }
+}
+
+/// Cosine similarity between the observed letter histogram and English
+/// letter frequencies. A shifted alphabet permutes the histogram, which
+/// destroys the similarity regardless of the shift amount.
+pub fn CipherGarbleStats.english_cosine(s: CipherGarbleStats) -> f64 {
+    if s.ascii_letters == 0 { return 1.0 }
+    let n = s.ascii_letters.to_f64()
+    let dot: f64 = 0.0
+    let norm_obs: f64 = 0.0
+    for i in 0..26u64 {
+        let p = s.letter_counts[i].to_f64() / n
+        dot += p * ENGLISH_LETTER_FREQ[i]
+        norm_obs += p * p
+    }
+    let norm_en: f64 = 0.0
+    for i in 0..26u64 { norm_en += ENGLISH_LETTER_FREQ[i] * ENGLISH_LETTER_FREQ[i] }
+    dot / (std.f64.sqrt(norm_obs) * std.f64.sqrt(norm_en))
+}
+
+/// Cosine similarity between the observed histogram and English
+/// frequencies after sorting BOTH descending — i.e. comparing the *shape*
+/// of the frequency profile, ignoring which letter sits where. A
+/// substitution cipher is a bijection, so it preserves this shape exactly
+/// (att10k 0.97, arbitrary shifts 0.99) regardless of case or offset.
+/// Non-linguistic ASCII has a different profile: a small alphabet is far
+/// steeper (random DNA 0.74, hex dumps 0.81), so the shape diverges.
+pub fn CipherGarbleStats.english_shape_cosine(s: CipherGarbleStats) -> f64 {
+    if s.ascii_letters == 0 { return 1.0 }
+    let n = s.ascii_letters.to_f64()
+    let obs: Vec<f64> = []
+    for i in 0..26u64 { obs.push(s.letter_counts[i].to_f64() / n) }
+    obs.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    let en: Vec<f64> = []
+    for i in 0..26u64 { en.push(ENGLISH_LETTER_FREQ[i]) }
+    en.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    let dot: f64 = 0.0
+    let norm_obs: f64 = 0.0
+    let norm_en: f64 = 0.0
+    for i in 0..26u64 {
+        dot += obs[i] * en[i]
+        norm_obs += obs[i] * obs[i]
+        norm_en += en[i] * en[i]
+    }
+    dot / (std.f64.sqrt(norm_obs) * std.f64.sqrt(norm_en))
+}
+
+/// Thresholds validated against the 380-document pdf-evals snapshot
+/// corpus (0 false positives) and the garbled ParseBench `att10k` page
+/// (vowel ratio 0.245, case-shift rate 0.225, cosine 0.532). Closest
+/// legitimate document on each axis: vowel ratio 0.264 (circuit
+/// schematic), case-shift rate 0.021, cosine 0.801.
+pub fn CipherGarbleStats.looks_garbled(s: CipherGarbleStats) -> bool {
+    // Need a statistically meaningful, Latin-dominant sample.
+    if s.ascii_letters < 200 || s.non_latin_letters > s.ascii_letters + s.latin_ext_letters {
+        return false
+    }
+
+    // Real Latin-script text keeps vowels above ~30% of letters even in
+    // acronym- and part-number-heavy documents; shifted text starves them.
+    let vowel_ratio = s.ascii_vowels.to_f64() / s.ascii_letters.to_f64()
+    if vowel_ratio > 0.30 { return false }
+
+    // Signal 1: lowercase→uppercase transitions inside words. A shifted
+    // lowercase alphabet straddles the ASCII uppercase block ('i'→'Z',
+    // 't'→'e'), so garbled words flip case constantly. Real documents
+    // stay ≤ 0.02 even with camelCase identifiers.
+    let case_shifts = s.letter_bigrams >= 100
+        && s.case_shift_bigrams.to_f64() >= s.letter_bigrams.to_f64() * 0.10
+
+    // Signal 2: the histogram is a permutation of natural language — an
+    // English-like frequency SHAPE (sorted cosine high) but with letters
+    // in the wrong POSITIONS (unsorted cosine low). This is the signature
+    // of a substitution cipher and is case-independent, so it catches
+    // all-lowercase and all-uppercase shifts as well as case-straddling
+    // ones. Genuinely non-linguistic ASCII that is merely "unlike English"
+    // fails one of the two halves: DNA/hex dumps have too steep a profile
+    // (shape cosine < 0.90), while protein sequences, ticker symbols and
+    // base64 are not sufficiently unlike English in position (unsorted
+    // cosine ≥ 0.60) — so none of them are routed to OCR.
+    let permuted_language = s.english_cosine() < 0.60 && s.english_shape_cosine() >= 0.90
+
+    case_shifts || permuted_language
+}
+
+/// Whether `text`'s ASCII letter statistics look like substitution-cipher
+/// garbling.
+pub fn cipher_garble_looks_garbled(text: str) -> bool {
+    let stats = CipherGarbleStats.new()
+    stats.add_text(text)
+    stats.looks_garbled()
+}
+
+/// Dollar-as-space pattern: `Word$Word$Word` from broken ToUnicode CMaps.
+/// Triggers when either more than 50% of `$` are between letters, or more
+/// than 20 letter-dollar-letter occurrences (even if some `$` are also used
+/// as trailing/leading separators, 20+ is far beyond normal financial text).
+pub fn has_dollar_as_space_pattern(markdown: str) -> bool {
+    let total_dollars: u64 = 0
+    for c in markdown.chars() {
+        if c == 36u32 { total_dollars += 1 }
+    }
+    if total_dollars > 10 {
+        let bytes = markdown
+        let letter_dollar_letter: u64 = 0
+        let i: u64 = 1
+        while i + 1 < bytes.len() {
+            if bytes.byte(i) == '$' && is_ascii_alpha(bytes.byte(i - 1)) && is_ascii_alpha(bytes.byte(i + 1)) {
+                letter_dollar_letter += 1
+            }
+            i += 1
+        }
+        if letter_dollar_letter > 20 || letter_dollar_letter * 2 > total_dollars {
+            return true
+        }
+    }
+    false
+}
+
+/// Detect broken font encodings in extracted markdown text: U+FFFD,
+/// dollar-as-space, and substitution-cipher letter statistics.
+pub fn detect_encoding_issues_full(markdown: str) -> bool {
+    for c in markdown.chars() {
+        if c == 0xFFFDu32 { return true }
+    }
+    if has_dollar_as_space_pattern(markdown) { return true }
+    cipher_garble_looks_garbled(markdown)
+}
+
+/// Which decoding problem a text span shows: `Strong` issues condemn the
+/// span on their own, `Replacement` issues accumulate as page evidence.
+@derive(Copy, Eq, Show)
+pub enum TextSpanIssueKind {
+    Replacement,
+    Strong,
+}
+
+pub fn text_span_decoding_issue_kind(text: str) -> Option<TextSpanIssueKind> {
+    let t = text.trim()
+    if t.len() == 0 { return .None }
+    if has_dollar_as_space_pattern(t)
+        || has_private_use_text_run(t)
+        || is_cid_garbage(t)
+        || has_cid_control_token(t)
+    {
+        return .Some(.Strong)
+    }
+    if has_replacement_text_run(t) { return .Some(.Replacement) }
+    .None
+}
+
+pub fn text_span_has_decoding_issue(text: str) -> bool {
+    match text_span_decoding_issue_kind(text) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn replacement_text_stats(text: str) -> (u64, u64) {
+    let replacement: u64 = 0
+    let current_run: u64 = 0
+    let longest_run: u64 = 0
+    for ch in text.chars() {
+        if ch == 0xFFFDu32 {
+            replacement += 1
+            current_run += 1
+            if current_run > longest_run { longest_run = current_run }
+        } else {
+            current_run = 0
+        }
+    }
+    (replacement, longest_run)
+}
+
+pub fn has_replacement_text_run(text: str) -> bool {
+    let (replacement, longest_run) = replacement_text_stats(text)
+    longest_run >= 2 || replacement >= 3
+}
+
+pub fn has_private_use_text_run(text: str) -> bool {
+    let total: u64 = 0
+    let private_use: u64 = 0
+    let current_run: u64 = 0
+    let longest_run: u64 = 0
+    for ch in text.chars() {
+        if std.text.is_whitespace(ch) {
+            current_run = 0
+            continue
+        }
+        total += 1
+        if is_private_use_char(ch) {
+            private_use += 1
+            current_run += 1
+            if current_run > longest_run { longest_run = current_run }
+        } else {
+            current_run = 0
+        }
+    }
+    if private_use == 0 { return false }
+    longest_run >= 3 || (total >= 5 && private_use >= 2 && private_use * 2 >= total)
+}
+
+pub fn has_cid_control_token(text: str) -> bool {
+    let tokens = std.text.split_whitespace(text)
+    for i in 0..tokens.len() {
+        if token_has_cid_control(tokens[i]) { return true }
+    }
+    false
+}
+
+pub fn token_has_cid_control(token: str) -> bool {
+    let total: u64 = 0
+    let c1_control: u64 = 0
+    for ch in token.chars() {
+        total += 1
+        if is_c1_control(ch) { c1_control += 1 }
+    }
+    total >= 5 && c1_control >= 2 && c1_control * 20 >= total
+}
+
+/// Per-page evidence accumulated from `TextItem`s.
+pub struct PageTextQualityEvidence {
+    pub chars: u64,
+    pub replacement_chars: u64,
+    pub replacement_spans: u64,
+    pub longest_replacement_run: u64,
+    pub cipher_garble: CipherGarbleStats,
+}
+
+pub fn PageTextQualityEvidence.new() -> PageTextQualityEvidence {
+    PageTextQualityEvidence {
+        chars: 0,
+        replacement_chars: 0,
+        replacement_spans: 0,
+        longest_replacement_run: 0,
+        cipher_garble: CipherGarbleStats.new(),
+    }
+}
+
+pub fn page_replacement_evidence_needs_ocr(evidence: PageTextQualityEvidence) -> bool {
+    if evidence.replacement_chars == 0 || evidence.chars == 0 { return false }
+
+    // If the entire page is only a short broken text layer, even a short
+    // replacement run is enough evidence. On otherwise text-heavy pages,
+    // require density so math formulas do not force full-page OCR.
+    if evidence.chars <= 80 && evidence.longest_replacement_run >= 2 { return true }
+
+    let replacement_density_bps = evidence.replacement_chars * 10_000 / evidence.chars
+    let enough_bad_text = evidence.replacement_chars >= 12 && replacement_density_bps >= 500
+    let repeated_bad_spans = evidence.replacement_spans >= 3 && replacement_density_bps >= 250
+    let long_bad_run = evidence.longest_replacement_run >= 8 && replacement_density_bps >= 250
+
+    enough_bad_text || repeated_bad_spans || long_bad_run
+}
+
+/// Result of `analyze_text_quality_full`.
+pub struct TextQualityAnalysis {
+    pub pages_needing_ocr: Vec<u32>,
+    pub has_encoding_issues: bool,
+    pub reasons_by_page: Vec<PageOcrReasons>,
+}
+
+/// Analyze item-level text quality for OCR routing, accumulating per-page
+/// replacement and cipher evidence. Pages are reported in ascending order.
+pub fn analyze_text_quality_full(items: Vec<TextItem>) -> TextQualityAnalysis {
+    let reasons: Vec<PageOcrReasons> = []
+    let evidence_map: Map<u32, PageTextQualityEvidence> = Map.new()
+
+    for i in 0..items.len() {
+        let it = items[i]
+        if !(it.item_type is .Text) { continue }
+        let page = it.page
+        let ev = PageTextQualityEvidence.new()
+        if evidence_map.lookup(page) is .Some(e) { ev = e }
+        let non_ws: u64 = 0
+        for ch in it.text.chars() {
+            if !std.text.is_whitespace(ch) { non_ws += 1 }
+        }
+        ev.chars += non_ws
+        ev.cipher_garble.add_text(it.text)
+        let kind = text_span_decoding_issue_kind(it.text)
+        match kind {
+            .Some(k) => match k {
+                .Strong => add_reason(mut reasons, page, OCR_REASON_SUSPECTED_GARBLED_TEXT),
+                .Replacement => {
+                    let stats = replacement_text_stats(it.text)
+                    ev.replacement_chars += stats.0
+                    ev.replacement_spans += 1
+                    if stats.1 > ev.longest_replacement_run { ev.longest_replacement_run = stats.1 }
+                },
+            },
+            .None => {},
+        }
+        evidence_map.insert(page, ev)
+    }
+
+    let keys = evidence_map.keys_view()
+    let sorted: Vec<u32> = []
+    for i in 0..keys.len() { sorted.push(keys[i]) }
+    sorted.sort()
+    for i in 0..sorted.len() {
+        let page = sorted[i]
+        let has = for ri in 0..reasons.len() {
+            if reasons[ri].page == page { break true }
+        } else { false }
+        if has { continue }
+        let .Some(ev) = evidence_map.lookup(page) else { continue }
+        if page_replacement_evidence_needs_ocr(ev) || ev.cipher_garble.looks_garbled() {
+            add_reason(mut reasons, page, OCR_REASON_SUSPECTED_GARBLED_TEXT)
+        }
+    }
+
+    reasons.sort_by { a, b => if a.page < b.page { .Less } else if a.page > b.page { .Greater } else { .Equal } }
+    let pages: Vec<u32> = []
+    for i in 0..reasons.len() { pages.push(reasons[i].page) }
+    TextQualityAnalysis {
+        pages_needing_ocr: pages,
+        has_encoding_issues: reasons.len() > 0,
+        reasons_by_page: reasons,
+    }
+}
+
+pub fn region_items_have_decoding_issue(items: Vec<TextItem>) -> bool {
+    for i in 0..items.len() {
+        let it = items[i]
+        if it.item_type is .Text && text_span_has_decoding_issue(it.text) { return true }
+    }
+    false
+}

@@ -1,0 +1,566 @@
+namespace pdf_inspector
+
+// Tests for src/text_quality.blood, ported from the reference unit tests in
+// reference/pdf-inspector/src/lib.rs (text-quality section), plus synthetic
+// and property tests.
+
+priv fn tqt_item(page: u32, text: str) -> TextItem {
+    TextItem {
+        text: text.clone(), x: 10.0, y: 10.0, width: text.len().to_f32() * 5.0, height: 12.0,
+        rotation: 0.0, advance_known: true, font: "F1", font_tag: "F1",
+        legacy_symbol_rewrite: false, font_size: 12.0, page,
+        is_bold: false, is_italic: false, font_weight: .None, bold_source: .None,
+        fixed_pitch: .None, fill_color: .None, stroke_color: .None, render_mode: .None,
+        is_underline: false, is_strikeout: false, layout_strikeout: false,
+        item_type: .Text, mcid: .None, baseline_shift: 0.0,
+    }
+}
+
+priv fn tqt_image_item(page: u32, text: str) -> TextItem {
+    let it = tqt_item(page, text)
+    it.item_type = .Image
+    it
+}
+
+priv fn tqt_repeat(text: str, n: u64) -> str {
+    let out = ""
+    for i in 0..n { out.push(text) }
+    out
+}
+
+priv fn tqt_reasons_for(a: TextQualityAnalysis, page: u32) -> Vec<str> {
+    for i in 0..a.reasons_by_page.len() {
+        if a.reasons_by_page[i].page == page {
+            return a.reasons_by_page[i].reasons.clone()
+        }
+    }
+    []
+}
+
+/// Real garbled output from ParseBench `text_simple__att10k.pdf`: a broken
+/// ToUnicode CMap shifts every character by a per-range constant, so
+/// "Certificate of Designations with respect to Series C" extracts as
+/// pure-ASCII ciphertext (issue #118).
+priv fn tqt_shifted_cipher_text() -> str {
+    let s = "8VceZWZTReVW9VdZXReZdhZeYcVdaVTeeHVcZVd8EcVWVccVUHeT:iYZSZe-(,e2'WZ]V "
+    s.push(";VScfRcj2&,*,*$$ .'R CZdecfVehYZTYUVWZVdeYVcZXYedWY]UVcdW]X'eVcUVSeYVcVXZdecReRUR]]ed ")
+    s.push("TCBGC@ZUReVUdfSdZUZRcZVdZdWZ]VUYVcVhZeYafcdfReeVXf]ReZV0*S$$.$$ZZZ$$6$$&ViTVae ")
+    s.push("WceYVZdecfVedcVWVccVUe.'S&.'T&.'U&.'V&.'WSV]h(EfcdfReeYZdcVXf]ReZYV ")
+    s.push("cVXZdecReYVcVSjRXcVVdeWfcZdYRTajWRjdfTYZdecfVeWZ]VUYVcVhZeYeYVH:8 ")
+    s.push("cVbfVde( .'S fRcRejWTVceRZZXReZTZWZT7V]]IV]VaYV8(RUHfeYhVdeVc7V]]IV]VaYV8 ")
+    s.push(":iYZSZe.'TeYVaVcZUVUZX9VTVSVc-&,*$$")
+    s
+}
+
+/// A Caesar shift of prose that stays within a single case block does not
+/// trigger the case-shift signal, but it permutes the letter histogram: the
+/// frequency SHAPE stays English-like while letter POSITIONS scramble, so
+/// the permutation signal catches it regardless of case.
+priv fn tqt_caesar_prose() -> str {
+    let s = "The registrant hereby agrees to furnish a copy of any such instrument to the "
+    s.push("Commission upon request. This certificate of designations was filed February with ")
+    s.push("respect to Series Preferred Stock and incorporated herein by reference to the annual ")
+    s.push("report on form for the period ended December as amended and restated thereafter.")
+    s
+}
+
+priv fn tqt_caesar_shift(text: str, k: u8) -> str {
+    let out = ""
+    for ch in text.chars() {
+        let cp: u32 = ch
+        if cp >= 97u32 && cp <= 122u32 {
+            let shifted = ((cp - 97u32 + k.to_u32()) % 26u32) + 97u32
+            std.text.push_char(mut out, std.text.Char(shifted))
+        } else if cp >= 65u32 && cp <= 90u32 {
+            let shifted = ((cp - 65u32 + k.to_u32()) % 26u32) + 65u32
+            std.text.push_char(mut out, std.text.Char(shifted))
+        } else {
+            std.text.push_char(mut out, ch)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Markdown-level detection
+// ---------------------------------------------------------------------------
+
+test "text_quality: detect_encoding_issues_fffd" {
+    assert detect_encoding_issues_full("Some text with \u{FFFD} replacement")
+    assert detect_encoding_issues("Some text with \u{FFFD} replacement")
+}
+
+test "text_quality: detect_encoding_issues_dollar_as_space" {
+    // Simulates broken CMap: "$Workshop$on$Chest$Wall$Deformities$and$..."
+    let garbled = "Last$$advanced$$Book$$Programm$$3th$$Workshop$$on$$Chest$$Wall$$Deformities$$and$$More"
+    assert detect_encoding_issues_full(garbled)
+    assert has_dollar_as_space_pattern(garbled)
+    assert detect_encoding_issues(garbled)
+
+    // Legitimate dollar signs in financial text should NOT trigger.
+    let financial = "Revenue was $$100M in Q1, up from $$90M. Costs: $$50M, $$30M, $$20M, $$15M, $$12M, $$8M, $$5M, $$3M, $$2M, $$1M, $$500K."
+    assert !detect_encoding_issues_full(financial)
+    assert !has_dollar_as_space_pattern(financial)
+    assert !detect_encoding_issues(financial)
+
+    assert !detect_encoding_issues_full("Normal markdown text with no issues.")
+
+    // Under threshold of 10 total dollars — should not trigger.
+    assert !detect_encoding_issues_full("a$$b c$$d e$$f")
+    assert !has_dollar_as_space_pattern("a$$b c$$d e$$f")
+}
+
+test "text_quality: shifted_cipher_text_is_flagged" {
+    let shifted = tqt_shifted_cipher_text()
+    assert detect_encoding_issues_full(shifted)
+    assert cipher_garble_looks_garbled(shifted)
+
+    // Fewer than 200 ASCII letters: not enough evidence to condemn.
+    assert !detect_encoding_issues_full("8VceZWZTReVW9VdZXReZdhZeY")
+
+    let prose = "Certificate of Designations with respect to Series C Preferred Stock, filed February 18, 2020. No instrument which defines the rights of holders of long-term debt of the registrant and all of its consolidated subsidiaries is filed herewith pursuant to Regulation S-K, Item 601. Pursuant to this regulation, the registrant hereby agrees to furnish a copy of any such instrument to the SEC upon request."
+    assert !detect_encoding_issues_full(prose)
+
+    let code = "The getElementById and querySelectorAll methods return DOM nodes. Use addEventListener with removeEventListener, requestAnimationFrame with cancelAnimationFrame, and setTimeout with clearTimeout. The XMLHttpRequest object exposes onreadystatechange, responseText and getAllResponseHeaders. Prefer createElement, appendChild, insertBefore and replaceChild for DOM manipulation, and getBoundingClientRect for layout measurement."
+    assert !detect_encoding_issues_full(code)
+
+    let swedish = "Regeringen föreslår att riksdagen antar förslaget till lag om ändring i skatteförfarandelagen. Bestämmelserna föreslås träda i kraft den första januari. Förslaget innebär att företag med säte i utlandet måste lämna särskilda uppgifter till Skatteverket varje kvartal, och att avgiften höjs för överträdelser av de nya bestämmelserna om rapporteringsskyldighet för gränsöverskridande arrangemang."
+    assert !detect_encoding_issues_full(swedish)
+
+    let caps = "EXHIBIT INDEX PURSUANT TO ITEM 601 OF REGULATION SK CERTIFICATE OF DESIGNATIONS WITH RESPECT TO SERIES C PREFERRED STOCK FILED FEBRUARY EIGHTEEN TWENTY TWENTY AND INCORPORATED HEREIN BY REFERENCE TO THE ANNUAL REPORT ON FORM TENK FOR THE PERIOD ENDED DECEMBER THIRTYFIRST TWENTY NINETEEN AS AMENDED"
+    assert !detect_encoding_issues_full(caps)
+}
+
+test "text_quality: caesar_shifts_are_flagged" {
+    let prose = tqt_caesar_prose()
+    assert detect_encoding_issues_full(tqt_caesar_shift(prose, 3u8))
+    assert detect_encoding_issues_full(tqt_caesar_shift(std.text.lower(prose), 5u8))
+    assert detect_encoding_issues_full(tqt_caesar_shift(std.text.upper(prose), 7u8))
+}
+
+test "text_quality: non_linguistic_ascii_is_not_flagged" {
+    // Its 4-letter alphabet makes the frequency profile too steep, so the
+    // shape cosine falls below the permutation threshold.
+    let dna = tqt_repeat("ACGT", 120)
+    assert !detect_encoding_issues_full(dna)
+
+    let protein = tqt_repeat("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKR", 6)
+    assert !detect_encoding_issues_full(protein)
+
+    let tickers = tqt_repeat("AAPL MSFT GOOG TSLA NVDA AMZN META NFLX AMD INTC CSCO ORCL CRM ADBE QCOM TXN AVGO MU LRCX KLAC ASML SNPS CDNS FTNT PANW ", 4)
+    assert !detect_encoding_issues_full(tickers)
+}
+
+// ---------------------------------------------------------------------------
+// Cipher statistics
+// ---------------------------------------------------------------------------
+
+test "text_quality: cipher_stats_match_reference_signals" {
+    let empty = CipherGarbleStats.new()
+    assert empty.english_cosine() == 1.0
+    assert empty.english_shape_cosine() == 1.0
+    assert !empty.looks_garbled()
+
+    let shifted = tqt_shifted_cipher_text()
+    let s = CipherGarbleStats.new()
+    s.add_text(shifted)
+    assert s.ascii_letters >= 200
+    assert s.looks_garbled()
+    assert s.english_cosine() < 0.60
+    assert s.english_shape_cosine() >= 0.90
+    assert s.letter_bigrams >= 100
+    assert s.case_shift_bigrams.to_f64() >= s.letter_bigrams.to_f64() * 0.10
+
+    // Non-Latin dominance blocks the verdict.
+    let s2 = CipherGarbleStats.new()
+    s2.add_text(shifted)
+    s2.add_text(tqt_repeat("中", 2000))
+    assert s2.non_latin_letters > s2.ascii_letters + s2.latin_ext_letters
+    assert !s2.looks_garbled()
+
+    // Vowel ratio above 30% blocks the verdict.
+    let s3 = CipherGarbleStats.new()
+    s3.add_text(tqt_repeat("aeiou", 100))
+    assert s3.ascii_letters == 500
+    assert s3.ascii_vowels == 500
+    assert !s3.looks_garbled()
+
+    // Latin Extended and non-Latin counts.
+    let s4 = CipherGarbleStats.new()
+    s4.add_text("éÉñÅ")
+    assert s4.latin_ext_letters == 4
+    assert s4.ascii_letters == 0
+    assert s4.non_latin_letters == 0
+    let s5 = CipherGarbleStats.new()
+    s5.add_text("中文")
+    assert s5.non_latin_letters == 2
+    assert s5.latin_ext_letters == 0
+
+    // Bigrams and case shifts.
+    let s6 = CipherGarbleStats.new()
+    s6.add_text("aBcD")
+    assert s6.ascii_letters == 4
+    assert s6.letter_bigrams == 3
+    assert s6.case_shift_bigrams == 2
+    let s7 = CipherGarbleStats.new()
+    s7.add_text("AEIOUaeiou")
+    assert s7.ascii_letters == 10
+    assert s7.ascii_vowels == 10
+}
+
+// ---------------------------------------------------------------------------
+// Item/span-level analysis
+// ---------------------------------------------------------------------------
+
+test "text_quality: text_quality_flags_shifted_cipher_page" {
+    let items: Vec<TextItem> = [
+        tqt_item(1u32, tqt_shifted_cipher_text()),
+        tqt_item(2u32, "A clean second page should not be routed to OCR."),
+    ]
+    let q = analyze_text_quality_full(items)
+    assert q.has_encoding_issues
+    assert q.pages_needing_ocr.len() == 1 && q.pages_needing_ocr[0] == 1u32
+    let reasons = tqt_reasons_for(q, 1u32)
+    assert reasons.len() == 1 && reasons[0] == OCR_REASON_SUSPECTED_GARBLED_TEXT
+}
+
+test "text_quality: text_quality_cipher_stats_accumulate_across_items" {
+    // The garbled page arrives as many short spans; no single span has
+    // enough letters to flag on its own.
+    let chunks = std.text.split_whitespace(tqt_shifted_cipher_text())
+    let items: Vec<TextItem> = []
+    for i in 0..chunks.len() { items.push(tqt_item(1u32, chunks[i])) }
+    let q = analyze_text_quality_full(items)
+    assert q.pages_needing_ocr.len() == 1 && q.pages_needing_ocr[0] == 1u32
+}
+
+test "text_quality: text_quality_flags_localized_cid_mojibake_span" {
+    let items: Vec<TextItem> = [
+        tqt_item(1u32, "Waiting Period 等待期 Maternity and newborn infant care benefit"),
+        tqt_item(1u32, "Inpatient and Day-care Benefits DÂB\u{009B}A4gÉ9¶0ÅDÂB\u{009B}Ê(D>öBÑ9¯"),
+        tqt_item(1u32, "Covered up to annual maximum. 赔付至年度最高保额。"),
+        tqt_item(2u32, "A clean second page should not be routed to OCR."),
+    ]
+    let q = analyze_text_quality_full(items)
+    assert q.has_encoding_issues
+    assert q.pages_needing_ocr.len() == 1 && q.pages_needing_ocr[0] == 1u32
+    let reasons = tqt_reasons_for(q, 1u32)
+    assert reasons.len() == 1 && reasons[0] == OCR_REASON_SUSPECTED_GARBLED_TEXT
+}
+
+test "text_quality: text_quality_flags_replacement_and_private_use_runs" {
+    let items: Vec<TextItem> = [
+        tqt_item(1u32, "broken \u{FFFD}\u{FFFD} text"),
+        tqt_item(3u32, "\u{E000}\u{E001}\u{E002}"),
+    ]
+    let q = analyze_text_quality_full(items)
+    assert q.pages_needing_ocr.len() == 2
+    assert q.pages_needing_ocr[0] == 1u32 && q.pages_needing_ocr[1] == 3u32
+    let r1 = tqt_reasons_for(q, 1u32)
+    assert r1.len() == 1 && r1[0] == OCR_REASON_SUSPECTED_GARBLED_TEXT
+    let r3 = tqt_reasons_for(q, 3u32)
+    assert r3.len() == 1 && r3[0] == OCR_REASON_SUSPECTED_GARBLED_TEXT
+}
+
+test "text_quality: text_quality_allows_clean_multilingual_and_latin1_text" {
+    let items: Vec<TextItem> = [
+        tqt_item(1u32, "你好世界，这是一段正常的中文文本。"),
+        tqt_item(1u32, "Résumé déjà vu: façade, São Paulo, año 2026."),
+        tqt_item(1u32, "A single icon \u{E000} should not force OCR."),
+    ]
+    let q = analyze_text_quality_full(items)
+    assert !q.has_encoding_issues
+    assert q.pages_needing_ocr.len() == 0
+    assert q.reasons_by_page.len() == 0
+}
+
+test "text_quality: text_quality_allows_toc_leaders_form_rules_and_short_math" {
+    let items: Vec<TextItem> = [
+        tqt_item(1u32, "Feature Overview ........................................................................................................ 1-5"),
+        tqt_item(1u32, "Signature __________________________________________"),
+        tqt_item(1u32, "__________________________________________________"),
+        tqt_item(1u32, "2×()×"),
+    ]
+    let q = analyze_text_quality_full(items)
+    assert !q.has_encoding_issues
+    assert q.pages_needing_ocr.len() == 0
+}
+
+test "text_quality: text_quality_allows_isolated_replacement_character" {
+    let items: Vec<TextItem> = [
+        tqt_item(1u32, "\u{FFFD}2026 FINRA"),
+        tqt_item(1u32, "A mostly clean page should not be sent to OCR."),
+    ]
+    let q = analyze_text_quality_full(items)
+    assert !q.has_encoding_issues
+    assert q.pages_needing_ocr.len() == 0
+}
+
+test "text_quality: text_quality_allows_formula_replacement_on_clean_page" {
+    let items: Vec<TextItem> = [
+        tqt_item(1u32, "The LCOE of a power plant can be decomposed into three parts and described in prose."),
+        tqt_item(1u32, "This page has enough normal text that a damaged equation should not force OCR."),
+        tqt_item(1u32, "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD} = x + y"),
+        tqt_item(1u32, "More normal explanatory text follows after the formula."),
+    ]
+    let q = analyze_text_quality_full(items)
+    assert !q.has_encoding_issues
+    assert q.pages_needing_ocr.len() == 0
+}
+
+test "text_quality: text_quality_flags_dense_replacement_text_page" {
+    let items: Vec<TextItem> = [
+        tqt_item(1u32, "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD} broken layer"),
+        tqt_item(1u32, "more \u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD} broken text"),
+        tqt_item(1u32, "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"),
+    ]
+    let q = analyze_text_quality_full(items)
+    assert q.has_encoding_issues
+    assert q.pages_needing_ocr.len() == 1 && q.pages_needing_ocr[0] == 1u32
+}
+
+test "text_quality: text_quality_allows_tex_ligature_c1_controls_in_words" {
+    let items: Vec<TextItem> = [
+        tqt_item(1u32, "Especialmente de\u{85}ciente es nuestro conocimiento del control. The amniotic \u{87}uid is important."),
+    ]
+    let q = analyze_text_quality_full(items)
+    assert !q.has_encoding_issues
+    assert q.pages_needing_ocr.len() == 0
+}
+
+test "text_quality: region_text_quality_is_scoped_to_matched_items" {
+    let clean_region: Vec<TextItem> = [
+        tqt_item(1u32, "Clean native text"),
+        tqt_item(1u32, "Résumé déjà vu"),
+    ]
+    let garbled_region: Vec<TextItem> = [
+        tqt_item(1u32, "Clean prefix"),
+        tqt_item(1u32, "DÂB\u{009B}A4gÉ9¶0ÅDÂB\u{009B}Ê(D>öBÑ9¯"),
+    ]
+    assert !region_items_have_decoding_issue(clean_region)
+    assert region_items_have_decoding_issue(garbled_region)
+    // Non-text items are ignored.
+    let image_only: Vec<TextItem> = [tqt_image_item(1u32, "DÂB\u{009B}A4gÉ9¶0ÅDÂB\u{009B}Ê(D>öBÑ9¯")]
+    assert !region_items_have_decoding_issue(image_only)
+}
+
+// ---------------------------------------------------------------------------
+// Span-level primitives
+// ---------------------------------------------------------------------------
+
+test "text_quality: span_issue_kind_and_replacement_stats" {
+    assert text_span_decoding_issue_kind("") is .None
+    assert text_span_decoding_issue_kind("   ") is .None
+    assert !text_span_has_decoding_issue("")
+
+    let k = text_span_decoding_issue_kind("broken \u{FFFD}\u{FFFD} text")
+    assert k is .Some(.Replacement)
+    assert text_span_has_decoding_issue("broken \u{FFFD}\u{FFFD} text")
+
+    // Isolated replacement character is not a run.
+    assert text_span_decoding_issue_kind("\u{FFFD}") is .None
+    assert text_span_decoding_issue_kind("\u{FFFD}\u{FFFD}") is .Some(.Replacement)
+    assert text_span_decoding_issue_kind("a\u{FFFD}b\u{FFFD}c\u{FFFD}") is .Some(.Replacement)
+
+    assert text_span_decoding_issue_kind("\u{E000}\u{E001}\u{E002}") is .Some(.Strong)
+    assert text_span_decoding_issue_kind("DÂB\u{009B}A4gÉ9¶0ÅDÂB\u{009B}Ê(D>öBÑ9¯") is .Some(.Strong)
+    assert text_span_decoding_issue_kind("de\u{85}ciente") is .None
+    assert text_span_decoding_issue_kind("a\u{85}b\u{85}c\u{85}d\u{85}e") is .Some(.Strong)
+
+    let stats = replacement_text_stats("a\u{FFFD}\u{FFFD}b\u{FFFD}")
+    assert stats.0 == 3 && stats.1 == 2
+    assert has_replacement_text_run("a\u{FFFD}\u{FFFD}b")
+    assert has_replacement_text_run("a\u{FFFD}b\u{FFFD}c\u{FFFD}")
+    assert !has_replacement_text_run("a\u{FFFD}b")
+
+    assert has_private_use_text_run("\u{E000}\u{E001}\u{E002}")
+    assert has_private_use_text_run("ab\u{E000}\u{E001}\u{E002}cd")
+    assert !has_private_use_text_run("A single icon \u{E000} should not force OCR.")
+    assert !has_private_use_text_run("ab \u{E000}\u{E001} cd")
+    assert !has_private_use_text_run("\u{E000}\u{E001}abc")
+
+    assert has_cid_control_token("a\u{85}b\u{85}c\u{85}d\u{85}e")
+    assert has_cid_control_token("\u{85}\u{85}\u{85}\u{85}\u{85}")
+    assert !has_cid_control_token("de\u{85}ciente")
+    assert !has_cid_control_token("a\u{85}b")
+    assert token_has_cid_control("a\u{85}b\u{85}c")
+    assert !token_has_cid_control("de\u{85}ciente")
+}
+
+test "text_quality: page_replacement_evidence_needs_ocr_thresholds" {
+    let base = PageTextQualityEvidence.new()
+    assert !page_replacement_evidence_needs_ocr(base)
+
+    let zero_chars = PageTextQualityEvidence {
+        chars: 0, replacement_chars: 2, replacement_spans: 1, longest_replacement_run: 2,
+        cipher_garble: CipherGarbleStats.new(),
+    }
+    assert !page_replacement_evidence_needs_ocr(zero_chars)
+
+    let short_page = PageTextQualityEvidence {
+        chars: 80, replacement_chars: 2, replacement_spans: 1, longest_replacement_run: 2,
+        cipher_garble: CipherGarbleStats.new(),
+    }
+    assert page_replacement_evidence_needs_ocr(short_page)
+
+    let long_page_sparse = PageTextQualityEvidence {
+        chars: 81, replacement_chars: 2, replacement_spans: 1, longest_replacement_run: 2,
+        cipher_garble: CipherGarbleStats.new(),
+    }
+    assert !page_replacement_evidence_needs_ocr(long_page_sparse)
+
+    let enough_bad_text = PageTextQualityEvidence {
+        chars: 100, replacement_chars: 12, replacement_spans: 1, longest_replacement_run: 4,
+        cipher_garble: CipherGarbleStats.new(),
+    }
+    assert page_replacement_evidence_needs_ocr(enough_bad_text)
+
+    let below_bad_text = PageTextQualityEvidence {
+        chars: 100, replacement_chars: 11, replacement_spans: 1, longest_replacement_run: 4,
+        cipher_garble: CipherGarbleStats.new(),
+    }
+    assert !page_replacement_evidence_needs_ocr(below_bad_text)
+
+    let repeated_spans = PageTextQualityEvidence {
+        chars: 100, replacement_chars: 3, replacement_spans: 3, longest_replacement_run: 1,
+        cipher_garble: CipherGarbleStats.new(),
+    }
+    assert page_replacement_evidence_needs_ocr(repeated_spans)
+
+    let repeated_spans_sparse = PageTextQualityEvidence {
+        chars: 100, replacement_chars: 2, replacement_spans: 3, longest_replacement_run: 1,
+        cipher_garble: CipherGarbleStats.new(),
+    }
+    assert !page_replacement_evidence_needs_ocr(repeated_spans_sparse)
+
+    let long_run = PageTextQualityEvidence {
+        chars: 100, replacement_chars: 3, replacement_spans: 1, longest_replacement_run: 8,
+        cipher_garble: CipherGarbleStats.new(),
+    }
+    assert page_replacement_evidence_needs_ocr(long_run)
+
+    let long_run_sparse = PageTextQualityEvidence {
+        chars: 100, replacement_chars: 2, replacement_spans: 1, longest_replacement_run: 8,
+        cipher_garble: CipherGarbleStats.new(),
+    }
+    assert !page_replacement_evidence_needs_ocr(long_run_sparse)
+
+    let short_run = PageTextQualityEvidence {
+        chars: 100, replacement_chars: 2, replacement_spans: 1, longest_replacement_run: 7,
+        cipher_garble: CipherGarbleStats.new(),
+    }
+    assert !page_replacement_evidence_needs_ocr(short_run)
+}
+
+// ---------------------------------------------------------------------------
+// Existing encoding helpers (ported reference tests)
+// ---------------------------------------------------------------------------
+
+test "text_quality: garbage_and_cid_garbage_detection" {
+    // Simulates garbage output from Identity-H fonts without ToUnicode.
+    // Needs >= 50 non-whitespace chars and < 50% alphanumeric.
+    let garbage = ",&<X ~%5&8-!A ~*(!,-!U (/#!U X ~#/=U 9/%*(!U !(  X (%U-(-/ V %&((8-#&&< *,(6--< %5&8-!( (,(/! #/<5U X º&( >/5 /5&(#(8-!5 *,(6--( *,%@/-A W"
+    assert is_garbage_text(garbage)
+
+    let normal = "This is a normal paragraph with words and sentences that contains enough characters to pass the threshold."
+    assert !is_garbage_text(normal)
+
+    let cyrillic = "Роботизированные технологии комплексы для производства металлургических предприятий"
+    assert !is_garbage_text(cyrillic)
+
+    // Simulates CID garbage from Identity-H fonts: Latin Extended chars
+    // mixed with C1 control characters (U+0080–U+009F).
+    let cid_garbage = "Ë>íÓ\tý\r\u{0088}æ&Ït\u{0094}äí;\ný;wAL¢©èåD\rü£qq\u{0096}¶Í Æ\réá; Ô 7G\u{008B}ý;èÕç¢ £ ý;C"
+    assert is_cid_garbage(cid_garbage)
+
+    let korean = "본 가격표는 국내 거주 중인 외국인을 위한 한국어 가격표의 비공식 번역본입니다"
+    assert !is_cid_garbage(korean)
+
+    let japanese = "羽田空港新飛行経路に係る航空機騒音の測定結果"
+    assert !is_cid_garbage(japanese)
+
+    let japanese_toc = "第１章 市政経営方針の位置づけ ···································· 1"
+    assert !is_cid_garbage(japanese_toc)
+
+    let tex_ligature = "amniotic \u{87}uid volume regulation"
+    assert !is_cid_garbage(tex_ligature)
+}
+
+// ---------------------------------------------------------------------------
+// Property tests
+// ---------------------------------------------------------------------------
+
+test "property: cipher stats cosines stay in range and garbled needs 200 letters" {
+    verify.property(seed: 231, trials: 80) { mut t =>
+        let n: u64 = t.uint_span(0u64, 300u64)
+        let raw: Vec<u8> = t.bytes(n)
+        let text = ""
+        for i in 0..raw.len() {
+            let b = raw[i].to_u64() % 52u64
+            let cp = if b < 26u64 { 97u32 + b.to_u32() } else { 65u32 + (b - 26u64).to_u32() }
+            std.text.push_char(mut text, std.text.Char(cp))
+        }
+        let s = CipherGarbleStats.new()
+        s.add_text(text)
+        let ok: bool = true
+        if s.ascii_letters != raw.len() { ok = false }
+        let c = s.english_cosine()
+        if !std.f64.is_finite(c) { ok = false }
+        if c < -0.0001 || c > 1.0001 { ok = false }
+        let sh = s.english_shape_cosine()
+        if !std.f64.is_finite(sh) { ok = false }
+        if sh < -0.0001 || sh > 1.0001 { ok = false }
+        if s.looks_garbled() && s.ascii_letters < 200 { ok = false }
+        ok
+    }
+}
+
+test "property: replacement and private-use detectors are consistent with stats" {
+    verify.property(seed: 232, trials: 100) { mut t =>
+        let n: u64 = t.uint_span(0u64, 40u64)
+        let text = ""
+        for i in 0..n {
+            let pick: u64 = t.uint_span(0u64, 3u64)
+            if pick == 0u64 { std.text.push_char(mut text, std.text.Char(0xFFFDu32)) }
+            else if pick == 1u64 { std.text.push_char(mut text, std.text.Char(0xE000u32)) }
+            else { std.text.push_char(mut text, std.text.Char(97u32)) }
+        }
+        let (repl, longest) = replacement_text_stats(text)
+        let ok: bool = true
+        if repl > n { ok = false }
+        if longest > repl { ok = false }
+        if has_replacement_text_run(text) != (longest >= 2 || repl >= 3) { ok = false }
+        if has_private_use_text_run(text) {
+            let pu: u64 = 0
+            for ch in text.chars() { if is_private_use_char(ch) { pu += 1 } }
+            if pu < 2 { ok = false }
+        }
+        ok
+    }
+}
+
+test "property: analyze_text_quality_full pages are sorted and reasons non-empty" {
+    verify.property(seed: 233, trials: 40) { mut t =>
+        let count: u64 = t.uint_span(0u64, 6u64)
+        let items: Vec<TextItem> = []
+        for i in 0..count {
+            let page: u32 = t.uint_span(0u64, 4u64).to_u32()
+            let pick: u64 = t.uint_span(0u64, 4u64)
+            let text: str = if pick == 0u64 { "clean text" }
+                else if pick == 1u64 { "broken \u{FFFD}\u{FFFD} text" }
+                else if pick == 2u64 { "\u{E000}\u{E001}\u{E002}" }
+                else { "DÂB\u{009B}A4gÉ9¶0ÅDÂB\u{009B}Ê(D>öBÑ9¯" }
+            items.push(tqt_item(page, text))
+        }
+        let q = analyze_text_quality_full(items)
+        let ok: bool = true
+        for i in 0..q.pages_needing_ocr.len() {
+            if i > 0 && q.pages_needing_ocr[i] <= q.pages_needing_ocr[i - 1] { ok = false }
+            if q.reasons_by_page.len() <= i { ok = false }
+            else if q.reasons_by_page[i].page != q.pages_needing_ocr[i] { ok = false }
+            else if q.reasons_by_page[i].reasons.len() == 0 { ok = false }
+        }
+        if q.has_encoding_issues != (q.pages_needing_ocr.len() > 0) { ok = false }
+        ok
+    }
+}
