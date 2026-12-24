@@ -1,0 +1,1541 @@
+namespace pdf_inspector
+
+// Tests for src/merge.blood and src/extractor_scripts.blood, ported from
+// reference/pdf-inspector/src/extractor/mod.rs and extractor/scripts.rs.
+
+priv fn mt_item_fs(text: str, x: f32, y: f32, width: f32, font_size: f32) -> TextItem {
+    TextItem {
+        text: text.clone(),
+        x,
+        y,
+        width,
+        height: font_size,
+        rotation: 0.0,
+        advance_known: true,
+        font: "F1",
+        font_tag: "",
+        legacy_symbol_rewrite: false,
+        font_size,
+        page: 1u32,
+        is_bold: false,
+        is_italic: false,
+        font_weight: .None,
+        bold_source: .None,
+        fixed_pitch: .None,
+        fill_color: .None,
+        stroke_color: .None,
+        render_mode: .None,
+        is_underline: false,
+        is_strikeout: false,
+        layout_strikeout: false,
+        item_type: .Text,
+        mcid: .None,
+        baseline_shift: 0.0,
+    }
+}
+
+priv fn mt_item(text: str, x: f32, width: f32) -> TextItem {
+    mt_item_fs(text, x, 700.0, width, 12.0)
+}
+
+priv fn mt_sized_item(text: str, x: f32, width: f32, y: f32, size: f32) -> TextItem {
+    mt_item_fs(text, x, y, width, size)
+}
+
+priv fn mt_glyph_run(chars: str, start_x: f32, glyph_w: f32, gap: f32) -> Vec<TextItem> {
+    let x = start_x
+    let out: Vec<TextItem> = []
+    for c in chars.chars() {
+        let s = ""
+        std.text.push_scalar(mut s, c)
+        out.push(mt_item(s, x, glyph_w))
+        x += glyph_w + gap
+    }
+    out
+}
+
+priv fn mt_glyph_advance(ch: u32, size: f32) -> f32 {
+    let units: f32 = 556.0
+    if ch == 65u32 || ch == 85u32 { units = 722.0 }
+    else if ch == 69u32 || ch == 80u32 || ch == 83u32 { units = 667.0 }
+    else if ch == 77u32 { units = 833.0 }
+    else if ch == 79u32 { units = 778.0 }
+    else if ch == 87u32 { units = 944.0 }
+    else if ch == 100u32 || ch == 103u32 || ch == 110u32 || ch == 111u32 || ch == 112u32 { units = 611.0 }
+    else if ch == 105u32 || ch == 108u32 { units = 278.0 }
+    else if ch == 114u32 { units = 389.0 }
+    else if ch == 116u32 { units = 333.0 }
+    units * size / 1000.0
+}
+
+priv fn mt_glyph_fragments(text: str, x0: f32, y: f32, size: f32) -> Vec<TextItem> {
+    let items: Vec<TextItem> = []
+    let x = x0
+    for c in text.chars() {
+        let ch = char_u32(c)
+        let w = mt_glyph_advance(ch, size)
+        if ch != 32u32 {
+            let s = ""
+            std.text.push_scalar(mut s, c)
+            let item = mt_item(s, x, w)
+            item.y = y
+            item.height = size
+            item.font_size = size
+            items.push(item)
+        }
+        x += if ch == 32u32 { 278.0 * size / 1000.0 } else { w }
+    }
+    items
+}
+
+priv fn mt_letters_by_baseline(merged: Vec<TextItem>) -> Vec<(f32, str)> {
+    let ys: Vec<f32> = []
+    let lines: Vec<Vec<TextItem>> = []
+    for i in 0..merged.len() {
+        let item = merged[i]
+        let found: Option<u64> = .None
+        for li in 0..ys.len() {
+            if std.f32.abs(ys[li] - item.y) < 0.01 { found = .Some(li); break }
+        }
+        if found is .Some(li) {
+            lines[li].push(item.clone())
+        } else {
+            ys.push(item.y)
+            lines.push([item.clone()])
+        }
+    }
+    let order: Vec<u64> = []
+    for i in 0..ys.len() { order.push(i) }
+    order.sort_by { a, b => pdf_inspector.math.f32_total_cmp(ys[b], ys[a]) }
+    let out: Vec<(f32, str)> = []
+    for k in 0..order.len() {
+        let li = order[k]
+        let line = lines[li]
+        let idxs: Vec<u64> = []
+        for i in 0..line.len() { idxs.push(i) }
+        idxs.sort_by { a, b => pdf_inspector.math.f32_total_cmp(line[a].x, line[b].x) }
+        let text = ""
+        for j in 0..idxs.len() {
+            let t = line[idxs[j]].text.replace(" ", "")
+            text.push(t)
+        }
+        out.push((ys[li], text))
+    }
+    out
+}
+
+priv fn mt_with_mcid(move item: TextItem) -> TextItem {
+    item.mcid = .Some(1i64)
+    item
+}
+
+priv fn mt_texts(items: Vec<TextItem>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..items.len() { out.push(items[i].text.clone()) }
+    out
+}
+
+test "merge: numeric fragments are digits of any script with their separators" {
+    assert numeric_fragment("12")
+    assert numeric_fragment(" 1,234.5 ")
+    assert numeric_fragment("\u{0662}\u{0664}")
+    assert numeric_fragment("\u{0663}\u{066B}\u{0665}")
+    assert !numeric_fragment("")
+    assert !numeric_fragment("a1")
+    assert !numeric_fragment("\u{05D0}")
+    assert !numeric_fragment("-")
+    assert !numeric_fragment(",")
+    assert separator_fragment(",")
+    assert inside_number("21", ",")
+    assert inside_number(",", "847")
+    assert inside_number("1", "2")
+    assert !inside_number(".", ".")
+    assert !inside_number("a", "1")
+    assert !inside_number("1", "\u{05D0}")
+}
+
+test "merge: glyph run word gap floor splits letter gaps from word gaps" {
+    let gaps: Vec<f32> = [0.06, 0.08, 0.07, 0.34, 0.09, 0.06, 0.32, 0.08]
+    let floor = glyph_run_word_gap_floor(gaps) ?? 0.0
+    assert floor > 0.09 && floor < 0.32
+}
+
+test "merge: glyph run word gap floor holds one word together" {
+    let gaps: Vec<f32> = [0.06, 0.09, 0.11, 0.07, 0.10]
+    let floor = glyph_run_word_gap_floor(gaps) ?? 0.0
+    assert floor == std.f32.INFINITY
+}
+
+test "merge: glyph run word gap floor leaves uniform wide gaps to the thresholds" {
+    let gaps: Vec<f32> = [0.24, 0.26, 0.25, 0.25]
+    assert glyph_run_word_gap_floor(gaps) is .None
+    let few: Vec<f32> = [0.05, 0.3]
+    assert glyph_run_word_gap_floor(few) is .None
+}
+
+test "merge: tracked caps run collapses to word" {
+    let merged = merge_text_items(mt_glyph_run("HOW", 100.0, 10.0, 2.3))
+    assert merged.len() == 1
+    assert merged[0].text == "HOW"
+}
+
+test "merge: tracked run keeps word gaps bimodal" {
+    let items = mt_glyph_run("ITISOK", 100.0, 8.0, 2.3)
+    for i in 2..6u64 { items[i].x += 2.8 }
+    for i in 4..6u64 { items[i].x += 2.8 }
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "IT IS OK"
+}
+
+test "merge: lowercase spaced singles stay words" {
+    let merged = merge_text_items(mt_glyph_run("xyz", 100.0, 6.0, 2.3))
+    assert merged.len() == 1
+    assert merged[0].text == "x y z"
+}
+
+test "merge: kerned singles unaffected" {
+    let merged = merge_text_items(mt_glyph_run("WORD", 100.0, 8.0, 0.3))
+    assert merged.len() == 1
+    assert merged[0].text == "WORD"
+}
+
+test "merge: long lowercase spaced singles keep boundaries" {
+    let merged = merge_text_items(mt_glyph_run("abcde", 100.0, 6.0, 2.3))
+    assert merged.len() == 1
+    assert merged[0].text == "a b c d e"
+}
+
+test "merge: han run with nonuniform gaps never gains spaces" {
+    let items = mt_glyph_run("北京时事快报", 100.0, 12.0, 1.4)
+    for i in 3..items.len() { items[i].x += 3.0 }
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "北京时事快报"
+}
+
+test "merge: uppercase leading spaced singles keep boundaries" {
+    let merged = merge_text_items(mt_glyph_run("Abcde", 100.0, 7.0, 2.3))
+    assert merged.len() == 1
+    assert merged[0].text == "A b c d e"
+}
+
+test "merge: cjk glyph run collapses without spaces" {
+    let merged = merge_text_items(mt_glyph_run("北京时事", 100.0, 12.0, 1.4))
+    assert merged.len() == 1
+    assert merged[0].text == "北京时事"
+}
+
+test "merge: explicit trailing space is not doubled across a word gap" {
+    let items: Vec<TextItem> = [mt_item("for ", 100.0, 21.6), mt_item("the", 125.6, 21.6)]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "for the"
+}
+
+test "merge: small lines under five points apart keep their own lines" {
+    let items = mt_glyph_fragments("Apples Picked", 100.0, 700.0, 4.7)
+    let more = mt_glyph_fragments("Oranges Sold", 100.6, 695.5, 4.7)
+    for i in 0..more.len() { items.push(more[i].clone()) }
+    let got = mt_letters_by_baseline(merge_text_items(items))
+    assert got.len() == 2
+    assert got[0].0 == 700.0 && got[0].1 == "ApplesPicked"
+    assert got[1].0 == 695.5 && got[1].1 == "OrangesSold"
+
+    let items = mt_glyph_fragments("Water Usage", 100.0, 650.0, 4.7)
+    let more = mt_glyph_fragments("Energy Mix", 101.2, 644.0, 4.7)
+    for i in 0..more.len() { items.push(more[i].clone()) }
+    let got = mt_letters_by_baseline(merge_text_items(items))
+    assert got.len() == 2
+    assert got[0].0 == 650.0 && got[0].1 == "WaterUsage"
+    assert got[1].0 == 644.0 && got[1].1 == "EnergyMix"
+}
+
+test "merge: line window follows the type size" {
+    let name = mt_sized_item("Huo", 100.0, 20.0, 700.0, 11.96)
+    let marker = mt_sized_item("1", 120.5, 4.0, 704.3, 7.97)
+    let items: Vec<TextItem> = [name, marker]
+    assert group_fragments_into_lines(items).len() == 1
+
+    let word = mt_sized_item("word", 100.0, 16.0, 700.0, 8.0)
+    let mark = mt_sized_item("2", 116.2, 3.0, 703.0, 5.5)
+    let items: Vec<TextItem> = [word, mark]
+    assert group_fragments_into_lines(items).len() == 1
+
+    let base = mt_sized_item("base", 100.0, 24.0, 500.0, 12.0)
+    let raised = mt_sized_item("super", 124.0, 30.0, 505.0, 12.0)
+    let items: Vec<TextItem> = [base, raised]
+    assert group_fragments_into_lines(items).len() == 2
+
+    let word = mt_sized_item("word", 100.0, 24.0, 700.0, 12.0)
+    let mark = mt_sized_item("1", 124.2, 3.5, 704.0, 7.0)
+    let items: Vec<TextItem> = [word, mark]
+    assert group_fragments_into_lines(items).len() == 1
+
+    let heading = mt_sized_item("Title", 100.0, 100.0, 700.0, 40.0)
+    let body = mt_sized_item("body", 100.0, 20.0, 684.0, 10.0)
+    let items: Vec<TextItem> = [heading, body]
+    assert group_fragments_into_lines(items).len() == 2
+
+    let line = mt_sized_item("line", 100.0, 14.0, 700.0, 7.0)
+    let tiny = mt_sized_item("tiny", 100.0, 8.0, 695.5, 4.0)
+    let items: Vec<TextItem> = [line, tiny]
+    assert group_fragments_into_lines(items).len() == 2
+
+    let line = mt_sized_item("line", 100.0, 24.0, 700.0, 12.0)
+    let tiny = mt_sized_item("tiny", 100.0, 8.0, 695.5, 4.0)
+    let items: Vec<TextItem> = [line, tiny]
+    assert group_fragments_into_lines(items).len() == 2
+
+    let sloped: Vec<TextItem> = []
+    for i in 0..40u64 {
+        sloped.push(mt_sized_item("g", 100.0 + 6.0 * i.to_f32(), 6.0, 700.0 + 0.1 * i.to_f32(), 10.0))
+    }
+    assert group_fragments_into_lines(sloped).len() == 1
+
+    let text = mt_sized_item("text", 100.0, 20.0, 700.0, 10.0)
+    let rule = mt_sized_item("[Image]", 100.0, 200.0, 697.0, 2.0)
+    rule.item_type = .Image
+    rule.font_size = 0.0
+    let items: Vec<TextItem> = [text, rule]
+    assert group_fragments_into_lines(items).len() == 1
+
+    let figure = mt_sized_item("[Image]", 28.7, 564.0, 435.1, 317.5)
+    figure.item_type = .Image
+    figure.font_size = 0.0
+    let upper = mt_sized_item("materials", 87.9, 20.0, 434.68, 0.55)
+    let lower = mt_sized_item("respective", 29.4, 20.0, 434.27, 0.55)
+    let beside_figure: Vec<TextItem> = [figure, upper, lower]
+    let lines = group_fragments_into_lines(beside_figure)
+    assert lines.len() == 2
+    assert lines[1].fragments.len() == 1
+
+    let bullet = mt_sized_item("•", 90.0, 3.0, 700.0, 3.0)
+    let text = mt_sized_item("text", 100.0, 20.0, 700.0, 10.0)
+    let marker = mt_sized_item("2", 120.2, 3.0, 703.5, 6.0)
+    let items: Vec<TextItem> = [bullet, text, marker]
+    assert group_fragments_into_lines(items).len() == 1
+
+    let text = mt_sized_item("word", 100.0, 24.0, 700.0, 12.0)
+    let hanging = mt_sized_item("n", 125.0, 2.0, 701.0, 4.0)
+    let mark = mt_sized_item("1", 124.2, 2.0, 703.8, 4.0)
+    let items: Vec<TextItem> = [text, hanging, mark]
+    assert group_fragments_into_lines(items).len() == 1
+
+    let sloped: Vec<TextItem> = []
+    for i in 0..48u64 {
+        sloped.push(mt_sized_item("g", 100.0 + 3.0 * i.to_f32(), 3.0, 700.0 + 0.1 * i.to_f32(), 4.7))
+    }
+    assert group_fragments_into_lines(sloped).len() == 1
+
+    let a = mt_sized_item("a", 100.0, 3.0, 700.0, 4.7)
+    let b = mt_sized_item("b", 100.0, 3.0, 695.5, 4.7)
+    let c = mt_sized_item("c", 100.0, 3.0, 694.0, 4.7)
+    let items: Vec<TextItem> = [a.clone(), b]
+    assert group_fragments_into_lines(items).len() == 2
+    let items: Vec<TextItem> = [a, c]
+    assert group_fragments_into_lines(items).len() == 2
+
+    let a = mt_sized_item("Apples Picked", 100.0, 100.0, 700.0, 4.7)
+    let b = mt_sized_item("Oranges Sold", 100.0, 100.0, 695.5, 4.7)
+    a.rotation = 3.0
+    a.height = 10.0
+    b.rotation = 3.0
+    b.height = 10.0
+    let items: Vec<TextItem> = [a, b]
+    assert group_fragments_into_lines(items).len() == 2
+
+    let first = mt_sized_item("and time horizons", 56.7, 56.0, 332.92, 7.0)
+    let base = mt_sized_item("tons of CO", 133.2, 130.0, 330.92, 7.0)
+    let sub = mt_sized_item("2", 262.7, 2.2, 328.63, 4.06)
+    let items: Vec<TextItem> = [first, base, sub]
+    assert group_fragments_into_lines(items).len() == 1
+
+    let p = mt_sized_item("p", 100.0, 5.0, 700.0, 0.0)
+    let q = mt_sized_item("q", 110.0, 5.0, 695.1, 0.0)
+    let r = mt_sized_item("r", 100.0, 5.0, 694.9, 0.0)
+    let items: Vec<TextItem> = [p.clone(), q]
+    assert group_fragments_into_lines(items).len() == 1
+    let items: Vec<TextItem> = [p, r]
+    assert group_fragments_into_lines(items).len() == 2
+}
+
+test "merge: breaks at style boundaries" {
+    let italic = mt_item("emphasis", 150.0, 40.0)
+    italic.is_italic = true
+    let underlined = mt_item("term", 195.0, 20.0)
+    underlined.is_underline = true
+    let items: Vec<TextItem> = [
+        mt_item("plain lead", 100.0, 48.0),
+        italic,
+        underlined,
+        mt_item("plain tail", 218.0, 45.0),
+    ]
+    let merged = merge_text_items(items)
+    assert merged.len() == 4
+    assert merged[1].is_italic && !merged[1].is_underline
+    assert merged[2].is_underline && !merged[2].is_italic
+    assert !merged[3].is_underline && !merged[3].is_italic
+}
+
+test "merge: follows the bold verdict not the weight class" {
+    let label = mt_item("Label:", 100.0, 36.0)
+    label.font_weight = .Some(500u16)
+    let body = mt_item("body", 137.2, 24.0)
+    body.font_weight = .Some(300u16)
+    let more = mt_item("text", 163.6, 24.0)
+    more.font_weight = .Some(300u16)
+    let items: Vec<TextItem> = [label.clone(), body.clone(), more.clone()]
+    let merged = merge_text_items_with_clips(items, [], false)
+    assert merged.len() == 1
+    assert merged[0].text == "Label: body text"
+    assert merged[0].font_weight is .Some(500u16)
+
+    let items: Vec<TextItem> = [label, body, more]
+    apply_bold_from_weight(mut items, 500u16)
+    let apart = merge_text_items_with_clips(items, [], false)
+    assert apart.len() == 2
+    assert apart[0].text == "Label: "
+    assert apart[0].is_bold
+    assert apart[0].bold_source is .Some(.WeightClass)
+    assert apart[1].text == "body text"
+    assert !apart[1].is_bold
+    assert apart[1].bold_source is .None
+
+    let heavy = mt_item("Heavy", 100.0, 30.0)
+    heavy.font_weight = .Some(700u16)
+    let named = mt_item("named", 132.0, 30.0)
+    named.font_weight = .Some(400u16)
+    named.is_bold = true
+    named.bold_source = .Some(.FontName)
+    let items: Vec<TextItem> = [heavy, named]
+    apply_bold_from_weight(mut items, 600u16)
+    let merged = merge_text_items_with_clips(items, [], false)
+    assert merged.len() == 1
+    assert merged[0].text == "Heavy named"
+    assert merged[0].font_weight is .Some(700u16)
+    assert merged[0].bold_source is .Some(.WeightClass)
+
+    let unknown: Vec<TextItem> = [mt_item("no", 100.0, 12.0), mt_item("weight", 113.2, 36.0)]
+    assert merge_text_items_with_clips(unknown, [], false).len() == 1
+}
+
+test "merge: bold from weight credits the weight class after name and flags" {
+    let named = mt_item("named", 0.0, 10.0)
+    named.font_weight = .Some(700u16)
+    named.is_bold = true
+    named.bold_source = .Some(.FontName)
+    let painted = mt_item("painted", 20.0, 10.0)
+    painted.font_weight = .Some(650u16)
+    painted.is_bold = true
+    painted.bold_source = .Some(.Painted)
+    let light = mt_item("light", 40.0, 10.0)
+    light.font_weight = .Some(300u16)
+    let unknown = mt_item("unknown", 60.0, 10.0)
+    let items: Vec<TextItem> = [named, painted, light, unknown]
+    apply_bold_from_weight(mut items, 600u16)
+    assert items[0].bold_source is .Some(.FontName)
+    assert items[1].bold_source is .Some(.WeightClass)
+    assert !items[2].is_bold && items[2].bold_source is .None
+    assert !items[3].is_bold && items[3].bold_source is .None
+
+    let items: Vec<TextItem> = [mt_item("x", 0.0, 10.0)]
+    items[0].font_weight = .Some(500u16)
+    apply_bold_from_weight(mut items, 500u16)
+    assert items[0].is_bold
+    assert items[0].bold_source is .Some(.WeightClass)
+}
+
+test "merge: recovered bold preserves word spacing at style boundary" {
+    let plain: Vec<TextItem> = [mt_item("KEY", 100.0, 24.0), mt_item("Body", 125.2, 24.0)]
+    let original = merge_text_items(plain.clone())
+    let styled = plain.clone()
+    styled[0].is_bold = true
+    let recovered = merge_text_items(styled)
+    assert original[0].text == "KEY Body"
+    assert recovered.len() == 2
+    assert recovered[0].is_bold && !recovered[1].is_bold
+    assert recovered[0].text == "KEY "
+    assert recovered[1].text == "Body"
+    let line = TextLine { items: recovered, y: 100.0, page: 1u32, adaptive_threshold: 0.1 }
+    assert line_plain_text(line) == "KEY Body"
+    assert line_text(line, true, false, false) == "**KEY** Body"
+}
+
+test "merge: recovered bold keeps zero gap word fragments joined" {
+    let plain: Vec<TextItem> = [mt_item("un", 100.0, 12.0), mt_item("known", 112.0, 30.0)]
+    let original = merge_text_items(plain.clone())
+    let styled = plain.clone()
+    styled[0].is_bold = true
+    let recovered = merge_text_items(styled)
+    assert original[0].text == "unknown"
+    assert recovered.len() == 2
+    assert recovered[0].is_bold && !recovered[1].is_bold
+    let line = TextLine { items: recovered, y: 100.0, page: 1u32, adaptive_threshold: 0.1 }
+    assert line_plain_text(line) == "unknown"
+    assert line_text(line, true, false, false) == "**un**known"
+}
+
+test "merge: bold numeric fragments keep line assembly spacing" {
+    let parts: Vec<Vec<(str, bool)>> = [
+        [("0", false), (".", true), ("86", false)],
+        [("0.", true), ("86", false)],
+        [(".", true), ("42", false)],
+        [("12 ", false), (".", true), ("55", false)],
+        [("12", false), (" .", true), ("55", false)],
+        [("1", false), ("23", true)],
+        [("12", true), ("%", false)],
+        [("+", true), ("12", false)],
+        [("1", false), (",", true), ("25", false)],
+        [("Done.", true), ("2", false)],
+        [("0. ", true), ("86", false)],
+        [("0.", true), ("86", false)],
+        [("KEY ", true), ("Body", false)],
+        [("KEY", true), (" Body", false)],
+    ]
+    let gaps: Vec<f32> = [1.2, 1.2, 1.2, 1.2, 1.2, 1.2, 1.2, 1.2, 1.2, 1.2, 1.2, 4.8, 1.2, 1.2]
+    let expected: Vec<str> = [
+        "0**.**86",
+        "**0.**86",
+        "**.**42",
+        "12 **.**55",
+        "12 **.**55",
+        "1**23**",
+        "**12**%",
+        "**+**12",
+        "1**,**25",
+        "**Done.** 2",
+        "**0.** 86",
+        "**0.** 86",
+        "**KEY** Body",
+        "**KEY** Body",
+    ]
+    for p in 0..parts.len() {
+        let x = 100.0
+        let items: Vec<TextItem> = []
+        for k in 0..parts[p].len() {
+            let (text, bold) = parts[p][k]
+            let width = text.len().to_f32() * 6.0
+            let item = mt_item(text, x, width)
+            item.is_bold = bold
+            x += width + gaps[p]
+            items.push(item)
+        }
+        let line = TextLine { items: merge_text_items(items), y: 100.0, page: 1u32, adaptive_threshold: 0.1 }
+        assert line_text(line, true, false, false) == expected[p]
+        assert line_plain_text(line) == expected[p].replace("**", "")
+    }
+}
+
+test "merge: non-bold style boundaries keep existing spacing" {
+    for style in 0..3u64 {
+        let first = mt_item("KEY", 100.0, 24.0)
+        if style == 0u64 { first.is_italic = true }
+        else if style == 1u64 { first.is_underline = true }
+        else {
+            first.is_strikeout = true
+            first.layout_strikeout = true
+        }
+        let items: Vec<TextItem> = [first, mt_item("Body", 125.2, 24.0)]
+        let merged = merge_text_items(items)
+        assert merged.len() == 2
+        assert merged[0].text == "KEY"
+        assert merged[1].text == "Body"
+    }
+}
+
+test "merge: no space before period" {
+    let items: Vec<TextItem> = [mt_item("date", 227.25, 89.25), mt_item(".", 318.00, 3.0)]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "date."
+}
+
+test "merge: lowercase join with tc" {
+    let items: Vec<TextItem> = [mt_item("deve", 100.0, 30.0), mt_item("lopers", 131.44, 40.0)]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "developers"
+}
+
+test "merge: space at word boundary" {
+    let items: Vec<TextItem> = [mt_item("hello", 100.0, 30.0), mt_item("world", 132.0, 30.0)]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "hello world"
+}
+
+test "merge: preserves underline from later fragment" {
+    let items: Vec<TextItem> = [mt_item("pre", 100.0, 18.0), mt_item("fix", 119.0, 18.0)]
+    items[1].is_underline = true
+    let merged = merge_text_items(items)
+    assert merged.len() == 2
+    assert merged[0].text == "pre"
+    assert !merged[0].is_underline
+    assert merged[1].text == "fix"
+    assert merged[1].is_underline
+}
+
+test "merge: preserves stream order for backtracking heading" {
+    let items: Vec<TextItem> = [
+        mt_with_mcid(mt_item("F", 79.4, 4.5)),
+        mt_with_mcid(mt_item("r", 83.9, 3.3)),
+        mt_with_mcid(mt_item("om tables to data-", 79.4, 89.7)),
+        mt_with_mcid(mt_item("", 168.9, 33.9)),
+        mt_with_mcid(mt_item("analytics-", 168.9, 75.5)),
+        mt_with_mcid(mt_item("ready content", 210.5, 60.8)),
+    ]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "From tables to data-analytics-ready content"
+}
+
+test "merge: preserves stream order for reset word prefix" {
+    let items: Vec<TextItem> = [
+        mt_with_mcid(mt_item("N", 68.0, 7.0)),
+        mt_with_mcid(mt_item("e", 75.1, 4.0)),
+        mt_with_mcid(mt_item("w fields created", 68.0, 82.0)),
+    ]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "New fields created"
+}
+
+test "merge: uses x order for untagged backtracking text" {
+    let items: Vec<TextItem> = [
+        mt_item("N", 68.0, 7.0),
+        mt_item("e", 75.1, 4.0),
+        mt_item("w fields created", 68.2, 82.0),
+    ]
+    let merged = merge_text_items(items)
+    let texts = mt_texts(merged)
+    assert texts.len() == 3
+    assert texts[0] == "N"
+    assert texts[1] == "w fields created"
+    assert texts[2] == "e"
+}
+
+test "merge: preserves bullet stream order with backtracking" {
+    let items: Vec<TextItem> = [
+        mt_with_mcid(mt_item("•", 79.4, 5.0)),
+        mt_with_mcid(mt_item("The MS", 91.0, 32.6)),
+        mt_with_mcid(mt_item("A LoS project", 84.4, 70.0)),
+    ]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "• The MSA LoS project"
+}
+
+test "merge: keeps normal bullet gap limit without stream order" {
+    let items: Vec<TextItem> = [mt_item("•", 79.4, 5.0), mt_item("Distant item", 91.0, 60.0)]
+    let merged = merge_text_items(items)
+    let texts = mt_texts(merged)
+    assert texts.len() == 2
+    assert texts[0] == "•"
+    assert texts[1] == "Distant item"
+}
+
+test "merge: stacked fraction glyphs are not merged into one run" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("about 3", 91.9, 511.3, 103.2, 10.0),
+        mt_item_fs("1", 196.3, 515.2, 3.7, 7.4),
+        mt_item_fs("3", 196.3, 507.3, 3.7, 7.4),
+        mt_item_fs("bits", 201.5, 511.3, 18.0, 10.0),
+    ]
+    let merged = merge_text_items(items)
+    let texts = mt_texts(merged)
+    let has1 = false
+    let has3 = false
+    for i in 0..texts.len() {
+        if texts[i] == "1" { has1 = true }
+        if texts[i] == "3" { has3 = true }
+    }
+    assert has1 && has3
+
+    let items: Vec<TextItem> = [
+        mt_item_fs("Freon", 100.0, 500.0, 26.0, 10.0),
+        mt_item_fs("®", 126.0, 502.0, 6.0, 10.0),
+    ]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "Freon®"
+
+    let items: Vec<TextItem> = [
+        mt_item_fs("x", 91.9, 511.3, 5.0, 10.0),
+        mt_item_fs("a", 96.9, 515.2, 3.7, 7.4),
+        mt_item_fs("r", 96.9, 507.3, 3.7, 7.4),
+    ]
+    let merged = merge_text_items(items)
+    let found = false
+    for i in 0..merged.len() {
+        if merged[i].text.contains("ar") { found = true }
+    }
+    assert found
+}
+
+test "merge: small caps run merges into one word" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("R", 144.36, 581.84, 7.20, 9.98),
+        mt_item_fs("OLANDO", 151.56, 581.84, 30.56, 6.74),
+        mt_item_fs("T. A", 185.45, 581.84, 17.58, 9.98),
+        mt_item_fs("COSTA", 203.94, 581.84, 23.15, 6.74),
+        mt_item_fs(", P.J.", 227.09, 581.84, 22.56, 9.98),
+    ]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "ROLANDO T. ACOSTA, P.J."
+}
+
+test "merge: small caps merge does not swallow a second column" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("R", 144.36, 581.84, 7.20, 9.98),
+        mt_item_fs("OLANDO", 151.56, 581.84, 30.56, 6.74),
+        mt_item_fs("T. A", 185.45, 581.84, 17.58, 9.98),
+        mt_item_fs("COSTA", 203.94, 581.84, 23.15, 6.74),
+        mt_item_fs(", P.J.", 227.09, 581.84, 22.56, 9.98),
+        mt_item_fs("A", 321.96, 581.84, 7.20, 9.98),
+        mt_item_fs("NIL", 329.17, 581.84, 12.72, 6.74),
+        mt_item_fs("C. S", 345.04, 581.84, 19.59, 9.98),
+        mt_item_fs("INGH", 364.62, 581.84, 19.08, 6.74),
+    ]
+    let merged = merge_text_items(items)
+    let texts = mt_texts(merged)
+    assert texts.len() == 2
+    assert texts[0] == "ROLANDO T. ACOSTA, P.J."
+    assert texts[1] == "ANIL C. SINGH"
+}
+
+test "merge: small caps merge keeps word space between same size capitals" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("SEE", 100.0, 500.0, 18.0, 9.98),
+        mt_item_fs("ALSO", 119.2, 500.0, 24.0, 9.0),
+    ]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "SEE ALSO"
+}
+
+test "merge: trailing digit is not a capital awaiting small caps" {
+    assert !is_small_caps_continuation(
+        "ANGELA M. MAZZARELLI1",
+        mt_item_fs("ANGELA", 100.0, 500.0, 40.0, 9.98),
+        mt_item_fs("SHULMAN", 140.0, 500.0, 30.0, 6.74),
+        0.0,
+    )
+}
+
+test "merge: ordinal suffix after a digit still merges" {
+    let suffixes: Vec<str> = ["TH", "ST", "ND", "RD"]
+    for i in 0..suffixes.len() {
+        assert is_small_caps_continuation(
+            "TUESDAY, JULY 4",
+            mt_item_fs("JULY", 100.0, 500.0, 30.0, 12.0),
+            mt_item_fs(suffixes[i], 130.0, 500.0, 8.0, 8.0),
+            0.0,
+        )
+    }
+}
+
+test "merge: superscript footnote marker is not a small caps continuation" {
+    assert !is_small_caps_continuation(
+        "MAZZARELLI",
+        mt_item_fs("MAZZARELLI", 100.0, 500.0, 50.0, 9.98),
+        mt_item_fs("1", 150.0, 503.0, 3.0, 6.74),
+        0.0,
+    )
+}
+
+test "merge: drop cap is not a small caps continuation" {
+    assert !is_small_caps_continuation(
+        "T",
+        mt_item_fs("T", 100.0, 500.0, 20.0, 30.0),
+        mt_item_fs("he court held", 120.0, 500.0, 60.0, 10.0),
+        0.0,
+    )
+}
+
+test "merge: separate word is not a small caps continuation" {
+    let first = mt_item_fs("SEE", 100.0, 500.0, 20.0, 9.98)
+    let next = mt_item_fs("ALSO", 128.0, 500.0, 25.0, 6.74)
+    assert !is_small_caps_continuation("SEE", first, next, 8.0)
+}
+
+test "merge: lowercase continuation is not small caps" {
+    assert !is_small_caps_continuation(
+        "SMALL",
+        mt_item_fs("SMALL", 100.0, 500.0, 30.0, 9.98),
+        mt_item_fs("caps", 130.0, 500.0, 20.0, 6.74),
+        0.0,
+    )
+}
+
+test "merge: too small a ratio is not small caps" {
+    assert !is_small_caps_continuation(
+        "A",
+        mt_item_fs("A", 100.0, 500.0, 7.0, 10.0),
+        mt_item_fs("BC", 107.0, 500.0, 8.0, 4.0),
+        0.0,
+    )
+}
+
+test "merge: vertical run never merges with body text sharing its baseline" {
+    let stamp = mt_item("arXiv:2301.00001", 12.0, 12.0)
+    stamp.height = 120.0
+    stamp.rotation = 90.0
+    let body = mt_item("Body text", 26.0, 54.0)
+    let items: Vec<TextItem> = [stamp.clone(), body.clone()]
+    let merged = merge_text_items(items)
+    assert merged.len() == 2
+    assert merged[0].text == "arXiv:2301.00001"
+    assert merged[1].text == "Body text"
+
+    stamp.height = 12.0
+    stamp.rotation = 0.0
+    stamp.width = 96.0
+    let body_after = mt_item("Body text", 110.0, 54.0)
+    let items: Vec<TextItem> = [stamp, body_after]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "arXiv:2301.00001 Body text"
+}
+
+test "merge: upside down fragments are never concatenated reversed" {
+    let hello = mt_item("HELLO", 310.0, 50.0)
+    hello.rotation = 180.0
+    let world = mt_item("WORLD", 258.0, 50.0)
+    world.rotation = 180.0
+    let items: Vec<TextItem> = [hello, world]
+    let merged = merge_text_items(items)
+    assert merged.len() == 2
+    let texts = mt_texts(merged)
+    let has_hello = false
+    let has_world = false
+    for i in 0..texts.len() {
+        if texts[i] == "HELLO" { has_hello = true }
+        if texts[i] == "WORLD" { has_world = true }
+    }
+    assert has_hello && has_world
+}
+
+test "merge: measured and estimated runs never merge" {
+    let measured = mt_item("known", 100.0, 30.0)
+    let estimated = mt_item("guess", 132.0, 30.0)
+    estimated.advance_known = false
+    let items: Vec<TextItem> = [measured.clone(), estimated.clone()]
+    assert merge_text_items(items).len() == 2
+    let items: Vec<TextItem> = [estimated, measured]
+    assert merge_text_items(items).len() == 2
+}
+
+test "merge: merged estimated runs keep the union of their boxes" {
+    let first = mt_item("ab", 100.0, 12.0)
+    first.advance_known = false
+    let second = mt_item("cdefg", 112.0, 30.0)
+    second.advance_known = false
+    let items: Vec<TextItem> = [first, second]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "abcdefg"
+    assert !merged[0].advance_known
+    assert std.f32.abs(merged[0].x - 100.0) < 1e-3
+    assert std.f32.abs(merged[0].width - 42.0) < 1e-3
+}
+
+test "merge: estimated fragments that backtrack keep the union box" {
+    let a = mt_item("abc", 100.0, 18.0)
+    let b = mt_item("de", 94.0, 10.0)
+    let c = mt_item("fg", 118.0, 12.0)
+    a.advance_known = false
+    b.advance_known = false
+    c.advance_known = false
+    a.mcid = .Some(1i64)
+    b.mcid = .Some(1i64)
+    c.mcid = .Some(1i64)
+    let items: Vec<TextItem> = [a, b, c]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert !merged[0].advance_known
+    assert std.f32.abs(merged[0].x - 94.0) < 1e-3
+    assert std.f32.abs(merged[0].width - 36.0) < 1e-3
+}
+
+test "merge: side by side vertical runs stay separate lines" {
+    let first = mt_item("line one", 12.0, 12.0)
+    first.height = 80.0
+    first.rotation = 90.0
+    let second = mt_item("line two", 24.0, 12.0)
+    second.height = 80.0
+    second.rotation = 90.0
+    let items: Vec<TextItem> = [first, second]
+    let merged = merge_text_items(items)
+    assert merged.len() == 2
+}
+
+test "merge: detached accent before its letter composes with the next run" {
+    let accent = mt_item("\u{00AF}", 108.6, 4.0)
+    accent.y = 700.2
+    let items: Vec<TextItem> = [mt_item("T", 100.0, 7.3), accent, mt_item("ohoku", 107.3, 33.0)]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "T\u{014D}hoku"
+}
+
+test "merge: detached accent after its letter composes with the previous run" {
+    let accent = mt_item("\u{00AF}", 111.3, 4.0)
+    accent.y = 700.2
+    let items: Vec<TextItem> = [
+        mt_item("m", 100.0, 10.0),
+        mt_item("a", 110.0, 6.7),
+        accent,
+        mt_item("jas", 116.7, 15.0),
+    ]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "m\u{0101}jas"
+}
+
+test "merge: detached accent over the last glyph of a longer run composes with it" {
+    let accent = mt_item("\u{00AF}", 113.0, 4.0)
+    accent.y = 700.2
+    let items: Vec<TextItem> = [mt_item("sta", 100.0, 18.0), accent, mt_item("tus", 118.0, 16.0)]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "st\u{0101}tus"
+}
+
+test "merge: spacing accent over no letter stays a character of its own" {
+    let items: Vec<TextItem> = [
+        mt_item("code", 100.0, 24.0),
+        mt_item("\u{0060}", 128.0, 4.0),
+        mt_item("more", 136.0, 24.0),
+    ]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "code \u{0060} more"
+}
+
+test "merge: spacing accent shown beside a letter is not composed" {
+    let items: Vec<TextItem> = [
+        mt_item("a", 100.0, 6.7),
+        mt_item("\u{02C6}", 106.7, 4.0),
+        mt_item("b", 110.7, 6.7),
+    ]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "a\u{02C6}b"
+}
+
+test "merge: accent over two glyphs composes with the one that can" {
+    let accent = mt_item("\u{00AF}", 104.5, 4.0)
+    accent.y = 700.2
+    let items: Vec<TextItem> = [mt_item("t", 100.0, 7.3), accent, mt_item("ohoku", 107.3, 33.0)]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "t\u{014D}hoku"
+}
+
+test "merge: accent whose pair has no composed character is left as shown" {
+    let accent = mt_item("\u{00AF}", 107.0, 4.0)
+    accent.y = 700.2
+    let items: Vec<TextItem> = [mt_item("u", 100.0, 6.7), accent, mt_item("tter", 106.7, 16.0)]
+    let merged = merge_text_items(items)
+    let has_utter = false
+    let has_accent = false
+    for i in 0..merged.len() {
+        if merged[i].text == "utter" { has_utter = true }
+        if merged[i].text == "\u{00AF}" { has_accent = true }
+    }
+    assert has_utter && has_accent
+}
+
+test "merge: accent on another baseline is not composed" {
+    let accent = mt_item("\u{00AF}", 108.6, 4.0)
+    accent.y = 704.0
+    let items: Vec<TextItem> = [mt_item("T", 100.0, 7.3), accent, mt_item("ohoku", 107.3, 33.0)]
+    let merged = merge_text_items(items)
+    let has_tohoku = false
+    let has_accent = false
+    for i in 0..merged.len() {
+        if merged[i].text == "Tohoku" { has_tohoku = true }
+        if merged[i].text == "\u{00AF}" { has_accent = true }
+    }
+    assert has_tohoku && has_accent
+}
+
+test "merge: detached accent over a dotless i composes as the dotted letter" {
+    let accent = mt_item("\u{00B4}", 123.4, 4.0)
+    accent.y = 700.2
+    let items: Vec<TextItem> = [
+        mt_item("Garc", 100.0, 24.0),
+        accent,
+        mt_item("\u{0131}a", 124.0, 9.0),
+    ]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "Garc\u{00ED}a"
+}
+
+test "merge: composing an accent drops its clip entry with it" {
+    let accent = mt_item("\u{00AF}", 108.6, 4.0)
+    accent.y = 700.2
+    let items: Vec<TextItem> = [mt_item("T", 100.0, 7.3), accent, mt_item("ohoku", 107.3, 33.0)]
+    let clips: Vec<Option<ClipRect>> = [.None, .None, .None]
+    let replaced: Vec<bool> = []
+    let (out_items, out_clips) = compose_detached_spacing_accents(items, clips, replaced)
+    assert out_items.len() == 2
+    assert out_clips.len() == 2
+    assert out_items[1].text == "\u{014D}hoku"
+}
+
+test "merge: detached accent over a wide capital composes with it" {
+    let accent = mt_item("\u{02C6}", 130.37, 4.0)
+    accent.y = 700.2
+    let items: Vec<TextItem> = [
+        mt_item("Herr", 100.0, 23.34),
+        accent,
+        mt_item("Willi", 126.7, 22.01),
+    ]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "Herr \u{0174}illi"
+}
+
+test "merge: detached accent over the last letter before trailing spaces composes" {
+    let accent = mt_item("\u{02C7}", 128.34, 4.0)
+    accent.y = 700.2
+    let items: Vec<TextItem> = [
+        mt_item("Kovac  ", 100.0, 40.06),
+        accent,
+        mt_item("and", 140.06, 20.0),
+    ]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "Kova\u{010D}  and"
+}
+
+test "merge: accent beside a replacement text run is not composed" {
+    let accent = mt_item("\u{00B4}", 108.6, 4.0)
+    accent.y = 700.2
+    let items: Vec<TextItem> = [mt_item("T", 100.0, 7.3), accent, mt_item("eal", 107.3, 20.0)]
+    let replaced: Vec<bool> = [false, false, true]
+    let merged = merge_text_items_with_clips_replaced(items, [], false, replaced)
+    let has_accent = false
+    let has_eacute = false
+    for i in 0..merged.len() {
+        if merged[i].text.contains("\u{00B4}") { has_accent = true }
+        if merged[i].text.contains("\u{00E9}") { has_eacute = true }
+    }
+    assert has_accent && !has_eacute
+}
+
+test "merge: accent beside a run with right to left letters is not composed" {
+    let accent = mt_item("\u{00B4}", 108.6, 4.0)
+    accent.y = 700.2
+    let items: Vec<TextItem> = [
+        mt_item("T", 100.0, 7.3),
+        accent,
+        mt_item("a\u{05D0}\u{05D1}", 107.3, 20.0),
+    ]
+    let merged = merge_text_items(items)
+    let has_accent = false
+    let has_aacute = false
+    for i in 0..merged.len() {
+        if merged[i].text.contains("\u{00B4}") { has_accent = true }
+        if merged[i].text.contains("\u{00E1}") { has_aacute = true }
+    }
+    assert has_accent && !has_aacute
+}
+
+test "merge: accent over an oblique run is not composed" {
+    for skewed in 0..2u64 {
+        let accent = mt_item("\u{00AF}", 108.6, 4.0)
+        accent.y = 700.2
+        let run = mt_item("ohoku", 107.3, 33.0)
+        if skewed == 0u64 { accent.rotation = 1.5 }
+        else { run.rotation = 1.5 }
+        let items: Vec<TextItem> = [mt_item("T", 100.0, 7.3), accent, run]
+        let merged = merge_text_items(items)
+        let has_accent = false
+        let has_omacron = false
+        for i in 0..merged.len() {
+            if merged[i].text.contains("\u{00AF}") { has_accent = true }
+            if merged[i].text.contains("\u{014D}") { has_omacron = true }
+        }
+        assert has_accent && !has_omacron
+    }
+}
+
+priv fn mt_signed_word_glyphs() -> Vec<TextItem> {
+    [
+        mt_item("\u{1789}\u{17D2}", 20.0, 11.496),
+        mt_item("\u{1789}", 28.82, 0.0),
+        mt_item("\u{179C}", 31.496, 4.128),
+        mt_item("\u{178F}\u{17D2}", 35.624, 9.9),
+        mt_item("\u{1790}", 42.572, 0.0),
+        mt_item("\u{17BB}", 45.524, 3.312),
+    ]
+}
+
+test "merge: signs behind the pen open no gap before the next glyph" {
+    let merged = merge_text_items(mt_signed_word_glyphs())
+    assert merged.len() == 1
+    assert merged[0].text == "\u{1789}\u{17D2}\u{1789}\u{179C}\u{178F}\u{17D2}\u{1790}\u{17BB}"
+    assert std.f32.abs(merged[0].x + merged[0].width - 48.836) < 0.01
+}
+
+test "merge: a word gap after a sign is still a space" {
+    let items = mt_signed_word_glyphs()
+    for i in 3..items.len() { items[i].x += 4.0 }
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "\u{1789}\u{17D2}\u{1789}\u{179C} \u{178F}\u{17D2}\u{1790}\u{17BB}"
+}
+
+test "merge: a sign within its glyphs advance keeps its place past a kerned glyph" {
+    let items: Vec<TextItem> = [
+        mt_item("\u{1780}", 20.0, 11.496),
+        mt_item("\u{17BB}", 31.3, 0.0),
+        mt_item("\u{1781}", 31.0, 4.128),
+    ]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "\u{1780}\u{17BB}\u{1781}"
+
+    let items: Vec<TextItem> = [
+        mt_item("\u{1780}", 20.0, 11.496),
+        mt_item("\u{17BB}", 40.0, 0.0),
+        mt_item("\u{1781}", 31.496, 4.128),
+        mt_item("\u{1782}", 35.624, 9.9),
+    ]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "\u{1780}\u{1781}\u{1782}\u{17BB}"
+}
+
+test "merge: a two character sign inside a tracked run keeps the run tracked" {
+    let items = mt_glyph_run("HOW", 100.0, 10.0, 2.3)
+    items.insert(2, mt_item("\u{0301}\u{0300}", 118.0, 0.0)) ?? ()
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "HO\u{0301}\u{0300}W"
+}
+
+priv fn mt_pointed_rtl_word() -> Vec<TextItem> {
+    [
+        mt_item("\u{05D1}", 130.0, 6.0),
+        mt_item("\u{05D0}", 124.0, 6.0),
+        mt_item("\u{05B8}", 126.4, 0.0),
+        mt_item("\u{05DC}", 118.0, 6.0),
+    ]
+}
+
+test "merge: a sign on a right to left line follows its letter in the reading" {
+    for visual in [false, true] {
+        let merged = merge_text_items_with_clips(mt_pointed_rtl_word(), [], visual)
+        assert merged.len() == 1
+        assert merged[0].text == "\u{05D1}\u{05D0}\u{05B8}\u{05DC}"
+    }
+    let items = mt_pointed_rtl_word()
+    items[0].x = 129.7
+    items[2].x = 129.8
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "\u{05D1}\u{05D0}\u{05B8}\u{05DC}"
+
+    let items = mt_pointed_rtl_word()
+    items[3].x = 115.0
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "\u{05D1}\u{05D0}\u{05B8} \u{05DC}"
+}
+
+test "merge: a longer run without advance is hidden text not a sign" {
+    let number = mt_item("24", 20.0, 120.0)
+    number.font_size = 148.0
+    let hidden = mt_item("++3737++33", 139.0, 0.0)
+    hidden.font_size = 148.0
+    let body = mt_item("tank with", 100.0, 60.0)
+    let items: Vec<TextItem> = [number, hidden, body]
+    let merged = merge_text_items(items)
+    let texts = mt_texts(merged)
+    assert texts.len() == 3
+    assert texts[0] == "24"
+    assert texts[1] == "tank with"
+    assert texts[2] == "++3737++33"
+}
+
+test "merge: a sign deep behind the pen stays with its glyph" {
+    let items: Vec<TextItem> = [
+        mt_item("\u{1780}", 20.0, 14.4),
+        mt_item("\u{17BB}", 27.8, 0.0),
+        mt_item("\u{1781}", 34.4, 4.128),
+    ]
+    let merged = merge_text_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "\u{1780}\u{17BB}\u{1781}"
+}
+
+// ---------------------------------------------------------------------------
+// Scripts (reference extractor/scripts.rs tests)
+// ---------------------------------------------------------------------------
+
+test "scripts: merge keeps rewrite evidence from every contributor" {
+    let clean = mt_item_fs("A", 20.0, 100.0, 6.0, 10.0)
+    let digit = mt_item_fs("1", 26.0, 103.0, 3.0, 5.0)
+    digit.legacy_symbol_rewrite = true
+    let items: Vec<TextItem> = [clean, digit]
+    let merged = merge_subscript_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "A¹"
+    assert merged[0].legacy_symbol_rewrite
+}
+
+test "scripts: merge subscript items chemical formula" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("NH", 78.0, 499.0, 12.0, 8.0),
+        mt_item_fs("3", 90.0, 496.0, 2.3, 4.7),
+        mt_item_fs("Cl", 100.0, 499.0, 7.0, 8.0),
+    ]
+    let merged = merge_subscript_items(items)
+    assert merged.len() == 2
+    assert merged[0].text == "NH₃"
+    assert merged[1].text == "Cl"
+}
+
+test "scripts: merge subscript items h2o" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("H", 250.0, 499.0, 5.0, 8.0),
+        mt_item_fs("2", 255.0, 496.0, 2.3, 4.7),
+        mt_item_fs("O", 257.5, 499.0, 6.0, 8.0),
+    ]
+    let merged = merge_subscript_items(items)
+    assert merged.len() == 2
+    assert merged[0].text == "H₂"
+    assert merged[1].text == "O"
+}
+
+test "scripts: merge subscript items raised marker becomes superscript" {
+    let marker = mt_item_fs("2", 90.0, 502.5, 2.3, 4.7)
+    marker.y = 502.5
+    let items: Vec<TextItem> = [mt_item_fs("word", 78.0, 499.0, 12.0, 8.0), marker]
+    let merged = merge_subscript_items(items)
+    assert merged.len() == 1
+    assert merged[0].text == "word²"
+}
+
+test "scripts: merge subscript items no merge far gap" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("Text", 78.0, 499.0, 20.0, 8.0),
+        mt_item_fs("▶", 120.0, 498.0, 3.0, 3.7),
+    ]
+    let merged = merge_subscript_items(items)
+    assert merged.len() == 2
+    assert merged[0].text == "Text"
+    assert merged[1].text == "▶"
+}
+
+test "scripts: merge subscript items no merge long text" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("Title", 78.0, 499.0, 30.0, 8.0),
+        mt_item_fs("footnote", 108.0, 496.0, 20.0, 4.7),
+    ]
+    assert merge_subscript_items(items).len() == 2
+}
+
+test "scripts: merge subscript items no merge same font size" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("NH", 78.0, 499.0, 12.0, 8.0),
+        mt_item_fs("3", 90.0, 496.0, 2.3, 8.0),
+    ]
+    assert merge_subscript_items(items).len() == 2
+}
+
+test "scripts: merge subscript items no merge non numeric" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("∆", 200.0, 639.0, 5.5, 8.0),
+        mt_item_fs("sol", 205.8, 636.9, 5.7, 4.7),
+    ]
+    let merged = merge_subscript_items(items)
+    assert merged.len() == 2
+    assert merged[0].text == "∆"
+    assert merged[1].text == "sol"
+}
+
+test "scripts: merge subscript items no merge parent ends with digit" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("33", 78.0, 499.0, 10.0, 8.0),
+        mt_item_fs("1", 88.0, 496.0, 2.3, 4.7),
+    ]
+    let merged = merge_subscript_items(items)
+    assert merged.len() == 2
+    assert merged[0].text == "33"
+    assert merged[1].text == "1"
+}
+
+test "scripts: merge subscript items no merge parent ends with space" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("Health ", 78.0, 499.0, 30.0, 8.0),
+        mt_item_fs("1", 108.0, 496.0, 2.3, 4.7),
+    ]
+    assert merge_subscript_items(items).len() == 2
+}
+
+test "scripts: subscript digit with different marks is not absorbed" {
+    let word = mt_item("word", 100.0, 24.0)
+    word.font_size = 10.0
+    word.is_strikeout = true
+    let digit = mt_item("2", 124.5, 4.0)
+    digit.font_size = 6.0
+    digit.y = word.y + 3.0
+    let items: Vec<TextItem> = [word.clone(), digit.clone()]
+    assert merge_subscript_items(items).len() == 2
+
+    digit.is_strikeout = true
+    let items: Vec<TextItem> = [word, digit]
+    let merged = merge_subscript_items(items)
+    assert merged.len() == 1
+    assert merged[0].text.starts_with("word")
+}
+
+test "scripts: multi glyph marker run is coalesced and flagged" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("Yibo Yan", 72.0, 700.0, 48.5, 11.96),
+        mt_item_fs("1", 120.5, 704.3, 4.4, 7.97),
+        mt_item_fs(",", 124.9, 704.3, 2.0, 7.97),
+        mt_item_fs("2", 126.9, 704.3, 4.4, 7.97),
+        mt_item_fs(",", 131.3, 700.0, 3.3, 11.96),
+        mt_item_fs("Jiahao Huo", 137.9, 700.0, 60.0, 11.96),
+    ]
+    let merged = merge_subscript_items(items)
+    let texts = mt_texts(merged)
+    assert texts.len() == 4
+    assert texts[0] == "Yibo Yan"
+    assert texts[1] == "1,2"
+    assert texts[2] == ","
+    assert texts[3] == "Jiahao Huo"
+    let run = merged[1]
+    assert std.f32.abs(run.baseline_shift - 4.3) < 1e-3
+    assert std.f32.abs(run.line_y() - 700.0) < 1e-3
+    assert std.f32.abs(run.x - 120.5) < 1e-3
+    assert std.f32.abs(run.x + run.width - 131.3) < 1e-3
+    let scripts: u64 = 0
+    for i in 0..merged.len() { if is_script_item(merged[i]) { scripts += 1 } }
+    assert scripts == 1
+}
+
+test "scripts: a sign set a size above its digits keeps the run a script" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("pc cm", 200.0, 192.13, 53.0, 10.16),
+        mt_item_fs("\u{2212}", 253.1, 195.75, 6.1, 7.89),
+        mt_item_fs("3", 259.3, 195.75, 3.8, 7.57),
+        mt_item_fs("), were", 263.6, 192.13, 30.0, 10.16),
+    ]
+    let merged = merge_subscript_items(items)
+    let texts = mt_texts(merged)
+    assert texts.len() == 3
+    assert texts[0] == "pc cm"
+    assert texts[1] == "\u{2212}3"
+    assert texts[2] == "), were"
+    assert std.f32.abs(merged[1].baseline_shift - 3.62) < 1e-3
+
+    let items: Vec<TextItem> = [
+        mt_item_fs("pc cm", 200.0, 192.13, 53.0, 10.16),
+        mt_item_fs("\u{2212}", 253.1, 195.75, 6.1, 7.89),
+        mt_item_fs("), were", 263.6, 192.13, 30.0, 10.16),
+    ]
+    let merged = merge_subscript_items(items)
+    for i in 0..merged.len() { assert !is_script_item(merged[i]) }
+
+    let items: Vec<TextItem> = [
+        mt_item_fs("pc cm", 200.0, 192.13, 53.0, 10.16),
+        mt_item_fs("7", 253.1, 195.75, 3.5, 7.0),
+        mt_item_fs("(", 256.6, 195.75, 2.8, 8.5),
+        mt_item_fs(")", 259.4, 195.75, 3.4, 10.2),
+        mt_item_fs("), were", 263.6, 192.13, 30.0, 10.16),
+    ]
+    let merged = merge_subscript_items(items)
+    for i in 0..merged.len() { assert !is_script_item(merged[i]) }
+}
+
+test "scripts: leading digit marker fuses into following word" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("1", 72.0, 653.5, 3.9, 6.97),
+        mt_item_fs("Hong Kong University", 75.9, 650.0, 100.0, 9.96),
+    ]
+    let merged = merge_subscript_items(items)
+    let texts = mt_texts(merged)
+    assert texts.len() == 1
+    assert texts[0] == "¹Hong Kong University"
+    assert std.f32.abs(merged[0].x - 72.0) < 1e-3
+    assert !is_script_item(merged[0])
+}
+
+test "scripts: leading mixed run is flagged not fused" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("3", 72.0, 640.5, 3.9, 6.97),
+        mt_item_fs(",", 75.9, 640.5, 1.7, 6.97),
+        mt_item_fs("4", 77.6, 640.5, 3.9, 6.97),
+        mt_item_fs("Some Institute", 81.5, 637.0, 70.0, 9.96),
+    ]
+    let merged = merge_subscript_items(items)
+    let texts = mt_texts(merged)
+    assert texts.len() == 2
+    assert texts[0] == "3,4"
+    assert texts[1] == "Some Institute"
+    assert std.f32.abs(merged[0].baseline_shift - 3.5) < 1e-3
+}
+
+test "scripts: marker after closing punctuation fuses" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("sentence.", 72.0, 500.0, 45.0, 10.0),
+        mt_item_fs("2", 117.0, 503.5, 3.6, 6.5),
+    ]
+    let merged = merge_subscript_items(items)
+    let texts = mt_texts(merged)
+    assert texts.len() == 1
+    assert texts[0] == "sentence.²"
+}
+
+test "scripts: marker after digits is flagged not fused" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("$1,234", 72.0, 500.0, 33.0, 10.0),
+        mt_item_fs("1", 105.0, 503.5, 3.6, 6.5),
+    ]
+    let merged = merge_subscript_items(items)
+    let texts = mt_texts(merged)
+    assert texts.len() == 2
+    assert texts[0] == "$1,234"
+    assert texts[1] == "1"
+    assert is_script_item(merged[1]) && merged[1].baseline_shift > 0.0
+}
+
+test "scripts: stacked small lines keep their order when the lower starts further left" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("Apples", 100.0, 700.0, 16.0, 4.7),
+        mt_item_fs("Picked", 118.5, 700.0, 15.0, 4.7),
+        mt_item_fs("Oranges", 99.0, 695.5, 19.0, 4.7),
+        mt_item_fs("Sold", 120.0, 695.5, 10.0, 4.7),
+    ]
+    let merged = merge_subscript_items(items)
+    let texts = mt_texts(merged)
+    assert texts.len() == 4
+    assert texts[0] == "Apples"
+    assert texts[1] == "Picked"
+    assert texts[2] == "Oranges"
+    assert texts[3] == "Sold"
+}
+
+test "scripts: symbol marker beyond the rough line window still attaches" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("A Fixture Title", 72.0, 730.0, 98.7, 16.0),
+        mt_item_fs("*", 170.7, 736.5, 4.1, 10.6),
+    ]
+    let merged = merge_subscript_items(items)
+    let texts = mt_texts(merged)
+    assert texts.len() == 2
+    assert texts[0] == "A Fixture Title"
+    assert texts[1] == "*"
+    assert std.f32.abs(merged[1].baseline_shift - 6.5) < 1e-3
+}
+
+test "scripts: level small run is not a script" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("R", 100.0, 500.0, 7.0, 9.98),
+        mt_item_fs("OLAN", 107.0, 500.0, 18.0, 6.74),
+    ]
+    let merged = merge_subscript_items(items)
+    let texts = mt_texts(merged)
+    assert texts.len() == 2
+    assert texts[0] == "R"
+    assert texts[1] == "OLAN"
+    for i in 0..merged.len() { assert !is_script_item(merged[i]) }
+}
+
+test "scripts: bullet glyph is not a script" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("•", 72.0, 501.5, 3.5, 7.0),
+        mt_item_fs("Item text", 76.0, 500.0, 40.0, 10.0),
+    ]
+    let merged = merge_subscript_items(items)
+    let texts = mt_texts(merged)
+    assert texts.len() == 2
+    assert texts[0] == "•"
+    assert texts[1] == "Item text"
+    for i in 0..merged.len() { assert !is_script_item(merged[i]) }
+}
+
+test "scripts: drop cap body text is not a script" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("T", 72.0, 500.0, 20.0, 30.0),
+        mt_item_fs("he", 92.0, 512.0, 10.0, 10.0),
+        mt_item_fs("court held", 104.0, 512.0, 45.0, 10.0),
+    ]
+    let merged = merge_subscript_items(items)
+    assert merged.len() == 3
+    for i in 0..merged.len() { assert !is_script_item(merged[i]) }
+}
+
+test "scripts: separate word after space is not a script" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("Total", 72.0, 500.0, 24.0, 10.0),
+        mt_item_fs("2", 103.5, 503.0, 3.6, 6.5),
+    ]
+    let merged = merge_subscript_items(items)
+    let texts = mt_texts(merged)
+    assert texts.len() == 2
+    assert texts[0] == "Total"
+    assert texts[1] == "2"
+    assert !is_script_item(merged[1])
+}
+
+test "scripts: nested script shift is measured from the body baseline" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("x", 100.0, 500.0, 5.0, 10.0),
+        mt_item_fs("2", 105.0, 503.5, 3.6, 6.5),
+        mt_item_fs("n", 108.6, 506.0, 2.4, 4.5),
+    ]
+    let merged = merge_subscript_items(items)
+    let texts = mt_texts(merged)
+    assert texts.len() == 2
+    assert texts[0] == "x²"
+    assert texts[1] == "n"
+    assert std.f32.abs(merged[1].baseline_shift - 6.0) < 1e-3
+    assert std.f32.abs(merged[1].line_y() - 500.0) < 1e-3
+}
+
+test "scripts: fusion spans the union of word and marker" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("word", 78.0, 499.0, 12.0, 8.0),
+        mt_item_fs("2", 87.0, 502.5, 2.0, 4.7),
+    ]
+    let merged = merge_subscript_items(items)
+    let texts = mt_texts(merged)
+    assert texts.len() == 1
+    assert texts[0] == "word²"
+    assert std.f32.abs(merged[0].width - 12.0) < 1e-3
+
+    let items: Vec<TextItem> = [
+        mt_item_fs("1", 76.5, 653.5, 3.9, 6.97),
+        mt_item_fs("Hong Kong", 75.9, 650.0, 50.0, 9.96),
+    ]
+    let merged = merge_subscript_items(items)
+    let texts = mt_texts(merged)
+    assert texts.len() == 1
+    assert texts[0] == "¹Hong Kong"
+    assert std.f32.abs(merged[0].x - 75.9) < 1e-3
+    assert std.f32.abs(merged[0].width - 50.0) < 1e-3
+}
+
+test "scripts: output order follows rough lines sorted by x" {
+    let items: Vec<TextItem> = [
+        mt_item_fs("b", 200.0, 500.0, 5.0, 10.0),
+        mt_item_fs("a", 100.0, 500.0, 5.0, 10.0),
+        mt_item_fs("second", 100.0, 480.0, 30.0, 10.0),
+    ]
+    let merged = merge_subscript_items(items)
+    let texts = mt_texts(merged)
+    assert texts.len() == 3
+    assert texts[0] == "a"
+    assert texts[1] == "b"
+    assert texts[2] == "second"
+}
