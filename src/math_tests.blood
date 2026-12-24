@@ -1,0 +1,1134 @@
+namespace pdf_inspector.math
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+priv fn approx(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.0001
+}
+
+priv fn widths_500() -> str {
+    let w = "["
+    for i in 0..256 {
+        if i > 0 { w.push(" ") }
+        w.push("500")
+    }
+    w.push("]")
+    w
+}
+
+priv fn simple_font_obj(num: u32, base_font: str, extra: str) -> str {
+    "${num} 0 obj\n<</Type/Font/Subtype/Type1/BaseFont/${base_font}/FirstChar 0/LastChar 255/Widths${widths_500()}${extra}>>\nendobj\n"
+}
+
+priv fn type0_font_obj(num: u32, base_font: str, desc_num: u32) -> str {
+    "${num} 0 obj\n<</Type/Font/Subtype/Type0/BaseFont/${base_font}/Encoding/Identity-H/DescendantFonts[${desc_num} 0 R]>>\nendobj\n"
+}
+
+priv fn cid_font_obj(num: u32, base_font: str) -> str {
+    "${num} 0 obj\n<</Type/Font/Subtype/CIDFontType2/BaseFont/${base_font}/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/DW 500>>\nendobj\n"
+}
+
+priv fn make_pdf_ex(
+    content: str,
+    font_objs: str,
+    font_res: str,
+    page_extra: str,
+    parent_extra: str,
+    xobj_res: str,
+    extra_objs: str,
+) -> Vec<u8> {
+    let pdf = "%PDF-1.5\n"
+    pdf.push("1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n")
+    pdf.push("2 0 obj\n<</Type/Pages/Count 1/Kids[3 0 R]${parent_extra}>>\nendobj\n")
+    let font_part = if font_res.len() > 0 { "/Font<</${font_res}>>" } else { "" }
+    pdf.push("3 0 obj\n<</Type/Page/Parent 2 0 R${page_extra}/Contents 4 0 R/Resources<<${font_part}${xobj_res}>>>>\nendobj\n")
+    pdf.push("4 0 obj\n<</Length ${content.len()}>>\nstream\n")
+    pdf.push(content)
+    pdf.push("\nendstream\nendobj\n")
+    pdf.push(font_objs)
+    pdf.push(extra_objs)
+    pdf.push("trailer\n<</Root 1 0 R>>\n%%EOF\n")
+    std.bytes.of_str(pdf)
+}
+
+priv fn make_pdf(content: str, font_objs: str, font_res: str) -> Vec<u8> {
+    make_pdf_ex(content, font_objs, font_res, "/MediaBox[0 0 600 400]", "", "", "")
+}
+
+priv fn region_latex_of_frame(data: Vec<u8>, rect: [f32; 4], frame: PositionFrame) -> MathRegionLatex fails { pdf_inspector.PdfError } {
+    let rects: Vec<[f32; 4]> = [rect]
+    let regions: Vec<(u32, Vec<[f32; 4]>)> = [(0u32, rects)]
+    let res = extract_math_latex_in_regions_mem(data, regions, frame)?
+    if res.len() == 0 { return MathRegionLatex { latex: "", gate: .NoGlyphs, glyphs: 0 } }
+    res[0].regions[0].clone()
+}
+
+priv fn region_latex_of(data: Vec<u8>, rect: [f32; 4]) -> MathRegionLatex fails { pdf_inspector.PdfError } {
+    region_latex_of_frame(data, rect, .Sheet)?
+}
+
+priv fn page_box_of(data: Vec<u8>) -> Option<PageBox> fails { pdf_inspector.PdfError } {
+    let d = pdf_inspector.load_pdf_mem(data)?
+    if d.pages.len() == 0 { return .None }
+    let page = d.pages[0]
+    let pid = pdf.get_obj(d.data, mut d.doc, page.obj_num) catch { e => { let _ = pdf.format_pdf_error(e); return .None } }
+    visible_page_box(mut d, pid)
+}
+
+priv fn rotate_of(data: Vec<u8>) -> u8 fails { pdf_inspector.PdfError } {
+    let d = pdf_inspector.load_pdf_mem(data)?
+    if d.pages.len() == 0 { return 0u8 }
+    let page = d.pages[0]
+    let pid = pdf.get_obj(d.data, mut d.doc, page.obj_num) catch { e => { let _ = pdf.format_pdf_error(e); return 0u8 } }
+    page_rotate_quarters(mut d, pid)
+}
+
+priv fn g(c: str, x0: f32, base: f32, size: f32, class: FontClass) -> G {
+    G {
+        c: c.clone(),
+        x0,
+        y0: base - 0.72 * size,
+        x1: x0 + 0.5 * size,
+        y1: base + 0.22 * size,
+        base,
+        size,
+        class,
+        tex: .None,
+    }
+}
+
+priv fn math_glyph(
+    text: str,
+    code: u32,
+    font: str,
+    x0: f32,
+    x1: f32,
+    base: f32,
+    size: f32,
+    invisible: bool,
+    to_unicode: bool,
+) -> MathGlyph {
+    MathGlyph { text: text.clone(), code, font: font.clone(), x0, x1, base, size, invisible, to_unicode }
+}
+
+priv fn glyph_with(font: str, text: str, code: u32, to_unicode: bool) -> str {
+    let m = math_glyph(text, code, font, 0.0, 5.0, 10.0, 10.0, false, to_unicode)
+    let (g_opt, _) = from_math_glyph(m)
+    if g_opt is .Some(g) { return g.c.clone() }
+    ""
+}
+
+priv fn glyph(font: str, text: str, code: u32) -> str {
+    glyph_with(font, text, code, false)
+}
+
+// ---------------------------------------------------------------------------
+// Reference unit tests: math/glyph.rs
+// ---------------------------------------------------------------------------
+
+test "math glyph: tex symbol codes decoded as ascii take their tex symbol" {
+    assert glyph("LOSMWZ+CMSY10", "2", 0x32) == "∈"
+    assert glyph("LOSMWZ+CMSY10", "j", 0x6A) == "|"
+    assert glyph("LOSMWZ+CMSY10", "f", 0x66) == "{"
+    assert glyph("LOSMWZ+CMSY10", "7", 0x37) == std.text.from_scalar(MAPSTO_STEM)
+    assert glyph("KYAZXS+CMMI10", ",", 0x2C) == "↪"
+    assert glyph("LOSMWZ+CMSY10", "N", 0x4E) == "N"
+    assert glyph("LOSMWZ+CMSY10", "∈", 0x32) == "∈"
+    assert glyph("KYAZXS+CMMI10", "@", 0x40) == "∂"
+    assert glyph("KYAZXS+CMMI10", "x", 0x78) == "x"
+    assert glyph("KYAZXS+CMMI10", "!", 0x21) == "ω"
+    assert glyph("KYAZXS+CMMI10", "", 0x1E) == "ϕ"
+    assert glyph("KYAZXS+CMMI10", "", 0x27) == "φ"
+    assert glyph("UBJNKM+CMR10", "2", 0x32) == "2"
+    assert glyph_with("OPTGWZ+txsys", "=", 0x3D, true) == "="
+}
+
+test "math glyph: font_key strips subset tag and lowercases" {
+    assert font_key("ABCDEF+CMMI10") == "cmmi10"
+    assert font_key("CMMI10") == "cmmi10"
+    assert font_key("A+B+C") == "c"
+    assert font_key("A+") == ""
+    assert font_key("Times-Roman") == "times-roman"
+    assert font_key("ABCDEF+CMEX10") == "cmex10"
+}
+
+test "math glyph: is_math_font and is_extension" {
+    assert is_math_font("cmmi10")
+    assert is_math_font("cmr10")
+    assert is_math_font("cmex10")
+    assert is_math_font("cmsy10")
+    assert is_math_font("msam10")
+    assert is_math_font("msbm10")
+    assert is_math_font("eufm10")
+    assert is_math_font("rsfs10")
+    assert is_math_font("stix")
+    assert is_math_font("latinmodern-math")
+    assert is_math_font("txmi")
+    assert is_math_font("pxsy")
+    assert is_math_font("ntxmi")
+    assert is_math_font("rtxmi")
+    assert is_math_font("rpxmi")
+    assert is_math_font("zxmi")
+    assert is_math_font("mtmi")
+    assert is_math_font("bbold")
+    assert is_math_font("mnsymbol")
+    assert is_math_font("kp--m")
+    assert is_math_font("asana-math")
+    assert is_math_font("xits")
+    assert is_math_font("dsrom")
+    assert is_math_font("newtx")
+    assert is_math_font("newpx")
+    assert is_math_font("euler")
+    assert is_math_font("esint")
+    assert is_math_font("symbol")
+    assert !is_math_font("helvetica")
+    assert !is_math_font("times-roman")
+    assert !is_math_font("courier")
+    assert !is_math_font("arial")
+    assert !is_math_font("dejavusans")
+    assert is_extension("cmex10")
+    assert is_extension("mathextension")
+    assert is_extension("lmex")
+    assert is_extension("mathex")
+    assert is_extension("txex")
+    assert is_extension("pxex")
+    assert is_extension("esint")
+    assert !is_extension("cmmi10")
+    assert !is_extension("cmr10")
+    assert !is_extension("cmsy10")
+}
+
+test "math glyph: font_class covers math families" {
+    assert font_class("cmex10") is .Extension
+    assert font_class("msbm10") is .Blackboard
+    assert font_class("bbold") is .Blackboard
+    assert font_class("dsrom") is .Blackboard
+    assert font_class("eufm10") is .Fraktur
+    assert font_class("frak") is .Fraktur
+    assert font_class("rsfs10") is .Script
+    assert font_class("script") is .Script
+    assert font_class("cmsy10") is .Symbol
+    assert font_class("mathsymbols") is .Symbol
+    assert font_class("lmsy") is .Symbol
+    assert font_class("cmbx10") is .Bold
+    assert font_class("cmmib10") is .Bold
+    assert font_class("bold") is .Bold
+    assert font_class("cmbsy") is .Bold
+    assert font_class("cmmi10") is .Italic
+    assert font_class("ital") is .Italic
+    assert font_class("cmti") is .Italic
+    assert font_class("cmr10") is .Roman
+    assert font_class("helvetica") is .Roman
+}
+
+test "math glyph: cmex codes and extents" {
+    assert cmex(0x00) == .Some(0x28u32)
+    assert cmex(0x10) == .Some(0x28u32)
+    assert cmex(0x20) == .Some(0x28u32)
+    assert cmex(0x30) == .Some(0x28u32)
+    assert cmex(0x40) == .Some(0x28u32)
+    assert cmex(0x50) == .Some(0x2211u32)
+    assert cmex(0x51) == .Some(0x220Fu32)
+    assert cmex(0x52) == .Some(0x222Bu32)
+    assert cmex(0x60) == .Some(0x2210u32)
+    assert cmex(0x62) == .Some(0x5Eu32)
+    assert cmex(0x65) == .Some(0x7Eu32)
+    assert cmex(0x68) == .Some(0x5Bu32)
+    assert cmex(0x6A) == .Some(0x230Au32)
+    assert cmex(0x6C) == .Some(0x2308u32)
+    assert cmex(0x6E) == .Some(0x7Bu32)
+    assert cmex(0x70) == .Some(0x221Au32)
+    assert cmex(0x78) == .Some(0x2191u32)
+    assert cmex(0x79) == .Some(0x2193u32)
+    assert cmex(0x7E) == .Some(0x21D1u32)
+    assert cmex(0x7F) == .Some(0x21D3u32)
+    assert cmex(0x80) is .None
+    let e0 = cmex_extent(0x00)
+    assert approx(e0.0, 0.04) && approx(e0.1, 1.16)
+    let e10 = cmex_extent(0x10)
+    assert approx(e10.0, 0.04) && approx(e10.1, 1.76)
+    let e20 = cmex_extent(0x20)
+    assert approx(e20.0, 0.04) && approx(e20.1, 2.96)
+    let e30 = cmex_extent(0x30)
+    assert approx(e30.0, 0.04) && approx(e30.1, 1.76)
+    let e3e = cmex_extent(0x3E)
+    assert approx(e3e.0, 0.04) && approx(e3e.1, 0.26)
+    let e48 = cmex_extent(0x48)
+    assert approx(e48.0, 0.04) && approx(e48.1, 1.07)
+    let e49 = cmex_extent(0x49)
+    assert approx(e49.0, 0.04) && approx(e49.1, 2.18)
+    let e50 = cmex_extent(0x50)
+    assert approx(e50.0, 0.04) && approx(e50.1, 0.96)
+    let e51 = cmex_extent(0x51)
+    assert approx(e51.0, 0.04) && approx(e51.1, 0.96)
+    let e46 = cmex_extent(0x46)
+    assert approx(e46.0, 0.04) && approx(e46.1, 0.96)
+    let e47 = cmex_extent(0x47)
+    assert approx(e47.0, 0.04) && approx(e47.1, 1.36)
+    let e58 = cmex_extent(0x58)
+    assert approx(e58.0, 0.04) && approx(e58.1, 1.36)
+    let e62 = cmex_extent(0x62)
+    assert approx(e62.0, 0.75) && approx(e62.1, 0.0)
+    let e70 = cmex_extent(0x70)
+    assert approx(e70.0, 0.04) && approx(e70.1, 1.16)
+    let e7f = cmex_extent(0x7F)
+    assert approx(e7f.0, 0.04) && approx(e7f.1, 0.56)
+}
+
+test "math glyph: tex_encoding tables" {
+    assert tex_encoding("cmmi10", 0x41) == .Some(0x41u32)
+    assert tex_encoding("cmmi10", 0x40) == .Some(0x2202u32)
+    assert tex_encoding("cmsy10", 0x32) == .Some(0x2208u32)
+    assert tex_encoding("cmsy10", 0x37) == .Some(MAPSTO_STEM)
+    assert tex_encoding("msam10", 0x00) == .Some(0x22A1u32)
+    assert tex_encoding("cmr10", 0x41) is .None
+    assert tex_encoding("cmmi10", 128) is .None
+}
+
+test "math glyph: from_math_glyph boxes and unmapped" {
+    let m = math_glyph("x", 0x78, "ABCDEF+CMMI10", 100.0, 105.0, 300.0, 10.0, false, false)
+    let (g_opt, bad) = from_math_glyph(m)
+    assert !bad
+    if g_opt is .Some(g) {
+        assert g.c == "x"
+        assert g.x0 == 100.0 && g.x1 == 105.0
+        assert approx(g.y0, 292.8) && approx(g.y1, 302.2)
+        assert g.base == 300.0 && g.size == 10.0
+        assert g.class is .Italic
+        assert g.tex is .None
+    } else {
+        assert false
+    }
+    let ext = math_glyph("(", 0x00, "ABCDEF+CMEX10", 0.0, 5.0, 300.0, 10.0, false, false)
+    let (ext_opt, ext_bad) = from_math_glyph(ext)
+    assert !ext_bad
+    if ext_opt is .Some(g) {
+        assert g.c == "("
+        assert approx(g.y0, 299.6) && approx(g.y1, 311.6)
+        assert g.class is .Extension
+    } else {
+        assert false
+    }
+    let (ws_opt, ws_bad) = from_math_glyph(math_glyph(" ", 0x20, "ABCDEF+CMR10", 0.0, 5.0, 10.0, 10.0, false, false))
+    assert ws_opt is .None && !ws_bad
+    let (empty_opt, empty_bad) = from_math_glyph(math_glyph("", 0x80, "ABCDEF+CMR10", 0.0, 5.0, 10.0, 10.0, false, false))
+    assert empty_opt is .None && empty_bad
+    let (rep_opt, rep_bad) = from_math_glyph(math_glyph("\u{FFFD}", 0x41, "ABCDEF+CMR10", 0.0, 5.0, 10.0, 10.0, false, false))
+    assert rep_opt is .None && rep_bad
+    let (pua_opt, pua_bad) = from_math_glyph(math_glyph("\u{E000}", 0x41, "ABCDEF+CMR10", 0.0, 5.0, 10.0, 10.0, false, false))
+    assert pua_opt is .None && pua_bad
+    let (ctl_opt, ctl_bad) = from_math_glyph(math_glyph("\u{0007}", 0x41, "ABCDEF+CMR10", 0.0, 5.0, 10.0, 10.0, false, false))
+    assert ctl_opt is .None && ctl_bad
+    let (inv_opt, inv_bad) = from_math_glyph(math_glyph("x", 0x78, "ABCDEF+CMMI10", 0.0, 5.0, 10.0, 10.0, true, false))
+    assert inv_opt is .Some(_) && !inv_bad
+    let (ext_override_opt, _) = from_math_glyph(math_glyph("X", 0x50, "ABCDEF+CMEX10", 0.0, 5.0, 10.0, 10.0, false, false))
+    if ext_override_opt is .Some(g) {
+        assert g.c == "∑"
+    } else {
+        assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reference unit tests: math/latex.rs
+// ---------------------------------------------------------------------------
+
+test "math latex: function names become operators once" {
+    assert funcify("sin x+arcsin y") == "\\sin  x+\\arcsin  y"
+    assert funcify("sinx") == "sinx"
+    assert funcify("\\sin x") == "\\sin x"
+    assert funcify("trA") == "trA"
+    assert funcify("tr A") == "\\operatorname{tr} A"
+    assert funcify(funcify("tr A")) == "\\operatorname{tr} A"
+    assert funcify("using") == "using"
+}
+
+test "math latex: dots and negations are rewritten" {
+    assert postfix("a. . .b") == "a\\ldots b"
+    assert postfix("\\cdot\\cdot\\cdot") == "\\cdots "
+    assert postfix("a\u{338}=b") == "a\\neq b"
+    assert postfix("a\u{338}\\in B") == "a\\notin B"
+    assert postfix("x\u{F0000}\\rightarrow y") == "x\\mapsto  y"
+    assert postfix("x\\mapsto\\rightarrow y") == "x\\mapsto\\rightarrow y"
+}
+
+test "math latex: letters take their font alphabet" {
+    assert tok("R", .Blackboard) == "\\mathbb{R}"
+    assert tok("A", .Symbol) == "\\mathcal{A}"
+    assert tok("a", .Symbol) == "a"
+    assert tok("\u{1D400}", .Roman) == "\\mathbf{A}"
+    assert tok("\u{1D53D}", .Roman) == "\\mathbb{F}"
+    assert tok("α≤", .Italic) == "\\alpha\\leq"
+}
+
+test "math latex: an accent sits on the glyph under it" {
+    let x = g("x", 100.0, 100.0, 10.0, .Italic)
+    let hat = g("ˆ", 101.0, 98.0, 10.0, .Roman)
+    hat.x1 = 104.0
+    let merged = merge_pieces([x, hat].to_vec())
+    assert merged.len() == 1
+    assert render_line(merged) == "\\hat{x}"
+}
+
+test "math latex: stacked delimiter pieces merge" {
+    let top = g("(", 100.0, 90.0, 10.0, .Extension)
+    top.y0 = 90.0
+    top.y1 = 108.0
+    let bottom = top.clone()
+    bottom.y0 = 108.0
+    bottom.y1 = 126.0
+    let merged = merge_pieces([top, bottom].to_vec())
+    assert merged.len() == 1
+    assert merged[0].y1 == 126.0
+}
+
+test "math latex: primes in a superscript are written as prime" {
+    let line: Vec<G> = [g("f", 100.0, 100.0, 10.0, .Italic), g("′", 105.0, 96.0, 7.0, .Symbol)]
+    assert render_line(line) == "f^{\\prime}"
+}
+
+// ---------------------------------------------------------------------------
+// Additional LaTeX reconstruction tests
+// ---------------------------------------------------------------------------
+
+test "math latex: tok covers greek, symbols and classes" {
+    assert tok("αβΓΩ", .Italic) == "\\alpha\\beta\\Gamma\\Omega"
+    assert tok("≤≥≠∞", .Roman) == "\\leq\\geq\\neq\\infty"
+    assert tok("R", .Blackboard) == "\\mathbb{R}"
+    assert tok("A", .Fraktur) == "\\mathfrak{A}"
+    assert tok("A", .Script) == "\\mathscr{A}"
+    assert tok("A", .Bold) == "\\mathbf{A}"
+    assert tok("a", .Bold) == "\\mathbf{a}"
+    assert tok("A", .Symbol) == "\\mathcal{A}"
+    assert tok("a", .Symbol) == "a"
+    assert tok("ℝℕℤℚℂ", .Roman) == "\\mathbb{R}\\mathbb{N}\\mathbb{Z}\\mathbb{Q}\\mathbb{C}"
+    assert tok("$\\", .Roman) == "\\$\\backslash"
+    assert tok("sin x", .Roman) == "sin x"
+    assert tok("αx", .Italic) == "\\alpha x"
+    assert tok("xα", .Italic) == "x\\alpha"
+}
+
+test "math latex: math alphanumeric block" {
+    assert tok("\u{1D400}", .Roman) == "\\mathbf{A}"
+    assert tok("\u{1D41A}", .Roman) == "\\mathbf{a}"
+    assert tok("\u{1D434}", .Roman) == "A"
+    assert tok("\u{1D4D0}", .Roman) == "\\mathcal{A}"
+    assert tok("\u{1D504}", .Roman) == "\\mathfrak{A}"
+    assert tok("\u{1D538}", .Roman) == "\\mathbb{A}"
+    assert tok("\u{1D7CE}", .Roman) == "\\mathbf{0}"
+    assert tok("\u{1D7D8}", .Roman) == "\\mathbb{0}"
+    assert tok("\u{1D7E2}", .Roman) == "0"
+    assert tok("\u{1D7FF}", .Roman) == "9"
+    assert tok("\u{1D6A8}", .Roman) == "Α"
+    assert tok("\u{1D6C2}", .Roman) == "\\alpha"
+    assert tok("\u{1D7C9}", .Roman) == "\\varpi"
+}
+
+test "math latex: group and join spacing" {
+    assert group("x") == "x"
+    assert group("xy") == "{xy}"
+    assert group("") == "{}"
+    assert tok("αβ", .Italic) == "\\alpha\\beta"
+}
+
+test "math latex: funcify operator names and idempotence" {
+    assert funcify("Tr A") == "\\operatorname{Tr} A"
+    assert funcify("sgn x") == "\\operatorname{sgn} x"
+    assert funcify("diag A") == "\\operatorname{diag} A"
+    assert funcify("rank A") == "\\operatorname{rank} A"
+    assert funcify("span A") == "\\operatorname{span} A"
+    assert funcify("max x") == "\\max  x"
+    assert funcify("liminf x") == "liminf x"
+    assert funcify("liminfx") == "liminfx"
+    assert funcify("liminf") == "liminf"
+    assert funcify("sin x+arcsin y") == "\\sin  x+\\arcsin  y"
+    assert funcify("sinx") == "sinx"
+    assert funcify("\\sin x") == "\\sin x"
+    assert funcify("trA") == "trA"
+    assert funcify("tr A") == "\\operatorname{tr} A"
+    assert funcify(funcify("tr A")) == "\\operatorname{tr} A"
+    assert funcify("using") == "using"
+    assert funcify("sinh x") == "\\sinh  x"
+    assert funcify("sin x") == "\\sin  x"
+    assert funcify("Pr A") == "\\Pr  A"
+    assert funcify(funcify("sin x")) == "\\sin  x"
+}
+
+test "math latex: postfix ellipsis and negations" {
+    assert postfix("a..b") == "a..b"
+    assert postfix("a. . .b") == "a\\ldots b"
+    assert postfix("x\u{338}\\in B") == "x\\notin B"
+    assert postfix("x\u{338}y") == "x\\not y"
+    assert postfix("x\u{F0000}\\rightarrow y") == "x\\mapsto  y"
+    assert postfix("x\u{F0000}y") == "x\\mapsto y"
+}
+
+test "math latex: median and total order" {
+    assert median([]) == 0.0
+    assert median([3.0]) == 3.0
+    assert median([3.0, 1.0]) == 2.0
+    assert median([3.0, 1.0, 2.0]) == 2.0
+    assert median([4.0, 1.0, 3.0, 2.0]) == 2.5
+    assert f32_total_cmp(-0.0, 0.0) is .Less
+    assert f32_total_cmp(0.0, -0.0) is .Greater
+    assert f32_total_cmp(std.f32.NAN, std.f32.INFINITY) is .Greater
+    assert f32_total_cmp(std.f32.NEG_INFINITY, -1.0) is .Less
+    assert f32_total_cmp(1.0, 1.0) is .Equal
+}
+
+test "math latex: merge_pieces accents without under glyph" {
+    let tilde = g("~", 100.0, 90.0, 10.0, .Roman)
+    let kept = merge_pieces([tilde].to_vec())
+    assert kept.len() == 1
+    let caret = g("^", 100.0, 90.0, 10.0, .Roman)
+    let kept2 = merge_pieces([caret].to_vec())
+    assert kept2.len() == 1
+    let hat = g("ˆ", 100.0, 90.0, 10.0, .Roman)
+    let dropped = merge_pieces([hat].to_vec())
+    assert dropped.len() == 0
+    let x = g("x", 100.0, 100.0, 10.0, .Italic)
+    let tilde2 = g("˜", 101.0, 98.0, 10.0, .Roman)
+    assert render_line(merge_pieces([x, tilde2].to_vec())) == "\\tilde{x}"
+    let x2 = g("x", 100.0, 100.0, 10.0, .Italic)
+    let bar = g("¯", 101.0, 98.0, 10.0, .Roman)
+    assert render_line(merge_pieces([x2, bar].to_vec())) == "\\bar{x}"
+    let x3 = g("x", 100.0, 100.0, 10.0, .Italic)
+    let vec = g("\u{20D7}", 101.0, 98.0, 10.0, .Roman)
+    assert render_line(merge_pieces([x3, vec].to_vec())) == "\\vec{x}"
+}
+
+test "math latex: merge_pieces delimiter stacking rules" {
+    let top = g("(", 100.0, 90.0, 10.0, .Extension)
+    top.y0 = 90.0
+    top.y1 = 108.0
+    let bottom = top.clone()
+    bottom.y0 = 108.0
+    bottom.y1 = 126.0
+    assert merge_pieces([top.clone(), bottom.clone()].to_vec()).len() == 1
+    let other = bottom.clone()
+    other.c = "["
+    assert merge_pieces([top.clone(), other].to_vec()).len() == 2
+    let non_ext = bottom.clone()
+    non_ext.class = .Roman
+    assert merge_pieces([top.clone(), non_ext].to_vec()).len() == 2
+    let far_x = bottom.clone()
+    far_x.x0 = 102.0
+    assert merge_pieces([top.clone(), far_x].to_vec()).len() == 2
+    let far_y = bottom.clone()
+    far_y.y0 = 110.0
+    assert merge_pieces([top.clone(), far_y].to_vec()).len() == 2
+    let sum_top = g("∑", 100.0, 90.0, 10.0, .Extension)
+    sum_top.y0 = 90.0
+    sum_top.y1 = 108.0
+    let sum_bottom = sum_top.clone()
+    sum_bottom.y0 = 108.0
+    sum_bottom.y1 = 126.0
+    assert merge_pieces([sum_top, sum_bottom].to_vec()).len() == 2
+}
+
+test "math latex: word_atoms limit words" {
+    let lim: Vec<G> = [g("l", 100.0, 100.0, 10.0, .Roman), g("i", 105.0, 100.0, 10.0, .Roman), g("m", 110.0, 100.0, 10.0, .Roman), g("x", 116.0, 103.0, 7.0, .Italic)]
+    assert render_line(lim) == "\\lim_x"
+    let maxw: Vec<G> = [g("m", 100.0, 100.0, 10.0, .Roman), g("a", 105.0, 100.0, 10.0, .Roman), g("x", 110.0, 100.0, 10.0, .Roman), g("x", 116.0, 103.0, 7.0, .Italic)]
+    assert render_line(maxw) == "\\max_x"
+    let minw: Vec<G> = [g("m", 100.0, 100.0, 10.0, .Roman), g("i", 105.0, 100.0, 10.0, .Roman), g("n", 110.0, 100.0, 10.0, .Roman), g("x", 116.0, 103.0, 7.0, .Italic)]
+    assert render_line(minw) == "\\min_x"
+    let supw: Vec<G> = [g("s", 100.0, 100.0, 10.0, .Roman), g("u", 105.0, 100.0, 10.0, .Roman), g("p", 110.0, 100.0, 10.0, .Roman), g("x", 116.0, 103.0, 7.0, .Italic)]
+    assert render_line(supw) == "\\sup_x"
+    let infw: Vec<G> = [g("i", 100.0, 100.0, 10.0, .Roman), g("n", 105.0, 100.0, 10.0, .Roman), g("f", 110.0, 100.0, 10.0, .Roman), g("x", 116.0, 103.0, 7.0, .Italic)]
+    assert render_line(infw) == "\\inf_x"
+    let detw: Vec<G> = [g("d", 100.0, 100.0, 10.0, .Roman), g("e", 105.0, 100.0, 10.0, .Roman), g("t", 110.0, 100.0, 10.0, .Roman), g("x", 116.0, 103.0, 7.0, .Italic)]
+    assert render_line(detw) == "\\det_x"
+    let prw: Vec<G> = [g("P", 100.0, 100.0, 10.0, .Roman), g("r", 105.0, 100.0, 10.0, .Roman), g("x", 111.0, 103.0, 7.0, .Italic)]
+    assert render_line(prw) == "\\Pr_x"
+    let argmaxw: Vec<G> = [g("a", 100.0, 100.0, 10.0, .Roman), g("r", 105.0, 100.0, 10.0, .Roman), g("g", 110.0, 100.0, 10.0, .Roman), g("m", 115.0, 100.0, 10.0, .Roman), g("a", 120.0, 100.0, 10.0, .Roman), g("x", 125.0, 100.0, 10.0, .Roman), g("x", 131.0, 103.0, 7.0, .Italic)]
+    assert render_line(argmaxw) == "\\arg\\max_x"
+    let sinw: Vec<G> = [g("s", 100.0, 100.0, 10.0, .Roman), g("i", 105.0, 100.0, 10.0, .Roman), g("n", 110.0, 100.0, 10.0, .Roman)]
+    assert render_line(sinw) == "\\sin "
+}
+
+test "math latex: render_line sub and superscripts" {
+    let line: Vec<G> = [g("x", 100.0, 100.0, 10.0, .Italic), g("2", 105.0, 96.0, 7.0, .Roman), g("+", 110.0, 100.0, 10.0, .Roman), g("y", 117.0, 100.0, 10.0, .Italic), g("i", 122.0, 103.0, 7.0, .Italic)]
+    assert render_line(line) == "x^2+y_i"
+    let sub2: Vec<G> = [g("x", 100.0, 100.0, 10.0, .Italic), g("a", 105.0, 103.0, 7.0, .Italic), g("b", 108.5, 103.0, 7.0, .Italic)]
+    assert render_line(sub2) == "x_{ab}"
+    let sup2: Vec<G> = [g("x", 100.0, 100.0, 10.0, .Italic), g("1", 105.0, 96.0, 7.0, .Roman), g("2", 108.5, 96.0, 7.0, .Roman)]
+    assert render_line(sup2) == "x^{12}"
+    let both: Vec<G> = [g("x", 100.0, 100.0, 10.0, .Italic), g("i", 105.0, 103.0, 7.0, .Italic), g("2", 108.5, 96.0, 7.0, .Roman)]
+    assert render_line(both) == "x_i^2"
+    let primes: Vec<G> = [g("f", 100.0, 100.0, 10.0, .Italic), g("′", 105.0, 96.0, 7.0, .Symbol), g("′", 108.0, 96.0, 7.0, .Symbol)]
+    assert render_line(primes) == "f^{\\prime\\prime}"
+    assert render_line(Vec.new<G>()) == ""
+}
+
+test "math latex: render_line limits of large operators" {
+    let sum = g("∑", 100.0, 100.0, 10.0, .Roman)
+    let n = g("n", 102.0, 90.0, 7.0, .Italic)
+    let i = g("i", 102.0, 108.0, 7.0, .Italic)
+    assert render_line([sum.clone(), n.clone(), i.clone()].to_vec()) == "\\sum_i^n"
+    let sum_ext = g("∑", 100.0, 100.0, 10.0, .Extension)
+    sum_ext.y0 = 99.6
+    sum_ext.y1 = 109.6
+    let n2 = g("n", 102.0, 94.0, 7.0, .Italic)
+    let i2 = g("i", 102.0, 114.0, 7.0, .Italic)
+    let x2 = g("x", 120.0, 100.0, 10.0, .Italic)
+    assert render_line([sum_ext.clone(), n2, i2, x2].to_vec()) == "\\sum_i^nx"
+    assert render_line([sum_ext].to_vec()) == "\\sum"
+    let sum_alone = g("∑", 100.0, 100.0, 10.0, .Roman)
+    assert render_line([sum_alone].to_vec()) == "\\sum"
+}
+
+test "math latex: render_line accents and delimiters" {
+    let x = g("x", 100.0, 100.0, 10.0, .Italic)
+    let hat = g("ˆ", 101.0, 98.0, 10.0, .Roman)
+    hat.x1 = 104.0
+    assert render_line(merge_pieces([x, hat].to_vec())) == "\\hat{x}"
+    let top = g("(", 100.0, 90.0, 10.0, .Extension)
+    top.y0 = 90.0
+    top.y1 = 108.0
+    let bottom = top.clone()
+    bottom.y0 = 108.0
+    bottom.y1 = 126.0
+    assert render_line(merge_pieces([top, bottom].to_vec())) == "("
+}
+
+test "math latex: render_line never traps on assorted glyphs" {
+    let sets: Vec<Vec<G>> = [
+        Vec.new<G>(),
+        [g("x", 0.0, 0.0, 10.0, .Italic)].to_vec(),
+        [g("∑", 0.0, 0.0, 10.0, .Extension), g("n", 1.0, -6.0, 7.0, .Italic)].to_vec(),
+        [g("ˆ", 0.0, 0.0, 10.0, .Roman), g("x", 0.0, 2.0, 10.0, .Italic)].to_vec(),
+        [g("(", 0.0, 0.0, 10.0, .Extension), g("(", 0.0, 10.0, 10.0, .Extension)].to_vec(),
+        [g("lim", 0.0, 0.0, 10.0, .Roman)].to_vec(),
+    ]
+    for si in 0..sets.len() {
+        let _ = render_line(sets[si].clone())
+    }
+    assert true
+}
+
+// ---------------------------------------------------------------------------
+// Region gate tests (direct region_latex)
+// ---------------------------------------------------------------------------
+
+test "math region: gate pass and latex" {
+    let glyphs: Vec<MathGlyph> = [
+        math_glyph("x", 0x78, "ABCDEF+CMMI10", 100.0, 105.0, 100.0, 10.0, false, false),
+        math_glyph("+", 0x2B, "ABCDEF+CMR10", 110.0, 115.0, 100.0, 10.0, false, false),
+        math_glyph("y", 0x79, "ABCDEF+CMMI10", 117.0, 122.0, 100.0, 10.0, false, false),
+    ]
+    let r = region_latex(glyphs, [0.0, 0.0, 600.0, 400.0], false)
+    assert r.gate is .Pass
+    assert r.latex == "x+y"
+    assert r.glyphs == 3
+}
+
+test "math region: gate no_glyphs" {
+    let r = region_latex(Vec.new<MathGlyph>(), [0.0, 0.0, 600.0, 400.0], false)
+    assert r.gate is .NoGlyphs
+    assert r.latex == ""
+    assert r.glyphs == 0
+    let ws: Vec<MathGlyph> = [math_glyph(" ", 0x20, "ABCDEF+CMR10", 100.0, 105.0, 100.0, 10.0, false, false)]
+    let r2 = region_latex(ws, [0.0, 0.0, 600.0, 400.0], false)
+    assert r2.gate is .NoGlyphs
+    assert r2.glyphs == 0
+}
+
+test "math region: gate invisible" {
+    let glyphs: Vec<MathGlyph> = [
+        math_glyph("x", 0x78, "ABCDEF+CMMI10", 100.0, 105.0, 100.0, 10.0, true, false),
+        math_glyph("y", 0x79, "ABCDEF+CMMI10", 110.0, 115.0, 100.0, 10.0, true, false),
+    ]
+    let r = region_latex(glyphs, [0.0, 0.0, 600.0, 400.0], false)
+    assert r.gate is .Invisible
+    assert r.latex == ""
+    assert r.glyphs == 0
+    let ws: Vec<MathGlyph> = [math_glyph(" ", 0x20, "ABCDEF+CMR10", 100.0, 105.0, 100.0, 10.0, true, false)]
+    let r2 = region_latex(ws, [0.0, 0.0, 600.0, 400.0], false)
+    assert r2.gate is .NoGlyphs
+    let unm: Vec<MathGlyph> = [math_glyph("\u{FFFD}", 0x41, "ABCDEF+CMR10", 100.0, 110.0, 100.0, 10.0, true, false)]
+    let r3 = region_latex(unm, [0.0, 0.0, 600.0, 400.0], false)
+    assert r3.gate is .Invisible
+}
+
+test "math region: gate unmapped" {
+    let mut_glyphs: Vec<MathGlyph> = []
+    mut_glyphs.push(math_glyph("\u{FFFD}", 0x41, "ABCDEF+CMR10", 100.0, 110.0, 100.0, 10.0, false, false))
+    let r1 = region_latex(mut_glyphs.clone(), [0.0, 0.0, 600.0, 400.0], false)
+    assert r1.gate is .Unmapped
+    assert r1.glyphs == 1
+    let nine: Vec<MathGlyph> = []
+    nine.push(math_glyph("\u{FFFD}", 0x41, "ABCDEF+CMR10", 100.0, 110.0, 100.0, 10.0, false, false))
+    for i in 0..9 {
+        nine.push(math_glyph("x", 0x78, "ABCDEF+CMMI10", 120.0 + i.to_f32() * 6.0, 125.0 + i.to_f32() * 6.0, 100.0, 10.0, false, false))
+    }
+    let r2 = region_latex(nine, [0.0, 0.0, 600.0, 400.0], false)
+    assert r2.gate is .Pass
+    assert r2.glyphs == 10
+    let eight: Vec<MathGlyph> = []
+    eight.push(math_glyph("\u{FFFD}", 0x41, "ABCDEF+CMR10", 100.0, 110.0, 100.0, 10.0, false, false))
+    for i in 0..8 {
+        eight.push(math_glyph("x", 0x78, "ABCDEF+CMMI10", 120.0 + i.to_f32() * 6.0, 125.0 + i.to_f32() * 6.0, 100.0, 10.0, false, false))
+    }
+    let r3 = region_latex(eight, [0.0, 0.0, 600.0, 400.0], false)
+    assert r3.gate is .Unmapped
+    assert r3.glyphs == 9
+}
+
+test "math region: gate non_math_fonts" {
+    let mixed: Vec<MathGlyph> = [
+        math_glyph("x", 0x78, "ABCDEF+CMMI10", 100.0, 105.0, 100.0, 10.0, false, false),
+        math_glyph("y", 0x79, "ABCDEF+CMMI10", 110.0, 115.0, 100.0, 10.0, false, false),
+        math_glyph("a", 0x61, "Courier", 120.0, 125.0, 100.0, 10.0, false, false),
+        math_glyph("b", 0x62, "Courier", 130.0, 135.0, 100.0, 10.0, false, false),
+    ]
+    let r = region_latex(mixed.clone(), [0.0, 0.0, 600.0, 400.0], false)
+    assert r.gate is .NonMathFonts
+    assert r.latex == ""
+    assert r.glyphs == 4
+    let r2 = region_latex(mixed, [0.0, 0.0, 600.0, 400.0], true)
+    assert r2.gate is .Pass
+    assert r2.latex == "xyab"
+    let boundary: Vec<MathGlyph> = [
+        math_glyph("x", 0x78, "ABCDEF+CMMI10", 100.0, 105.0, 100.0, 10.0, false, false),
+        math_glyph("y", 0x79, "ABCDEF+CMMI10", 110.0, 115.0, 100.0, 10.0, false, false),
+        math_glyph("z", 0x7A, "ABCDEF+CMMI10", 120.0, 125.0, 100.0, 10.0, false, false),
+        math_glyph("a", 0x61, "Courier", 130.0, 135.0, 100.0, 10.0, false, false),
+        math_glyph("b", 0x62, "Courier", 140.0, 145.0, 100.0, 10.0, false, false),
+    ]
+    let r3 = region_latex(boundary, [0.0, 0.0, 600.0, 400.0], false)
+    assert r3.gate is .Pass
+    let only_nm: Vec<MathGlyph> = [math_glyph("a", 0x61, "Courier", 100.0, 105.0, 100.0, 10.0, false, false)]
+    let r4 = region_latex(only_nm.clone(), [0.0, 0.0, 600.0, 400.0], false)
+    assert r4.gate is .NonMathFonts
+    let r5 = region_latex(only_nm, [0.0, 0.0, 600.0, 400.0], true)
+    assert r5.gate is .Pass
+}
+
+test "math region: membership slack" {
+    let glyphs: Vec<MathGlyph> = [math_glyph("x", 0x78, "ABCDEF+CMMI10", 100.0, 105.0, 100.0, 10.0, false, false)]
+    let inside = region_latex(glyphs.clone(), [102.5, 97.5, 102.5, 97.5], false)
+    assert inside.gate is .Pass
+    let left_edge = region_latex(glyphs.clone(), [103.5, 97.5, 103.5, 97.5], false)
+    assert left_edge.gate is .Pass
+    let left_out = region_latex(glyphs.clone(), [103.51, 97.5, 103.51, 97.5], false)
+    assert left_out.gate is .NoGlyphs
+    let right_edge = region_latex(glyphs.clone(), [101.5, 97.5, 101.5, 97.5], false)
+    assert right_edge.gate is .Pass
+    let right_out = region_latex(glyphs.clone(), [101.49, 97.5, 101.49, 97.5], false)
+    assert right_out.gate is .NoGlyphs
+    let top_edge = region_latex(glyphs.clone(), [102.5, 100.5, 102.5, 100.5], false)
+    assert top_edge.gate is .Pass
+    let top_out = region_latex(glyphs.clone(), [102.5, 100.51, 102.5, 100.51], false)
+    assert top_out.gate is .NoGlyphs
+    let bottom_edge = region_latex(glyphs.clone(), [102.5, 94.5, 102.5, 94.5], false)
+    assert bottom_edge.gate is .Pass
+    let bottom_out = region_latex(glyphs.clone(), [102.5, 94.49, 102.5, 94.49], false)
+    assert bottom_out.gate is .NoGlyphs
+    let reversed = region_latex(glyphs, [103.5, 100.5, 102.5, 97.5], false)
+    assert reversed.gate is .Pass
+    let unm: Vec<MathGlyph> = [math_glyph("\u{FFFD}", 0x41, "ABCDEF+CMR10", 100.0, 110.0, 100.0, 10.0, false, false)]
+    let u_in = region_latex(unm.clone(), [105.0, 97.5, 105.0, 97.5], false)
+    assert u_in.gate is .Unmapped
+    let u_edge = region_latex(unm.clone(), [105.0, 94.5, 105.0, 94.5], false)
+    assert u_edge.gate is .Unmapped
+    let u_out = region_latex(unm, [105.0, 94.49, 105.0, 94.49], false)
+    assert u_out.gate is .NoGlyphs
+}
+
+test "math region: invisible glyphs excluded from visible count" {
+    let glyphs: Vec<MathGlyph> = [
+        math_glyph("x", 0x78, "ABCDEF+CMMI10", 100.0, 105.0, 100.0, 10.0, false, false),
+        math_glyph("y", 0x79, "ABCDEF+CMMI10", 110.0, 115.0, 100.0, 10.0, true, false),
+    ]
+    let r = region_latex(glyphs, [0.0, 0.0, 600.0, 400.0], false)
+    assert r.gate is .Pass
+    assert r.glyphs == 1
+    assert r.latex == "x"
+}
+
+// ---------------------------------------------------------------------------
+// Fixture tests: fixtures/math_scripts.pdf
+// ---------------------------------------------------------------------------
+
+test "math fixture: math_scripts whole page" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/math_scripts.pdf")?
+        let rects: Vec<[f32; 4]> = [[0.0, 0.0, 600.0, 400.0]]
+        let regions: Vec<(u32, Vec<[f32; 4]>)> = [(0u32, rects)]
+        let res = extract_math_latex_in_regions_mem(data, regions, .Sheet)?
+        assert res.len() == 1
+        assert res[0].page == 0u32
+        assert res[0].regions.len() == 1
+        assert res[0].regions[0].latex == "x^2+y_i"
+        assert res[0].regions[0].gate is .Pass
+        assert res[0].regions[0].glyphs == 5
+    }
+}
+
+test "math fixture: math_scripts subregions" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/math_scripts.pdf")?
+        let rects: Vec<[f32; 4]> = [
+            [99.0, 90.0, 109.0, 110.0],
+            [109.0, 95.0, 116.0, 105.0],
+            [116.0, 90.0, 130.0, 110.0],
+            [0.0, 0.0, 10.0, 10.0],
+        ]
+        let regions: Vec<(u32, Vec<[f32; 4]>)> = [(0u32, rects)]
+        let res = extract_math_latex_in_regions_mem(data, regions, .Sheet)?
+        assert res[0].regions.len() == 4
+        assert res[0].regions[0].latex == "x^2"
+        assert res[0].regions[0].gate is .Pass
+        assert res[0].regions[0].glyphs == 2
+        assert res[0].regions[1].latex == "+"
+        assert res[0].regions[1].gate is .Pass
+        assert res[0].regions[1].glyphs == 1
+        assert res[0].regions[2].latex == "y_i"
+        assert res[0].regions[2].gate is .Pass
+        assert res[0].regions[2].glyphs == 2
+        assert res[0].regions[3].gate is .NoGlyphs
+        assert res[0].regions[3].glyphs == 0
+        assert res[0].regions[3].latex == ""
+    }
+}
+
+test "math fixture: math_scripts out of range pages and parallel results" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/math_scripts.pdf")?
+        let r0: Vec<[f32; 4]> = [[0.0, 0.0, 600.0, 400.0]]
+        let empty: Vec<[f32; 4]> = []
+        let regions: Vec<(u32, Vec<[f32; 4]>)> = [
+            (0u32, r0.clone()),
+            (5u32, r0.clone()),
+            (3u32, empty),
+        ]
+        let res = extract_math_latex_in_regions_mem(data, regions, .Sheet)?
+        assert res.len() == 3
+        assert res[0].page == 0u32
+        assert res[0].regions[0].latex == "x^2+y_i"
+        assert res[1].page == 5u32
+        assert res[1].regions.len() == 1
+        assert res[1].regions[0].gate is .NoGlyphs
+        assert res[1].regions[0].glyphs == 0
+        assert res[1].regions[0].latex == ""
+        assert res[2].page == 3u32
+        assert res[2].regions.len() == 0
+    }
+}
+
+test "math fixture: math_scripts display frame matches sheet" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/math_scripts.pdf")?
+        let rects: Vec<[f32; 4]> = [[0.0, 0.0, 600.0, 400.0]]
+        let regions: Vec<(u32, Vec<[f32; 4]>)> = [(0u32, rects)]
+        let res = extract_math_latex_in_regions_mem(data, regions, .Display)?
+        assert res[0].regions[0].latex == "x^2+y_i"
+        assert res[0].regions[0].gate is .Pass
+        assert res[0].regions[0].glyphs == 5
+    }
+}
+
+test "math fixture: page_math_glyphs fields" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/math_scripts.pdf")?
+        let d = pdf_inspector.load_pdf_mem(data)?
+        let page = d.pages[0]
+        let pid = pdf.get_obj(d.data, mut d.doc, page.obj_num) catch { e => { let _ = pdf.format_pdf_error(e); assert false; return } }
+        let box = visible_page_box(mut d, pid) ?? letter_box()
+        assert box.x0 == 0.0 && box.y0 == 0.0 && box.x1 == 600.0 && box.y1 == 400.0
+        let (glyphs, reading) = page_math_glyphs(mut d, page, box)
+        assert reading.quarter_turns == 0u8
+        assert glyphs.len() == 5
+        assert glyphs[0].text == "x" && glyphs[0].code == 0x78u32
+        assert glyphs[0].font == "ABCDEF+CMMI10"
+        assert glyphs[0].x0 == 100.0 && glyphs[0].x1 == 105.0
+        assert glyphs[0].base == -300.0 && glyphs[0].size == 10.0
+        assert !glyphs[0].invisible && !glyphs[0].to_unicode
+        assert glyphs[1].text == "2" && glyphs[1].code == 0x32u32
+        assert glyphs[1].font == "ABCDEF+CMR7"
+        assert glyphs[1].x0 == 105.0 && glyphs[1].x1 == 108.5
+        assert glyphs[1].base == -304.0 && glyphs[1].size == 7.0
+        assert glyphs[2].text == "+" && glyphs[2].code == 0x2Bu32
+        assert glyphs[2].font == "ABCDEF+CMR10"
+        assert glyphs[2].x0 == 110.0 && glyphs[2].x1 == 115.0
+        assert glyphs[2].base == -300.0 && glyphs[2].size == 10.0
+        assert glyphs[3].text == "y" && glyphs[3].code == 0x79u32
+        assert glyphs[3].font == "ABCDEF+CMMI10"
+        assert glyphs[3].x0 == 117.0 && glyphs[3].x1 == 122.0
+        assert glyphs[3].base == -300.0 && glyphs[3].size == 10.0
+        assert glyphs[4].text == "i" && glyphs[4].code == 0x69u32
+        assert glyphs[4].font == "ABCDEF+CMMI7"
+        assert glyphs[4].x0 == 122.0 && glyphs[4].x1 == 125.5
+        assert glyphs[4].base == -297.0 && glyphs[4].size == 7.0
+    }
+}
+
+test "math fixture: invalid and encrypted errors" {
+    let bad = std.bytes.of_str("hello world")
+    let rects: Vec<[f32; 4]> = [[0.0, 0.0, 10.0, 10.0]]
+    let regions: Vec<(u32, Vec<[f32; 4]>)> = [(0u32, rects)]
+    let r = extract_math_latex_in_regions_mem(bad, regions, .Sheet)
+    assert r is .Err(.NotAPdf { .. })
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/encrypted-secret123.pdf")?
+        let rects2: Vec<[f32; 4]> = [[0.0, 0.0, 10.0, 10.0]]
+        let regions2: Vec<(u32, Vec<[f32; 4]>)> = [(0u32, rects2)]
+        let r2 = extract_math_latex_in_regions_mem(data, regions2, .Sheet)
+        assert r2 is .Err(.Encrypted)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic PDF tests
+// ---------------------------------------------------------------------------
+
+test "math pdf: invisible render modes" {
+    let cmmi = simple_font_obj(5u32, "ABCDEF+CMMI10", "")
+    let inv3 = make_pdf("BT /F1 10 Tf 3 Tr 100 300 Td (x) Tj ET", cmmi.clone(), "F1 5 0 R")
+    let r3 = region_latex_of(inv3, [0.0, 0.0, 600.0, 400.0])?
+    assert r3.gate is .Invisible
+    assert r3.glyphs == 0
+    assert r3.latex == ""
+    let inv7 = make_pdf("BT /F1 10 Tf 7 Tr 100 300 Td (x) Tj ET", cmmi.clone(), "F1 5 0 R")
+    let r7 = region_latex_of(inv7, [0.0, 0.0, 600.0, 400.0])?
+    assert r7.gate is .Invisible
+    let vis = make_pdf("BT /F1 10 Tf 0 Tr 100 300 Td (x) Tj ET", cmmi, "F1 5 0 R")
+    let rv = region_latex_of(vis, [0.0, 0.0, 600.0, 400.0])?
+    assert rv.gate is .Pass
+    assert rv.latex == "x"
+}
+
+test "math pdf: unmapped cid glyphs" {
+    let t0a = type0_font_obj(5u32, "ABCDEF+MathFont", 6u32)
+    let t0b = cid_font_obj(6u32, "ABCDEF+MathFont")
+    let t0 = "${t0a}${t0b}"
+    let unm = make_pdf("BT /F1 10 Tf 100 300 Td <0001> Tj ET", t0.clone(), "F1 5 0 R")
+    let r = region_latex_of(unm, [0.0, 0.0, 600.0, 400.0])?
+    assert r.gate is .Unmapped
+    assert r.glyphs == 1
+    assert r.latex == ""
+    let mapped = make_pdf("BT /F1 10 Tf 100 300 Td <0041> Tj ET", t0.clone(), "F1 5 0 R")
+    let r2 = region_latex_of(mapped, [0.0, 0.0, 600.0, 400.0])?
+    assert r2.gate is .Pass
+    assert r2.glyphs == 1
+    assert r2.latex == "A"
+    let content = "BT /F1 10 Tf 100 300 Td <0001> Tj ET\n"
+    for i in 0..9 {
+        let x = 110 + i * 6
+        content.push("BT /F1 10 Tf ${x} 300 Td <0041> Tj ET\n")
+    }
+    let mixed = make_pdf(content, t0, "F1 5 0 R")
+    let r3 = region_latex_of(mixed, [0.0, 0.0, 600.0, 400.0])?
+    assert r3.gate is .Pass
+    assert r3.glyphs == 10
+    assert r3.latex == "AAAAAAAAA"
+}
+
+test "math pdf: non math fonts gate" {
+    let courier = simple_font_obj(8u32, "Courier", "")
+    let nm = make_pdf("BT /F1 10 Tf 100 300 Td (ab) Tj ET", courier.clone(), "F1 8 0 R")
+    let r = region_latex_of(nm, [0.0, 0.0, 600.0, 400.0])?
+    assert r.gate is .NonMathFonts
+    assert r.glyphs == 2
+    assert r.latex == ""
+    let cmmi = simple_font_obj(5u32, "ABCDEF+CMMI10", "")
+    let page = make_pdf("BT /F1 10 Tf 100 300 Td (x) Tj ET\nBT /F1 10 Tf 110 300 Td (y) Tj ET\nBT /F1 10 Tf 120 300 Td (z) Tj ET\nBT /F2 10 Tf 100 200 Td (ab) Tj ET", "${cmmi}${courier}", "F1 5 0 R/F2 8 0 R")
+    let r2 = region_latex_of(page, [95.0, 190.0, 120.0, 210.0])?
+    assert r2.gate is .Pass
+    assert r2.glyphs == 2
+    assert r2.latex == "ab"
+}
+
+test "math pdf: accent and delimiter and limits" {
+    let cmmi = simple_font_obj(5u32, "ABCDEF+CMMI10", "")
+    let cmr_acc = simple_font_obj(6u32, "ABCDEF+CMR10", "/Encoding<</Differences[94/asciicircum]>>")
+    let acc = make_pdf("BT /F1 10 Tf 100 300 Td (x) Tj ET\nBT /F2 10 Tf 101 302 Td (^) Tj ET", "${cmmi}${cmr_acc}", "F1 5 0 R/F2 6 0 R")
+    let r = region_latex_of(acc, [0.0, 0.0, 600.0, 400.0])?
+    assert r.gate is .Pass
+    assert r.latex == "\\hat{x}"
+    let cmex = simple_font_obj(5u32, "ABCDEF+CMEX10", "")
+    let delim = make_pdf("BT /F1 10 Tf 100 300 Td <00> Tj ET\nBT /F1 10 Tf 100 288 Td <10> Tj ET", cmex, "F1 5 0 R")
+    let r2 = region_latex_of(delim, [0.0, 0.0, 600.0, 400.0])?
+    assert r2.gate is .Pass
+    assert r2.glyphs == 2
+    assert r2.latex == "("
+    let cmr_sum = simple_font_obj(5u32, "ABCDEF+CMR10", "/Encoding<</Differences[65/summation]>>")
+    let cmmi2 = simple_font_obj(6u32, "ABCDEF+CMMI10", "")
+    let lim = make_pdf("BT /F1 10 Tf 100 300 Td (A) Tj ET\nBT /F2 7 Tf 102 310 Td (n) Tj ET\nBT /F2 7 Tf 102 285 Td (i) Tj ET", "${cmr_sum}${cmmi2}", "F1 5 0 R/F2 6 0 R")
+    let r3 = region_latex_of(lim, [0.0, 0.0, 600.0, 400.0])?
+    assert r3.gate is .Pass
+    assert r3.latex == "\\sum_i^n"
+    let cmr = simple_font_obj(7u32, "ABCDEF+CMR10", "")
+    let limw = make_pdf("BT /F1 10 Tf 100 300 Td (lim) Tj ET\nBT /F2 7 Tf 115 297 Td (x) Tj ET", "${cmr}${cmmi2}", "F1 7 0 R/F2 6 0 R")
+    let r4 = region_latex_of(limw, [0.0, 0.0, 600.0, 400.0])?
+    assert r4.gate is .Pass
+    assert r4.latex == "\\lim_x"
+    let cmr_prime = simple_font_obj(6u32, "ABCDEF+CMR10", "/Encoding<</Differences[65/prime]>>")
+    let prime = make_pdf("BT /F1 10 Tf 100 300 Td (f) Tj ET\nBT /F2 7 Tf 105 304 Td (A) Tj ET", "${cmmi}${cmr_prime}", "F1 5 0 R/F2 6 0 R")
+    let r5 = region_latex_of(prime, [0.0, 0.0, 600.0, 400.0])?
+    assert r5.gate is .Pass
+    assert r5.latex == "f^{\\prime}"
+}
+
+test "math pdf: rotated text reading frame" {
+    let cmmi = simple_font_obj(5u32, "ABCDEF+CMMI10", "")
+    let rot_text = make_pdf("BT /F1 10 Tf 0 1 -1 0 100 300 Tm (x) Tj ET", cmmi, "F1 5 0 R")
+    let d = pdf_inspector.load_pdf_mem(rot_text.clone())?
+    let page = d.pages[0]
+    let pid = pdf.get_obj(d.data, mut d.doc, page.obj_num) catch { e => { let _ = pdf.format_pdf_error(e); assert false; return } }
+    let box = visible_page_box(mut d, pid) ?? letter_box()
+    let (glyphs, reading) = page_math_glyphs(mut d, page, box)
+    assert reading.quarter_turns == 1u8
+    assert glyphs.len() == 1
+    assert glyphs[0].x0 == 300.0 && glyphs[0].x1 == 305.0
+    assert glyphs[0].base == 100.0
+    let r = region_latex_of(rot_text, [92.0, 94.0, 103.0, 101.0])?
+    assert r.gate is .Pass
+    assert r.latex == "x"
+}
+
+test "math pdf: display frame rotations" {
+    let cmmi = simple_font_obj(5u32, "ABCDEF+CMMI10", "")
+    let content = "BT /F1 10 Tf 100 300 Td (x) Tj ET"
+    let r90 = make_pdf_ex(content, cmmi.clone(), "F1 5 0 R", "/MediaBox[0 0 600 400]/Rotate 90", "", "", "")
+    let r180 = make_pdf_ex(content, cmmi.clone(), "F1 5 0 R", "/MediaBox[0 0 600 400]/Rotate 180", "", "", "")
+    let r270 = make_pdf_ex(content, cmmi.clone(), "F1 5 0 R", "/MediaBox[0 0 600 400]/Rotate 270", "", "", "")
+    let rinh = make_pdf_ex(content, cmmi.clone(), "F1 5 0 R", "/MediaBox[0 0 600 400]", "/Rotate 90", "", "")
+    let d90 = region_latex_of_frame(r90.clone(), [296.0, 99.0, 309.0, 107.0], .Display)?
+    assert d90.gate is .Pass && d90.latex == "x"
+    let d180 = region_latex_of_frame(r180.clone(), [493.0, 296.0, 501.0, 309.0], .Display)?
+    assert d180.gate is .Pass && d180.latex == "x"
+    let d270 = region_latex_of_frame(r270.clone(), [91.0, 493.0, 104.0, 501.0], .Display)?
+    assert d270.gate is .Pass && d270.latex == "x"
+    let dinh = region_latex_of_frame(rinh, [296.0, 99.0, 309.0, 107.0], .Display)?
+    assert dinh.gate is .Pass && dinh.latex == "x"
+    let sheet = region_latex_of_frame(r180, [99.0, 91.0, 107.0, 104.0], .Sheet)?
+    assert sheet.gate is .Pass && sheet.latex == "x"
+    let wrong = region_latex_of_frame(r90, [99.0, 91.0, 107.0, 104.0], .Display)?
+    assert wrong.gate is .NoGlyphs
+}
+
+test "math pdf: form xobject glyphs" {
+    let cmmi = simple_font_obj(5u32, "ABCDEF+CMMI10", "")
+    let form_content = "BT /F1 10 Tf 100 300 Td (x) Tj ET"
+    let form_obj = "6 0 obj\n<</Type/XObject/Subtype/Form/BBox[0 0 600 400]/Resources<</Font<</F1 5 0 R>>>>/Length ${form_content.len()}>>\nstream\n${form_content}\nendstream\nendobj\n"
+    let form_pdf = make_pdf_ex("/Fm1 Do", cmmi.clone(), "", "/MediaBox[0 0 600 400]", "", "/XObject<</Fm1 6 0 R>>", form_obj)
+    let r = region_latex_of(form_pdf, [0.0, 0.0, 600.0, 400.0])?
+    assert r.gate is .Pass
+    assert r.glyphs == 1
+    assert r.latex == "x"
+    let form_matrix = "6 0 obj\n<</Type/XObject/Subtype/Form/BBox[0 0 600 400]/Matrix[1 0 0 1 50 0]/Resources<</Font<</F1 5 0 R>>>>/Length ${form_content.len()}>>\nstream\n${form_content}\nendstream\nendobj\n"
+    let shifted = make_pdf_ex("/Fm1 Do", cmmi.clone(), "", "/MediaBox[0 0 600 400]", "", "/XObject<</Fm1 6 0 R>>", form_matrix)
+    let r2 = region_latex_of(shifted.clone(), [140.0, 90.0, 160.0, 110.0])?
+    assert r2.gate is .Pass && r2.latex == "x"
+    let r3 = region_latex_of(shifted, [90.0, 90.0, 110.0, 110.0])?
+    assert r3.gate is .NoGlyphs
+    let form_inherit = "6 0 obj\n<</Type/XObject/Subtype/Form/BBox[0 0 600 400]/Length ${form_content.len()}>>\nstream\n${form_content}\nendstream\nendobj\n"
+    let inherited = make_pdf_ex("/Fm1 Do", cmmi, "F1 5 0 R", "/MediaBox[0 0 600 400]", "", "/XObject<</Fm1 6 0 R>>", form_inherit)
+    let r4 = region_latex_of(inherited, [0.0, 0.0, 600.0, 400.0])?
+    assert r4.gate is .Pass && r4.latex == "x"
+}
+
+test "math pdf: page boxes" {
+    let empty = ""
+    let b1 = page_box_of(make_pdf_ex("", empty, "", "/MediaBox[0 0 612 792]", "", "", ""))?
+    if b1 is .Some(b) { assert b.x0 == 0.0 && b.y0 == 0.0 && b.x1 == 612.0 && b.y1 == 792.0 } else { assert false }
+    let b2 = page_box_of(make_pdf_ex("", empty, "", "/MediaBox[0 0 400 500]/CropBox[50 60 350 460]", "", "", ""))?
+    if b2 is .Some(b) { assert b.x0 == 50.0 && b.y0 == 60.0 && b.x1 == 350.0 && b.y1 == 460.0 } else { assert false }
+    let b3 = page_box_of(make_pdf_ex("", empty, "", "/MediaBox[36 36 648 819]/CropBox[36 0 648 783]", "", "", ""))?
+    if b3 is .Some(b) { assert b.x0 == 36.0 && b.y0 == 36.0 && b.x1 == 648.0 && b.y1 == 783.0 } else { assert false }
+    let b4 = page_box_of(make_pdf_ex("", empty, "", "/MediaBox[0 0 400 500]/CropBox[900 900 950 950]", "", "", ""))?
+    if b4 is .Some(b) { assert b.x0 == 0.0 && b.y0 == 0.0 && b.x1 == 400.0 && b.y1 == 500.0 } else { assert false }
+    let b5 = page_box_of(make_pdf_ex("", empty, "", "/MediaBox[612 792 0 0]", "", "", ""))?
+    if b5 is .Some(b) { assert b.x0 == 0.0 && b.y0 == 0.0 && b.x1 == 612.0 && b.y1 == 792.0 } else { assert false }
+    let b6 = page_box_of(make_pdf_ex("", empty, "", "", "/MediaBox[0 0 400 500]/CropBox[50 60 350 460]", "", ""))?
+    if b6 is .Some(b) { assert b.x0 == 50.0 && b.y0 == 60.0 && b.x1 == 350.0 && b.y1 == 460.0 } else { assert false }
+    let b7 = page_box_of(make_pdf_ex("", empty, "", "/CropBox[100 100 700 900]", "", "", ""))?
+    if b7 is .Some(b) { assert b.x0 == 100.0 && b.y0 == 100.0 && b.x1 == 612.0 && b.y1 == 792.0 } else { assert false }
+    let b8 = page_box_of(make_pdf_ex("", empty, "", "/MediaBox[0 0 0 792]", "", "", ""))?
+    assert b8 is .None
+    let b9 = page_box_of(make_pdf_ex("", empty, "", "/MediaBox[0 0 400 500]/CropBox[50 60 350 7 0 R]", "", "", "7 0 obj\n460\nendobj\n"))?
+    if b9 is .Some(b) { assert b.x0 == 50.0 && b.y0 == 60.0 && b.x1 == 350.0 && b.y1 == 460.0 } else { assert false }
+    let b10 = page_box_of(make_pdf_ex("", empty, "", "/MediaBox[0 0 300 300]", "/MediaBox[0 0 400 500]/CropBox[50 60 350 460]", "", ""))?
+    if b10 is .Some(b) { assert b.x0 == 50.0 && b.y0 == 60.0 && b.x1 == 300.0 && b.y1 == 300.0 } else { assert false }
+}
+
+test "math pdf: page rotate quarters" {
+    let empty = ""
+    assert rotate_of(make_pdf_ex("", empty, "", "/MediaBox[0 0 600 400]/Rotate 90", "", "", ""))? == 1u8
+    assert rotate_of(make_pdf_ex("", empty, "", "/MediaBox[0 0 600 400]/Rotate 180", "", "", ""))? == 2u8
+    assert rotate_of(make_pdf_ex("", empty, "", "/MediaBox[0 0 600 400]/Rotate 270", "", "", ""))? == 3u8
+    assert rotate_of(make_pdf_ex("", empty, "", "/MediaBox[0 0 600 400]/Rotate -90", "", "", ""))? == 3u8
+    assert rotate_of(make_pdf_ex("", empty, "", "/MediaBox[0 0 600 400]/Rotate 450", "", "", ""))? == 1u8
+    assert rotate_of(make_pdf_ex("", empty, "", "/MediaBox[0 0 600 400]/Rotate 89.6", "", "", ""))? == 1u8
+    assert rotate_of(make_pdf_ex("", empty, "", "/MediaBox[0 0 600 400]/Rotate 45", "", "", ""))? == 1u8
+    assert rotate_of(make_pdf_ex("", empty, "", "/MediaBox[0 0 600 400]", "/Rotate 90", "", ""))? == 1u8
+    assert rotate_of(make_pdf_ex("", empty, "", "/MediaBox[0 0 600 400]/Rotate 180", "/Rotate 90", "", ""))? == 2u8
+    assert rotate_of(make_pdf_ex("", empty, "", "/MediaBox[0 0 600 400]/Rotate/Bad", "", "", ""))? == 0u8
+    assert rotate_from_degrees(0.0) == 0u8
+    assert rotate_from_degrees(90.0) == 1u8
+    assert rotate_from_degrees(180.0) == 2u8
+    assert rotate_from_degrees(270.0) == 3u8
+    assert rotate_from_degrees(360.0) == 0u8
+    assert rotate_from_degrees(-90.0) == 3u8
+    assert rotate_from_degrees(-180.0) == 2u8
+    assert rotate_from_degrees(-270.0) == 1u8
+    assert rotate_from_degrees(450.0) == 1u8
+    assert rotate_from_degrees(-450.0) == 3u8
+    assert rotate_from_degrees(720.0) == 0u8
+    assert rotate_from_degrees(810.0) == 1u8
+    assert rotate_from_degrees(89.6) == 1u8
+    assert rotate_from_degrees(44.0) == 0u8
+    assert rotate_from_degrees(45.0) == 1u8
+    assert rotate_from_degrees(134.9) == 1u8
+    assert rotate_from_degrees(135.0) == 2u8
+    assert rotate_from_degrees(std.f32.NAN) == 0u8
+    assert rotate_from_degrees(std.f32.INFINITY) == 0u8
+    assert rotate_from_degrees(std.f32.NEG_INFINITY) == 0u8
+}
+
+test "math pdf: display page region mapping" {
+    let sheet = PageBox { x0: 0.0, y0: 0.0, x1: 600.0, y1: 400.0 }
+    let dp0 = DisplayPage { rotate: 0u8, sheet }
+    let dp1 = DisplayPage { rotate: 1u8, sheet }
+    let dp2 = DisplayPage { rotate: 2u8, sheet }
+    let dp3 = DisplayPage { rotate: 3u8, sheet }
+    let r0 = dp0.region_to_sheet([10.0, 20.0, 30.0, 40.0])
+    assert r0[0] == 10.0 && r0[1] == 20.0 && r0[2] == 30.0 && r0[3] == 40.0
+    let r1 = dp1.region_to_sheet([296.0, 99.0, 309.0, 107.0])
+    assert r1[0] == 99.0 && r1[1] == 91.0 && r1[2] == 107.0 && r1[3] == 104.0
+    let r2 = dp2.region_to_sheet([10.0, 20.0, 30.0, 40.0])
+    assert r2[0] == 570.0 && r2[1] == 360.0 && r2[2] == 590.0 && r2[3] == 380.0
+    let r3 = dp3.region_to_sheet([10.0, 20.0, 30.0, 40.0])
+    assert r3[0] == 560.0 && r3[1] == 10.0 && r3[2] == 580.0 && r3[3] == 30.0
+    let rev = dp0.region_to_sheet([30.0, 40.0, 10.0, 20.0])
+    assert rev[0] == 10.0 && rev[1] == 20.0 && rev[2] == 30.0 && rev[3] == 40.0
+}
+
+test "math pdf: multiple regions and pages" {
+    let cmmi = simple_font_obj(5u32, "ABCDEF+CMMI10", "")
+    let cmr = simple_font_obj(6u32, "ABCDEF+CMR10", "")
+    let pdf = make_pdf("BT /F1 10 Tf 100 300 Td (x) Tj ET\nBT /F2 10 Tf 110 300 Td (+) Tj ET\nBT /F1 10 Tf 120 300 Td (y) Tj ET", "${cmmi}${cmr}", "F1 5 0 R/F2 6 0 R")
+    let rects: Vec<[f32; 4]> = [[99.0, 90.0, 108.0, 110.0], [109.0, 90.0, 116.0, 110.0], [119.0, 90.0, 128.0, 110.0]]
+    let regions: Vec<(u32, Vec<[f32; 4]>)> = [(0u32, rects), (2u32, [[0.0, 0.0, 10.0, 10.0]])]
+    let res = extract_math_latex_in_regions_mem(pdf, regions, .Sheet)?
+    assert res.len() == 2
+    assert res[0].regions.len() == 3
+    assert res[0].regions[0].latex == "x"
+    assert res[0].regions[1].latex == "+"
+    assert res[0].regions[2].latex == "y"
+    assert res[1].page == 2u32
+    assert res[1].regions[0].gate is .NoGlyphs
+}
+
+test "math pdf: gate as_str and position frame default" {
+    assert MathGate.Pass.as_str() == "pass"
+    assert MathGate.NoGlyphs.as_str() == "no_glyphs"
+    assert MathGate.Invisible.as_str() == "invisible"
+    assert MathGate.Unmapped.as_str() == "unmapped"
+    assert MathGate.NonMathFonts.as_str() == "non_math_fonts"
+    assert PositionFrame.default() is .Sheet
+}
