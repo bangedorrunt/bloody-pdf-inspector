@@ -1,0 +1,843 @@
+namespace pdf_inspector
+
+// Tests for src/regions.blood, src/region_tables.blood, src/vector_grid.blood:
+// synthetic PDFs for the Phase 2 region APIs, plus the reference unit tests
+// for the table-candidate quality gates and vector-grid helpers.
+
+// ---------------------------------------------------------------------------
+// Synthetic PDF builders
+// ---------------------------------------------------------------------------
+
+priv fn rt_pad10(n: u64) -> str {
+    let s = ""
+    std.text.push_u64_pad_start(mut s, n, 10, std.text.Char(48))
+    s
+}
+
+priv fn rt_assemble_trailer(objects: Vec<str>, trailer_extra: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let offsets: Vec<u64> = []
+    for i in 0..objects.len() {
+        offsets.push(out.len())
+        out.push_u64(i + 1u64)
+        out.push_str(" 0 obj\n")
+        out.push_str(objects[i])
+        out.push_str("\nendobj\n")
+    }
+    let xref = out.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(objects.len() + 1u64)
+    out.push_str("\n0000000000 65535 f \n")
+    for i in 0..offsets.len() {
+        out.push_str(rt_pad10(offsets[i]))
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(objects.len() + 1u64)
+    out.push_str(" /Root 1 0 R$trailer_extra >>\nstartxref\n")
+    out.push_u64(xref)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
+}
+
+priv fn rt_assemble(objects: Vec<str>) -> Vec<u8> {
+    rt_assemble_trailer(objects, "")
+}
+
+priv fn rt_simple_pdf(content: str) -> Vec<u8> {
+    let objs: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /Length ${content.len()} >>\nstream\n$content\nendstream",
+    ]
+    rt_assemble(objs)
+}
+
+priv fn rt_rotated_pdf(content: str, rotate: i64) -> Vec<u8> {
+    let objs: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Rotate $rotate /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /Length ${content.len()} >>\nstream\n$content\nendstream",
+    ]
+    rt_assemble(objs)
+}
+
+/// 4-row x 3-column ruled table (12 cell rects) with distinct header and
+/// data cells. Page box 612x792; table spans x 72..312, y-up 500..620.
+priv fn rt_ruled_table_pdf() -> Vec<u8> {
+    let content = ""
+    content.push("72 500 80 30 re\n")
+    content.push("152 500 80 30 re\n")
+    content.push("232 500 80 30 re\n")
+    content.push("72 530 80 30 re\n")
+    content.push("152 530 80 30 re\n")
+    content.push("232 530 80 30 re\n")
+    content.push("72 560 80 30 re\n")
+    content.push("152 560 80 30 re\n")
+    content.push("232 560 80 30 re\n")
+    content.push("72 590 80 30 re\n")
+    content.push("152 590 80 30 re\n")
+    content.push("232 590 80 30 re\n")
+    content.push("BT /F1 10 Tf 77 608 Td (Name) Tj ET\n")
+    content.push("BT /F1 10 Tf 157 608 Td (Year) Tj ET\n")
+    content.push("BT /F1 10 Tf 237 608 Td (Value) Tj ET\n")
+    content.push("BT /F1 10 Tf 77 578 Td (Alice) Tj ET\n")
+    content.push("BT /F1 10 Tf 157 578 Td (2020) Tj ET\n")
+    content.push("BT /F1 10 Tf 237 578 Td (10) Tj ET\n")
+    content.push("BT /F1 10 Tf 77 548 Td (Bob) Tj ET\n")
+    content.push("BT /F1 10 Tf 157 548 Td (2021) Tj ET\n")
+    content.push("BT /F1 10 Tf 237 548 Td (20) Tj ET\n")
+    content.push("BT /F1 10 Tf 77 518 Td (Carol) Tj ET\n")
+    content.push("BT /F1 10 Tf 157 518 Td (2022) Tj ET\n")
+    content.push("BT /F1 10 Tf 237 518 Td (30) Tj ET\n")
+    rt_simple_pdf(content)
+}
+
+priv fn rt_degenerate_form_pdf() -> Vec<u8> {
+    let page_content = "q Q q 0 0 612 792 re W n /Fm1 Do Q"
+    let form_content = "BT /F1 24 Tf 72 700 Td (Drawn through the form) Tj ET"
+    let objs: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> /XObject << /Fm1 6 0 R >> >> /Contents 4 0 R >>",
+        "<< /Length ${page_content.len()} >>\nstream\n$page_content\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 0 0] /Resources << /Font << /F1 5 0 R >> >> /Length ${form_content.len()} >>\nstream\n$form_content\nendstream",
+    ]
+    rt_assemble(objs)
+}
+
+priv fn rt_encrypted_pdf() -> Vec<u8> {
+    let objs: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>",
+        "<< /Length 0 >>\nstream\n\nendstream",
+        "<< /Filter /Standard /V 1 /R 2 /O <00> /U <00> /P -4 >>",
+    ]
+    rt_assemble_trailer(objs, " /Encrypt 5 0 R")
+}
+
+/// Two Helvetica fonts differing only in /FontDescriptor /FontWeight:
+/// F1 weight 700 (bold only when bold_from_weight is on), F2 weight 400.
+/// Content places "Label:" (F1), "body" (F2), "text" (F2) with 1.2pt gaps.
+priv fn rt_weighted_fonts_pdf() -> Vec<u8> {
+    let content = "BT /F1 10 Tf 100 700 Td (Label:) Tj ET\nBT /F2 10 Tf 128.44 700 Td (body) Tj ET\nBT /F2 10 Tf 152.52 700 Td (text) Tj ET"
+    let objs: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 6 0 R >> >> /Contents 8 0 R >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FontDescriptor 5 0 R >>",
+        "<< /Type /FontDescriptor /FontName /Helvetica /Flags 32 /FontWeight 700 >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FontDescriptor 7 0 R >>",
+        "<< /Type /FontDescriptor /FontName /Helvetica /Flags 32 /FontWeight 400 >>",
+        "<< /Length ${content.len()} >>\nstream\n$content\nendstream",
+    ]
+    rt_assemble(objs)
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic PDF API tests
+// ---------------------------------------------------------------------------
+
+test "regions: extract_text_in_regions_mem returns region text and empty region needs OCR" {
+    let content = "BT /F1 12 Tf 72 700 Td (Hello) Tj ET\nBT /F1 12 Tf 72 650 Td (World) Tj ET"
+    let pdf = rt_simple_pdf(content)
+    let regions: Vec<[f32; 4]> = [
+        [60.0, 76.0, 200.0, 100.0],
+        [60.0, 126.0, 200.0, 150.0],
+        [400.0, 400.0, 500.0, 500.0],
+    ]
+    let page_regions: Vec<(u32, Vec<[f32; 4]>)> = [(0u32, regions)]
+    let results = extract_text_in_regions_mem(pdf, page_regions)?
+    assert results.len() == 1u64
+    assert results[0].page == 0u32
+    assert results[0].regions.len() == 3u64
+    assert results[0].regions[0].text == "Hello"
+    assert !results[0].regions[0].needs_ocr
+    assert results[0].regions[0].ocr_reason is .None
+    assert results[0].regions[1].text == "World"
+    assert !results[0].regions[1].needs_ocr
+    assert results[0].regions[2].text == ""
+    assert results[0].regions[2].needs_ocr
+    assert results[0].regions[2].ocr_reason is .None
+}
+
+test "regions: exclusive assignment gives overlapping item to largest-overlap region" {
+    let pdf = rt_simple_pdf("BT /F1 12 Tf 72 700 Td (Hello) Tj ET")
+    let regions: Vec<[f32; 4]> = [
+        [60.0, 76.0, 200.0, 100.0],
+        [60.0, 76.0, 90.0, 100.0],
+    ]
+    let page_regions: Vec<(u32, Vec<[f32; 4]>)> = [(0u32, regions)]
+    let results = extract_text_in_regions_mem(pdf, page_regions)?
+    assert results[0].regions[0].text == "Hello"
+    assert !results[0].regions[0].needs_ocr
+    assert results[0].regions[1].text == ""
+    assert !results[0].regions[1].needs_ocr
+    assert results[0].regions[1].ocr_reason is .None
+}
+
+test "regions: Display frame with /Rotate maps rendered rects to sheet text" {
+    let pdf = rt_rotated_pdf("BT /F1 12 Tf 72 700 Td (Rotated text) Tj ET", 90)
+    let sheet_regions: Vec<[f32; 4]> = [[60.0, 76.0, 200.0, 100.0]]
+    let sheet_pr: Vec<(u32, Vec<[f32; 4]>)> = [(0u32, sheet_regions)]
+    let sheet_res = extract_text_in_regions_mem(pdf.clone(), sheet_pr)?
+    assert sheet_res[0].regions[0].text == "Rotated text"
+    assert !sheet_res[0].regions[0].needs_ocr
+    let display_regions: Vec<[f32; 4]> = [
+        [692.0, 60.0, 716.0, 200.0],
+        [60.0, 76.0, 200.0, 100.0],
+    ]
+    let display_pr: Vec<(u32, Vec<[f32; 4]>)> = [(0u32, display_regions)]
+    let display_res = extract_text_in_regions_mem_in_frame(pdf, display_pr, pdf_inspector.math.PositionFrame.Display)?
+    assert display_res[0].regions[0].text == "Rotated text"
+    assert !display_res[0].regions[0].needs_ocr
+    assert display_res[0].regions[1].text == ""
+    assert display_res[0].regions[1].needs_ocr
+}
+
+test "regions: OCR-layer fallback adopts invisible text layer" {
+    let content = "BT /F1 12 Tf 3 Tr 72 700 Td (Invisible OCR layer text with enough alphanumeric characters to pass the threshold) Tj ET"
+    let pdf = rt_simple_pdf(content)
+    let regions: Vec<[f32; 4]> = [[60.0, 76.0, 500.0, 100.0]]
+    let pr: Vec<(u32, Vec<[f32; 4]>)> = [(0u32, regions)]
+    let res = extract_text_in_regions_mem(pdf, pr)?
+    assert res[0].regions[0].text.contains("Invisible OCR layer text")
+    assert !res[0].regions[0].needs_ocr
+}
+
+test "regions: blank page region needs OCR" {
+    let pdf = rt_simple_pdf("")
+    let regions: Vec<[f32; 4]> = [[60.0, 76.0, 200.0, 100.0]]
+    let pr: Vec<(u32, Vec<[f32; 4]>)> = [(0u32, regions)]
+    let res = extract_text_in_regions_mem(pdf, pr)?
+    assert res[0].regions[0].text == ""
+    assert res[0].regions[0].needs_ocr
+}
+
+test "regions: extract_tables_in_regions_mem returns markdown table and empty region needs OCR" {
+    let pdf = rt_ruled_table_pdf()
+    let regions: Vec<[f32; 4]> = [
+        [72.0, 172.0, 312.0, 292.0],
+        [400.0, 400.0, 500.0, 500.0],
+    ]
+    let pr: Vec<(u32, Vec<[f32; 4]>)> = [(0u32, regions)]
+    let res = extract_tables_in_regions_mem(pdf, pr)?
+    assert !res[0].regions[0].needs_ocr
+    assert res[0].regions[0].ocr_reason is .None
+    assert res[0].regions[0].text.starts_with("|Name|Year|Value|")
+    assert res[0].regions[0].text.contains("|Alice|2020|10|")
+    assert res[0].regions[0].text.contains("|Bob|2021|20|")
+    assert res[0].regions[0].text.contains("|Carol|2022|30|")
+    assert res[0].regions[1].text == ""
+    assert res[0].regions[1].needs_ocr
+    assert res[0].regions[1].ocr_reason is .None
+}
+
+test "regions: detect_vector_grid_in_region_mem returns tokens and cell bboxes" {
+    let pdf = rt_ruled_table_pdf()
+    let grid_opt = detect_vector_grid_in_region_mem(pdf.clone(), 0u32, [72.0, 172.0, 312.0, 292.0], 72.0)?
+    let .Some(grid) = grid_opt else { assert false; return }
+    assert grid.structure_tokens.len() == 22u64
+    assert grid.structure_tokens[0] == "<table>"
+    assert grid.structure_tokens[1] == "<tr>"
+    assert grid.structure_tokens[2] == "<td></td>"
+    assert grid.structure_tokens[21] == "</table>"
+    assert grid.cell_bboxes.len() == 12u64
+    assert grid.cell_bboxes[0].len() == 4u64
+    assert grid.cell_bboxes[0][0] == 0.0
+    assert grid.cell_bboxes[0][1] == 0.0
+    assert grid.cell_bboxes[0][2] == 80.0
+    assert grid.cell_bboxes[0][3] == 30.0
+    let empty_opt = detect_vector_grid_in_region_mem(pdf.clone(), 0u32, [400.0, 400.0, 500.0, 500.0], 72.0)?
+    assert empty_opt is .None
+    let out_of_range = detect_vector_grid_in_region_mem(pdf, 5u32, [0.0, 0.0, 612.0, 792.0], 72.0)?
+    assert out_of_range is .None
+}
+
+test "regions: widen_degenerate_form_bboxes_mem repairs degenerate form and skips clean/encrypted" {
+    let degenerate = rt_degenerate_form_pdf()
+    let widened = widen_degenerate_form_bboxes_mem(degenerate.clone())?
+    let .Some(out) = widened else { assert false; return }
+    assert out.len() > degenerate.len()
+    let d = load_pdf_mem(out)?
+    let edges = form_bbox_edges(mut d, 6u32) ?? [0.0, 0.0, 0.0, 0.0]
+    assert edges[0] == -1000000.0
+    assert edges[2] == 1000000.0
+    let clean = rt_simple_pdf("BT /F1 12 Tf 72 700 Td (Clean) Tj ET")
+    assert widen_degenerate_form_bboxes_mem(clean)? is .None
+    let encrypted = rt_encrypted_pdf()
+    assert widen_degenerate_form_bboxes_mem(encrypted)? is .None
+    let not_pdf = std.bytes.of_str("not a pdf")
+    assert widen_degenerate_form_bboxes_mem(not_pdf) is .Err(_)
+}
+
+// ---------------------------------------------------------------------------
+// Reference unit tests: region_text_density_too_low
+// ---------------------------------------------------------------------------
+
+test "regions: region_text_density small region skips check" {
+    assert !region_text_density_too_low(5u64, 10_000.0)
+}
+
+test "regions: region_text_density dense full table passes" {
+    assert !region_text_density_too_low(6_500u64, 438_000.0)
+}
+
+test "regions: region_text_density moderate density table passes" {
+    assert !region_text_density_too_low(1_600u64, 291_000.0)
+}
+
+test "regions: region_text_density font decode failure caught" {
+    assert region_text_density_too_low(46u64, 102_000.0)
+}
+
+test "regions: region_text_density sparse glyph repeat caught" {
+    assert region_text_density_too_low(89u64, 353_000.0)
+}
+
+test "regions: region_text_density sparse layout band caught" {
+    assert region_text_density_too_low(96u64, 73_000.0)
+}
+
+test "regions: region_text_density boundary at density floor" {
+    assert !region_text_density_too_low(90u64, 30_000.0)
+    assert region_text_density_too_low(89u64, 30_000.0)
+}
+
+test "regions: region_text_density whole page bbox skips check" {
+    assert !region_text_density_too_low(423u64, 484_704.0)
+}
+
+test "regions: region_text_density tiny text chars skips check" {
+    assert !region_text_density_too_low(8u64, 127_800.0)
+}
+
+// ---------------------------------------------------------------------------
+// Reference unit tests: captured_only_a_fragment
+// ---------------------------------------------------------------------------
+
+test "regions: captured_only_a_fragment small region skips check" {
+    let md = "|Year|Value|\n|---|---|\n|2024|10|"
+    assert !captured_only_a_fragment(md, 50u64)
+}
+
+test "regions: captured_only_a_fragment full table passes" {
+    let md = "|Name|Year|Country|\n|---|---|---|\n|Alice|2020|US|\n|Bob|2021|UK|\n|Carol|2019|FR|"
+    assert !captured_only_a_fragment(md, 50u64)
+    assert !captured_only_a_fragment(md, md.len())
+}
+
+test "regions: captured_only_a_fragment header only extraction rejected" {
+    let md = "|Description|Year|Amount|\n|---|---|---|"
+    assert captured_only_a_fragment(md, 1500u64)
+}
+
+test "regions: captured_only_a_fragment sparse fragment rejected" {
+    let md = "|percent|for|\n|---|---|\n|sites|15|"
+    assert captured_only_a_fragment(md, 2000u64)
+}
+
+test "regions: captured_only_a_fragment boundary at 25 percent floor" {
+    let md = std.text.repeat("x", 250u64)
+    assert !captured_only_a_fragment(md, 1000u64)
+    let md_under = std.text.repeat("x", 249u64)
+    assert captured_only_a_fragment(md_under, 1000u64)
+}
+
+// ---------------------------------------------------------------------------
+// Reference unit tests: table candidate selection
+// ---------------------------------------------------------------------------
+
+priv fn rt_item(text: str, x: f32, y: f32, width: f32, height: f32, page: u32) -> TextItem {
+    TextItem {
+        text: text.clone(), x, y, width, height, rotation: 0.0,
+        advance_known: true, font: "F1", font_tag: "", legacy_symbol_rewrite: false,
+        font_size: height, page, is_bold: false, is_italic: false, font_weight: .None,
+        bold_source: .None, fixed_pitch: .None, fill_color: .None, stroke_color: .None,
+        render_mode: .None, is_underline: false, is_strikeout: false, layout_strikeout: false,
+        item_type: .Text, mcid: .None, baseline_shift: 0.0,
+    }
+}
+
+priv fn rt_candidate_item(text: str, y: f32) -> TextItem {
+    rt_item(text, 10.0, y, 50.0, 10.0, 1u32)
+}
+
+priv fn rt_candidate_item_at(text: str, x: f32, y: f32) -> TextItem {
+    rt_item(text, x, y, 50.0, 10.0, 1u32)
+}
+
+priv fn rt_candidate(source: TableCandidateSource, rows: u64, cols: u64, issue: Option<TableCandidateIssue>) -> TableCandidate {
+    let md = ""
+    match source {
+        .Rect => md.push("Rect"),
+        .Line => md.push("Line"),
+        .Heuristic => md.push("Heuristic"),
+        .Column => md.push("Column"),
+        .KeyValue => md.push("KeyValue"),
+    }
+    md.push("-")
+    std.text.push_u64(mut md, rows)
+    md.push("x")
+    std.text.push_u64(mut md, cols)
+    TableCandidate {
+        markdown: md,
+        source,
+        shape: MarkdownTableShape { rows, cols, raw_cols: cols },
+        issue,
+    }
+}
+
+priv fn rt_strs(xs: [str]) -> Vec<str> { xs.to_vec() }
+priv fn rt_f32s(xs: [f32]) -> Vec<f32> { xs.to_vec() }
+priv fn rt_u64s(xs: [u64]) -> Vec<u64> { xs.to_vec() }
+
+test "regions: markdown shape counts rows and non-empty columns" {
+    let md = "|A|B||D|\n|---|---|---|---|\n|one|two|three||"
+    let shape = markdown_table_shape(md)
+    assert shape.rows == 2u64
+    assert shape.cols == 3u64
+    assert shape.raw_cols == 4u64
+}
+
+test "regions: prefers clean heuristic when substantially wider than vector" {
+    let candidates: Vec<TableCandidate> = []
+    candidates.push(rt_candidate(.Rect, 5u64, 3u64, .None))
+    candidates.push(rt_candidate(.Heuristic, 5u64, 4u64, .None))
+    let selected = select_table_candidate(candidates) ?? 99u64
+    assert selected == 1u64
+    assert candidates[selected].source is .Heuristic
+}
+
+test "regions: line row undercount routes to OCR without wider heuristic" {
+    let candidates: Vec<TableCandidate> = []
+    candidates.push(rt_candidate(.Line, 2u64, 3u64, .Some(.LineRowUndercount)))
+    candidates.push(rt_candidate(.Heuristic, 4u64, 3u64, .None))
+    assert select_table_candidate(candidates) is .None
+}
+
+test "regions: line row undercount can use clearly wider heuristic" {
+    let candidates: Vec<TableCandidate> = []
+    candidates.push(rt_candidate(.Line, 2u64, 3u64, .Some(.LineRowUndercount)))
+    candidates.push(rt_candidate(.Heuristic, 2u64, 4u64, .None))
+    let selected = select_table_candidate(candidates) ?? 99u64
+    assert selected == 1u64
+    assert candidates[selected].source is .Heuristic
+}
+
+test "regions: prefers clean column fallback when it recovers more rows" {
+    let candidates: Vec<TableCandidate> = []
+    candidates.push(rt_candidate(.Heuristic, 6u64, 5u64, .None))
+    candidates.push(rt_candidate(.Column, 7u64, 5u64, .None))
+    let selected = select_table_candidate(candidates) ?? 99u64
+    assert selected == 1u64
+    assert candidates[selected].source is .Column
+}
+
+test "regions: line candidate collapsing captured y clusters is suspicious" {
+    let long = "value value value value value value value value value value value value"
+    let items: Vec<TextItem> = []
+    items.push(rt_candidate_item(long, 100.0))
+    items.push(rt_candidate_item(long, 112.0))
+    items.push(rt_candidate_item(long, 124.0))
+    items.push(rt_candidate_item(long, 136.0))
+    let table = Table.new(
+        rt_f32s([0.0, 100.0, 200.0, 300.0]),
+        rt_f32s([150.0, 120.0]),
+        [rt_strs(["A", "B", "C"]), rt_strs(["D", "E", "F"])],
+        rt_u64s([0, 1, 2, 3]),
+    )
+    let shape = MarkdownTableShape { rows: 2u64, cols: 3u64, raw_cols: 3u64 }
+    assert line_table_collapses_text_rows(table, items, shape)
+}
+
+test "regions: wide sparse prefix with blank header is suspicious" {
+    let md = "|Name|Flag A|Flag B||Metric A|Metric B|Metric C|Metric D|\n|---|---|---|---|---|---|---|---|\n|Row 1|Y|||1|2|3|4|\n|Row 2|||N|5|6|7|8|\n|Row 3||||9|10|11|12|"
+    assert wide_table_sparse_prefix_undercount(md)
+}
+
+test "regions: wide blank header with dense body is allowed" {
+    let md = "|Name|Flag A|Flag B||Metric A|Metric B|Metric C|Metric D|\n|---|---|---|---|---|---|---|---|\n|Row 1|Y|N|Y|1|2|3|4|\n|Row 2|N|Y|N|5|6|7|8|\n|Row 3|Y|Y|N|9|10|11|12|"
+    assert !wide_table_sparse_prefix_undercount(md)
+}
+
+test "regions: x clusters can signal wide column undercount" {
+    let items: Vec<TextItem> = []
+    let ys: [f32; 3] = [100.0, 112.0, 124.0]
+    let xs: [f32; 10] = [10.0, 45.0, 80.0, 115.0, 150.0, 185.0, 220.0, 255.0, 290.0, 325.0]
+    for yi in 0..3u64 {
+        for xi in 0..10u64 {
+            items.push(rt_candidate_item_at("value", xs[xi], ys[yi]))
+        }
+    }
+    let shape = MarkdownTableShape { rows: 4u64, cols: 8u64, raw_cols: 8u64 }
+    assert text_cluster_column_undercount(items, shape)
+}
+
+test "regions: wrapped prose grid fragment is suspicious" {
+    let md = "|A useful capability with several words|Another descriptive capability column|A final descriptive capability column|\n|---|---|---|\n|The group includes experienced specialists|received a strong neutral recommendation|system in a neutral evaluation setting|\n|presented several papers in public venues|shown stronger performance than alternatives|ranked highly in a neutral benchmark|\n|recognized by external reviewers|delivered useful results for operators|used in production style workflows|"
+    assert prose_grid_fragment_needs_ocr(md)
+}
+
+test "regions: compact identifier columns are not prose fragments" {
+    let md = "|Box 1, F-7|Description|Date|\n|---|---|---|\n|Box 1, F-8|Long neutral description with several words for one record|2020 Jan 1|\n|Box 1, F-9|Another neutral description with several words for another record|2021 Feb 2|\n|Box 1, F-10|Additional neutral description with several words for a record|n.d.|"
+    assert !prose_grid_fragment_needs_ocr(md)
+}
+
+test "regions: two column all prose fragment is suspicious" {
+    let md = "|A long descriptive header fragment|Another long descriptive header fragment|\n|---|---|\n|Long wrapped prose content from one visual cell|More wrapped prose content from a neighboring visual cell|"
+    assert prose_grid_fragment_needs_ocr(md)
+}
+
+test "regions: two column key value table is allowed" {
+    let md = "|Field|Detail|\n|---|---|\n|Status|Long neutral explanation with several words for this value|\n|Owner|Another neutral explanation with several words for this value|"
+    assert !prose_grid_fragment_needs_ocr(md)
+}
+
+// ---------------------------------------------------------------------------
+// Reference unit tests: looks_like_partial_table_ex
+// ---------------------------------------------------------------------------
+
+priv fn rt_looks_like_partial_table(md: str) -> bool {
+    looks_like_partial_table_ex(md, false)
+}
+
+test "regions: partial table good table passes" {
+    let md = "|Name|Year|Country|\n|---|---|---|\n|Alice|2020|US|\n|Bob|2021|UK|"
+    assert !rt_looks_like_partial_table(md)
+}
+
+test "regions: partial table header starting with number is partial" {
+    let md = "|2|Cambodian Women for Peace|9,835|\n|---|---|---|\n|3|Association|711|"
+    assert rt_looks_like_partial_table(md)
+}
+
+test "regions: partial table header with empty cells in 3col is partial" {
+    let md = "|Position||Administration|Administration|\n|---|---|---|---|\n|Senate|24|8.3|16.7|"
+    assert rt_looks_like_partial_table(md)
+}
+
+test "regions: partial table header with duplicate cells is partial" {
+    let md = "|Position|Administration|Administration|Notes|\n|---|---|---|---|\n|Senate|24|16|x|"
+    assert rt_looks_like_partial_table(md)
+}
+
+test "regions: partial table two column with one empty cell passes" {
+    let md = "|Key||\n|---|---|\n|Alice|123|\n|Bob|456|"
+    assert !rt_looks_like_partial_table(md)
+}
+
+test "regions: partial table single column table is kept" {
+    let md = "|Item|\n|---|\n|First|\n|Second|"
+    assert !rt_looks_like_partial_table(md)
+}
+
+test "regions: partial table no table at all returns false" {
+    let md = "Just some text\nWith multiple lines"
+    assert !rt_looks_like_partial_table(md)
+}
+
+test "regions: partial table first data row with many empty cells is partial" {
+    let md = "|Government|No. of Seats|Aquino|Ramos|\n|---|---|---|---|\n|Position|||(1986-1992)|\n|Senate|24|8.3|16.7|"
+    assert rt_looks_like_partial_table(md)
+}
+
+test "regions: partial table first data row with one empty cell in 4col passes" {
+    let md = "|A|B|C|D|\n|---|---|---|---|\n|x|y||z|\n|p|q|r|s|"
+    assert !rt_looks_like_partial_table(md)
+}
+
+test "regions: partial table paragraph misread as two column table is partial" {
+    let md = "|Approval is needed from the|Acquisitions of|\n|---|---|\n|Treasurer if the acquisition|residential and|\n|constitutes a \"significant|agricultural|\n|action,\" including acquiring an|land by foreign|\n|interest in different types of|persons must be|\n|land where the monetary|reported to the|"
+    assert rt_looks_like_partial_table(md)
+}
+
+test "regions: partial table real multi word table is kept" {
+    let md = "|Country|Capital|Notes|\n|---|---|---|\n|United States|Washington DC|Federal capital|\n|United Kingdom|London|City of London is a separate|\n|France|Paris|Île-de-France region|\n|Germany|Berlin|Reunified 1990|\n|Spain|Madrid|Largest city in Spain|"
+    assert !rt_looks_like_partial_table(md)
+}
+
+test "regions: partial table numeric header accepted when layout assisted" {
+    let md = "|2024|Revenue|Growth|\n|---|---|---|\n|Q1|1.2M|5%|\n|Q2|1.4M|8%|"
+    assert rt_looks_like_partial_table(md)
+    assert !looks_like_partial_table_ex(md, true)
+}
+
+test "regions: partial table one empty header accepted when layout assisted" {
+    let md = "|Position||Senate|House|\n|---|---|---|---|\n|Chair|1|2|3|\n|Vice|4|5|6|"
+    assert rt_looks_like_partial_table(md)
+    assert !looks_like_partial_table_ex(md, true)
+}
+
+test "regions: partial table two empty headers still rejected when layout assisted" {
+    let md = "|A|||D|\n|---|---|---|---|\n|x|y|z|w|"
+    assert looks_like_partial_table_ex(md, true)
+}
+
+test "regions: partial table dense body with empty merged header passes when layout assisted" {
+    let md = "|Year||Unadjusted Basis|||\n|---|---|---|---|---|\n|1|.1667|$100,000|$16,670|$16,670|\n|2|.3333|$100,000|$33,330|$50,000|\n|3|.3333|$100,000|$33,330|$88,330|\n|4|.1667|$100,000|$16,670|$100,000|"
+    assert rt_looks_like_partial_table(md)
+    assert !looks_like_partial_table_ex(md, true)
+}
+
+test "regions: partial table sparse first row relaxed when layout assisted" {
+    let md = "|A|B|C|D|\n|---|---|---|---|\n|x||y|z|\n|p|q|r|s|"
+    assert !rt_looks_like_partial_table(md)
+    let md2 = "|A|B|C|D|\n|---|---|---|---|\n|||y|z|\n|p|q|r|s|"
+    assert rt_looks_like_partial_table(md2)
+    assert looks_like_partial_table_ex(md2, true)
+    let md3 = "|A|B|C|D|E|F|\n|---|---|---|---|---|---|\n|x|||y|z|w|\n|a|b|c|d|e|f|"
+    assert rt_looks_like_partial_table(md3)
+    assert !looks_like_partial_table_ex(md3, true)
+}
+
+test "regions: partial table sparse first row with header spacer passes when layout assisted" {
+    let md = "|Properties|Instruction||Training Datasets Alignment|\n|---|---|---|---|\n||Alpaca-GPT4 OpenOrca Synth. Math-Instruct||Orca DPO Pairs Ultrafeedback Cleaned|\n|Total # Samples|52K 2.91M 126K||12.9K 60.8K 126K|"
+    assert rt_looks_like_partial_table(md)
+    assert !looks_like_partial_table_ex(md, true)
+}
+
+test "regions: partial table sparse section row passes when layout assisted body is dense" {
+    let md = "|Properties|Conditions|Method|Typical values|Units|\n|---|---|---|---|---|\n|Rheology|||||\n|Melt Flow Rate|230 C/2.16 kg|ASTM D1238|3.0|g/10 min|\n|Tensile Stress at Yield|50 mm/min|ASTM D638|31|MPa|\n|Elongation at Yield|50 mm/min|ASTM D638|8|%|"
+    assert rt_looks_like_partial_table(md)
+    assert !looks_like_partial_table_ex(md, true)
+}
+
+test "regions: partial table paragraph still rejected when layout assisted" {
+    let md = "|Approval is needed from the|Acquisitions of|\n|---|---|\n|Treasurer if the acquisition|residential and|\n|constitutes a \"significant|agricultural|\n|action,\" including acquiring an|land by foreign|\n|interest in different types of|persons must be|\n|land where the monetary|reported to the|"
+    assert looks_like_partial_table_ex(md, true)
+}
+
+test "regions: partial table numbered rowspan hierarchy rejected when layout assisted" {
+    let md = "|Group|Task|Detail|Benefit|\n|---|---|---|---|\n|1. Group alpha|Task setup|Begin setup|Faster start|\n|2. Group beta|Storage setup|Provides tools||\n||Label workspace|Creates review sets|Lets teams review|\n||Model training|Builds model|Supports rollout|\n|3. Group gamma|Pipeline setup|Configures flow|Improves control|"
+    assert looks_like_partial_table_ex(md, true)
+}
+
+test "regions: partial table plain numbered table kept when layout assisted" {
+    let md = "|Step|Task|Detail|Benefit|\n|---|---|---|---|\n|1. Group alpha|Task setup|Begin setup|Faster start|\n|2. Group beta|Storage setup|Provides tools|Easier review|\n|3. Group gamma|Pipeline setup|Configures flow|Improves control|"
+    assert !looks_like_partial_table_ex(md, true)
+}
+
+test "regions: partial table duplicate headers still rejected when layout assisted" {
+    let md = "|Position|Administration|Administration|Notes|\n|---|---|---|---|\n|Senate|24|16|x|"
+    assert looks_like_partial_table_ex(md, true)
+}
+
+test "regions: partial table dense numeric table body is structurally trusted" {
+    let md = "|Year|3-Year|5-Year|7-Year|\n|---|---|---|---|\n|1|33.0%|20.00%|14.29%|\n|2|44.45%|32.00%|24.49%|\n|3|14.81%|19.20%|17.49%|\n|4|7.41%|11.52%|12.49%|"
+    assert markdown_table_body_is_dense(md)
+}
+
+test "regions: partial table sparse markdown fragment is not structurally trusted" {
+    let md = "|A|B|C|D|\n|---|---|---|---|\n|x||||\n|||y||\n||||z|"
+    assert !markdown_table_body_is_dense(md)
+}
+
+// ---------------------------------------------------------------------------
+// Reference unit tests: crop_px_bbox_is_plausible
+// ---------------------------------------------------------------------------
+
+test "regions: crop_px_bbox_is_plausible bounds" {
+    let crop: [f32; 4] = [10.0, 20.0, 110.0, 220.0]
+    assert crop_px_bbox_is_plausible([0.0, 0.0, 100.0, 200.0], crop, 72.0)
+    assert crop_px_bbox_is_plausible([0.0, 0.0, 200.0, 400.0], crop, 144.0)
+    assert !crop_px_bbox_is_plausible([-2.0, 0.0, 50.0, 100.0], crop, 72.0)
+    assert !crop_px_bbox_is_plausible([0.0, -2.0, 50.0, 100.0], crop, 72.0)
+    assert !crop_px_bbox_is_plausible([0.0, 0.0, 102.0, 200.0], crop, 72.0)
+    assert !crop_px_bbox_is_plausible([0.0, 0.0, 100.0, 202.0], crop, 72.0)
+    assert crop_px_bbox_is_plausible([-1.0, -1.0, 101.0, 201.0], crop, 72.0)
+    assert crop_px_bbox_is_plausible([0.0, 0.0, 100.0, 200.0], crop, 0.0)
+    assert crop_px_bbox_is_plausible([0.0, 0.0, 100.0, 200.0], crop, -144.0)
+    assert !crop_px_bbox_is_plausible([0.0, 0.0, 102.0, 200.0], crop, -144.0)
+}
+
+// ---------------------------------------------------------------------------
+// Reference fixture tests: vector grid detection
+// ---------------------------------------------------------------------------
+
+test "regions: forecast_table_chart.pdf rect detector finds six columns" {
+    provide { std.sys.SystemFs } {
+        let buf: Vec<u8> = std.sys.Fs.read("fixtures/forecast_table_chart.pdf")?
+        let d = load_pdf_mem(buf)?
+        let page = d.pages[0]
+        let page_data = extract_region_page(mut d, page, 1u32, false, false, 600u16)?
+        let (rect_tables, _) = detect_tables_from_rects(page_data.items, page_data.rects, 1u32)
+        assert rect_tables.len() == 1u64
+        assert rect_tables[0].columns.len() == 6u64
+        assert rect_tables[0].rows.len() >= 14u64 && rect_tables[0].rows.len() <= 17u64
+    }
+}
+
+test "regions: wireless_two_col_no_rects.pdf rejects vector grid" {
+    provide { std.sys.SystemFs } {
+        let buf: Vec<u8> = std.sys.Fs.read("fixtures/wireless_two_col_no_rects.pdf")?
+        let crops: [[f32; 4]; 3] = [
+            [49.32, 52.92, 558.72, 214.2],
+            [49.32, 288.72, 556.56, 378.0],
+            [51.48, 478.44, 558.36, 567.36],
+        ]
+        for ci in 0..3u64 {
+            let detected = detect_vector_grid_in_region_mem(buf.clone(), 0u32, crops[ci], 200.0)?
+            assert detected is .None
+        }
+    }
+}
+
+test "regions: wireless_dense_no_rects.pdf rejects vector grid" {
+    provide { std.sys.SystemFs } {
+        let buf: Vec<u8> = std.sys.Fs.read("fixtures/wireless_dense_no_rects.pdf")?
+        let crops: [[f32; 4]; 2] = [
+            [72.36, 177.48, 243.72, 333.36],
+            [72.0, 390.24, 286.92, 417.6],
+        ]
+        for ci in 0..2u64 {
+            let detected = detect_vector_grid_in_region_mem(buf.clone(), 0u32, crops[ci], 200.0)?
+            assert detected is .None
+        }
+    }
+}
+
+test "regions: multiline_indent_cell_rect_grid.pdf detects vector grid" {
+    provide { std.sys.SystemFs } {
+        let buf: Vec<u8> = std.sys.Fs.read("fixtures/multiline_indent_cell_rect_grid.pdf")?
+        let detected_opt = detect_vector_grid_in_region_mem(buf, 29u32, [0.0, 0.0, 612.0, 792.0], 200.0)?
+        let .Some(detected) = detected_opt else { assert false; return }
+        let rows: u64 = 0
+        for ti in 0..detected.structure_tokens.len() {
+            if detected.structure_tokens[ti] == "<tr>" { rows += 1 }
+        }
+        assert rows >= 3u64
+        assert detected.cell_bboxes.len() % rows == 0u64
+        assert detected.cell_bboxes.len() / rows == 5u64
+        assert detected.cell_bboxes.len() > 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reference unit tests: text cluster column undercount
+// ---------------------------------------------------------------------------
+
+priv fn rt_cluster_item(x: f32, y: f32, text: str) -> TextItem {
+    rt_item(text, x, y, 5.0, 10.0, 1u32)
+}
+
+priv fn rt_four_column_grid() -> Vec<TextItem> {
+    let xs: [f32; 4] = [60.0, 145.0, 330.0, 430.0]
+    let items: Vec<TextItem> = []
+    for row in 0..22u64 {
+        let y = 700.0 - row.to_f32() * 20.0
+        for xi in 0..4u64 {
+            items.push(rt_cluster_item(xs[xi], y, "x"))
+        }
+    }
+    items
+}
+
+priv fn rt_cluster_shape(cols: u64) -> MarkdownTableShape {
+    MarkdownTableShape { rows: 22u64, cols, raw_cols: cols }
+}
+
+test "regions: text cluster narrow undercount 2col markdown 4col geometry fires" {
+    let items = rt_four_column_grid()
+    assert text_cluster_column_undercount(items, rt_cluster_shape(2u64))
+}
+
+test "regions: text cluster matching geometry does not fire" {
+    let items = rt_four_column_grid()
+    assert !text_cluster_column_undercount(items, rt_cluster_shape(4u64))
+}
+
+test "regions: text cluster single column skipped" {
+    let items = rt_four_column_grid()
+    assert !text_cluster_column_undercount(items, rt_cluster_shape(1u64))
+}
+
+test "regions: text cluster insufficient items skipped" {
+    let items: Vec<TextItem> = []
+    items.push(rt_cluster_item(60.0, 700.0, "x"))
+    items.push(rt_cluster_item(145.0, 700.0, "x"))
+    items.push(rt_cluster_item(330.0, 700.0, "x"))
+    assert !text_cluster_column_undercount(items, rt_cluster_shape(2u64))
+}
+
+test "regions: text cluster outlier singletons filtered out" {
+    let items: Vec<TextItem> = []
+    for row in 0..22u64 {
+        let y = 700.0 - row.to_f32() * 20.0
+        items.push(rt_cluster_item(60.0, y, "x"))
+        items.push(rt_cluster_item(330.0, y, "x"))
+    }
+    items.push(rt_cluster_item(145.0, 100.0, "footnote"))
+    items.push(rt_cluster_item(430.0, 50.0, "page#"))
+    assert !text_cluster_column_undercount(items, rt_cluster_shape(2u64))
+}
+
+test "regions: text cluster wide table path still fires" {
+    let items: Vec<TextItem> = []
+    for row in 0..22u64 {
+        let y = 700.0 - row.to_f32() * 20.0
+        for xi in 0..12u64 {
+            let x = 50.0 + xi.to_f32() * 40.0
+            items.push(rt_cluster_item(x, y, "x"))
+        }
+    }
+    assert text_cluster_column_undercount(items, rt_cluster_shape(8u64))
+}
+
+// ---------------------------------------------------------------------------
+// PositionOptions and bold_from_weight
+// ---------------------------------------------------------------------------
+
+test "regions: PositionOptions defaults and builders" {
+    let o = PositionOptions.new()
+    assert o.frame is .Sheet
+    assert !o.bold_from_weight
+    assert o.bold_weight_threshold == 600u16
+    let o2 = o.frame(.Display).bold_from_weight(true).bold_weight_threshold(700u16)
+    assert o2.frame is .Display
+    assert o2.bold_from_weight
+    assert o2.bold_weight_threshold == 700u16
+    let d = PositionOptions.default()
+    assert d.frame is .Sheet
+    assert !d.bold_from_weight
+    assert d.bold_weight_threshold == 600u16
+}
+
+test "regions: bold_from_weight separates weighted run and credits WeightClass" {
+    let buf = rt_weighted_fonts_pdf()
+    let d1 = load_pdf_mem(buf.clone())?
+    let plain = extract_region_page(mut d1, d1.pages[0], 1u32, false, false, 600u16)?
+    assert plain.items.len() == 1u64
+    assert plain.items[0].text == "Label: body text"
+    assert !plain.items[0].is_bold
+
+    let d2 = load_pdf_mem(buf.clone())?
+    let weighted = extract_region_page(mut d2, d2.pages[0], 1u32, false, true, 600u16)?
+    assert weighted.items.len() == 2u64
+    assert weighted.items[0].text == "Label: "
+    assert weighted.items[0].is_bold
+    assert weighted.items[0].bold_source is .Some(.WeightClass)
+    assert weighted.items[1].text == "body text"
+    assert !weighted.items[1].is_bold
+    assert weighted.items[1].bold_source is .None
+
+    let d3 = load_pdf_mem(buf.clone())?
+    let high = extract_region_page(mut d3, d3.pages[0], 1u32, false, true, 800u16)?
+    assert high.items.len() == 1u64
+
+    let d4 = load_pdf_mem(buf.clone())?
+    let mid = extract_region_page(mut d4, d4.pages[0], 1u32, false, true, 500u16)?
+    assert mid.items.len() == 2u64
+
+    let d5 = load_pdf_mem(buf)?
+    let clamped_high = extract_region_page(mut d5, d5.pages[0], 1u32, false, true, 1000u16)?
+    assert clamped_high.items.len() == 1u64
+}
+
