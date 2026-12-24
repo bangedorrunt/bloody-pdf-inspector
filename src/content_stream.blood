@@ -1385,6 +1385,8 @@ pub fn extract_page(
     let fill_rects: Vec<PdfRect> = []
     let clip_rects: Vec<PdfRect> = []
     interpret_ops(mut d, ops, fonts, xobjects, page.inh_resources, page_num, include_invisible, 0, mut st, mut items, mut rects, mut lines, mut cmap_stats, mut votes, mut fill_rects, mut clip_rects)
+    let underline_rects: Vec<PdfRect> = rects.clone()
+    for r in fill_rects { underline_rects.push(r) }
     if rects.len() == 0 {
         dedup_rects(mut clip_rects)
         let prefer_fills = fill_rects.len() > 0 && fill_rects.len() >= clip_rects.len() * 3
@@ -1420,7 +1422,17 @@ pub fn extract_page(
     let items = kept_items
     let item_clips = kept_clips
     let (items, rects, lines, rotation) = correct_rotated_page(move items, move rects, move lines, RotationVotes { horizontal: st.rot_horizontal, ccw: st.rot_ccw, cw: st.rot_cw })
-    mark_underlined_items(mut items, rects.clone(), lines.clone(), page_num)
+    let underline_rects_rot: Vec<PdfRect> = []
+    for i in 0..underline_rects.len() {
+        let r = underline_rects[i]
+        if rotation is .Upright {
+            underline_rects_rot.push(r)
+        } else {
+            let (nx, ny, nw, nh) = rotation.rotate_box(r.x, r.y, r.width, r.height)
+            underline_rects_rot.push(PdfRect { x: nx, y: ny, width: nw, height: nh, page: r.page })
+        }
+    }
+    mark_underlined_items(mut items, underline_rects_rot, lines.clone(), page_num)
     PageExtraction { items, rects, lines, cmap_stats, visual_rtl, rotation, clips: item_clips }
 }
 
@@ -1893,7 +1905,8 @@ priv fn interpret_ops(
                     let l = st.pending_lines[i]
                     let p0 = transform_point(l.0, l.1, st.ctm)
                     let p1 = transform_point(l.2, l.3, st.ctm)
-                    lines.push(PdfLine { x1: p0.0, y1: p0.1, x2: p1.0, y2: p1.1, stroke_width: st.line_width, page: page_num })
+                    let sw = transformed_stroke_width(st.line_width, st.ctm, l.0, l.1, l.2, l.3)
+                    lines.push(PdfLine { x1: p0.0, y1: p0.1, x2: p1.0, y2: p1.1, stroke_width: sw, page: page_num })
                 }
                 st.pending_lines.clear()
                 st.pending_subpaths.clear()
@@ -1931,7 +1944,8 @@ priv fn interpret_ops(
                     let l = st.pending_lines[i]
                     let p0 = transform_point(l.0, l.1, st.ctm)
                     let p1 = transform_point(l.2, l.3, st.ctm)
-                    lines.push(PdfLine { x1: p0.0, y1: p0.1, x2: p1.0, y2: p1.1, stroke_width: st.line_width, page: page_num })
+                    let sw = transformed_stroke_width(st.line_width, st.ctm, l.0, l.1, l.2, l.3)
+                    lines.push(PdfLine { x1: p0.0, y1: p0.1, x2: p1.0, y2: p1.1, stroke_width: sw, page: page_num })
                 }
                 st.pending_lines.clear()
                 st.pending_subpaths.clear()
@@ -2010,6 +2024,19 @@ priv fn interpret_ops(
             _ => {},
         }
     }
+}
+
+priv fn transformed_stroke_width(line_width: f32, ctm: [f32], x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    let user_width = std.f32.abs(line_width)
+    let dx = x2 - x1
+    let dy = y2 - y1
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    if len <= 1.0e-7 { return user_width }
+    let nx = -dy / len
+    let ny = dx / len
+    let ndx = nx * ctm[0] + ny * ctm[2]
+    let ndy = nx * ctm[1] + ny * ctm[3]
+    user_width * std.f32.sqrt(ndx * ndx + ndy * ndy)
 }
 
 priv fn transform_point(x: f32, y: f32, ctm: [f32; 6]) -> (f32, f32) {
