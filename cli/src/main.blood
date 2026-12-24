@@ -9,7 +9,15 @@ priv fn err(s: str) needs { std.sys.Stdio } {
 }
 
 priv fn usage() -> str {
-    "usage: pdf_inspector <command> [options] <file>\n\ncommands:\n  pdf2md <file> [--raw] [--json] [--detect-only]   convert a PDF to Markdown\n  detect <file> [--json]                            classify a PDF and report OCR routing\n\noptions:\n  --version, -V   print version\n  --help, -h      print this help\n"
+    "usage: pdf_inspector <command> [options] <file>\n\ncommands:\n  pdf2md <file> [output_file] [options]   convert a PDF to Markdown\n  detect <file> [--json] [--analyze]       classify a PDF and report OCR routing\n  dump_ops <file> [page] [search]          dump content-stream operators\n\noptions:\n  --version, -V   print version\n  --help, -h      print this help\n"
+}
+
+priv fn pdf2md_usage() -> str {
+    "Usage: pdf_inspector pdf2md <pdf_file> [output_file]\n       pdf_inspector pdf2md --json <pdf_file>\n       pdf_inspector pdf2md --items-json <pdf_file>\n       pdf_inspector pdf2md --raw <pdf_file>\n\nConverts PDF to Markdown with smart type detection.\nReturns early if PDF is scanned (OCR needed).\n\nOptions may appear before or after the PDF path.\n\nOptions:\n  --json              Output result as JSON\n  --items-json        Output positioned TextItem JSON\n  --raw               Output only markdown (no headers)\n  --compact           Collapse token-heavy source formatting such as dot leaders\n  --pages             Insert page break markers (<!-- Page N -->)\n  --select-pages N    Only process specified pages (e.g. 1,3,5-10)\n  --password PW       Password for an encrypted PDF\n  --detect-only       Only detect PDF type (no extraction)\n  --analyze           Detect + extract + layout analysis (no markdown)\n  --ocr MODE          OCR mode: off, auto, or force (requires feature `ocr`)\n  --ocr-dpi N         OCR render resolution (default: 150)\n  --ocr-min-confidence N  Drop OCR spans below N (default: 0)\n  --ocr-hosted-threshold N  Recommend hosted parsing below N (default: 0.5)\n  --ocr-model-dir DIR Use a package-managed local model directory\n  --ocr-offline       Never download missing OCR models\n"
+}
+
+priv fn detect_usage() -> str {
+    "Usage: pdf_inspector detect <pdf_file> [--json] [--analyze]\n       pdf_inspector detect --json <pdf_file>\n\nOptions may appear before or after the PDF path.\n\nOptions:\n  --json       Output result as JSON\n  --analyze    Also run layout analysis (tables, columns)\n"
 }
 
 priv fn type_name(t: PdfType) -> str {
@@ -21,6 +29,15 @@ priv fn type_name(t: PdfType) -> str {
     }
 }
 
+priv fn type_debug(t: PdfType) -> str {
+    match t {
+        .TextBased => "TextBased",
+        .Scanned => "Scanned",
+        .ImageBased => "ImageBased",
+        .Mixed => "Mixed",
+    }
+}
+
 priv fn json_escape(s: str) -> str {
     let out = ""
     for c in s.chars() {
@@ -29,6 +46,8 @@ priv fn json_escape(s: str) -> str {
         else if c == 10u32 { out.push("\\n") }
         else if c == 13u32 { out.push("\\r") }
         else if c == 9u32 { out.push("\\t") }
+        else if c == 8u32 { out.push("\\b") }
+        else if c == 12u32 { out.push("\\f") }
         else if c < 0x20u32 {
             out.push("\\u00")
             let hi = (c >> 4u32) & 15u32
@@ -85,6 +104,218 @@ priv fn json_reasons(v: Vec<PageOcrReasons>) -> str {
     out
 }
 
+priv fn json_cmap_gaps(gaps: Vec<FontCMapGaps>) -> str {
+    let out = "["
+    for i in 0..gaps.len() {
+        let g = gaps[i]
+        if i > 0 { out.push(",") }
+        out.push("{\"font\":\"")
+        out.push(json_escape(g.font))
+        out.push("\",\"codes\":")
+        std.text.push_u64(mut out, g.codes.to_u64())
+        out.push(",\"interpolated\":")
+        std.text.push_u64(mut out, g.interpolated.to_u64())
+        out.push(",\"unmapped\":")
+        std.text.push_u64(mut out, g.unmapped.to_u64())
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn json_doc_info(r: PdfProcessResult) -> str {
+    let s = "\"title\":"
+    s.push(json_opt(r.title))
+    s.push(",\"author\":")
+    s.push(json_opt(r.author))
+    s.push(",\"subject\":")
+    s.push(json_opt(r.subject))
+    s.push(",\"keywords\":")
+    s.push(json_opt(r.keywords))
+    s.push(",\"creator\":")
+    s.push(json_opt(r.creator))
+    s.push(",\"producer\":")
+    s.push(json_opt(r.producer))
+    s.push(",\"creation_date\":")
+    s.push(json_opt(r.creation_date))
+    s.push(",\"mod_date\":")
+    s.push(json_opt(r.mod_date))
+    s
+}
+
+priv fn json_doc_info_result(r: PdfTypeResult) -> str {
+    let s = "\"title\":"
+    s.push(json_opt(r.title))
+    s.push(",\"author\":")
+    s.push(json_opt(r.author))
+    s.push(",\"subject\":")
+    s.push(json_opt(r.subject))
+    s.push(",\"keywords\":")
+    s.push(json_opt(r.keywords))
+    s.push(",\"creator\":")
+    s.push(json_opt(r.creator))
+    s.push(",\"producer\":")
+    s.push(json_opt(r.producer))
+    s.push(",\"creation_date\":")
+    s.push(json_opt(r.creation_date))
+    s.push(",\"mod_date\":")
+    s.push(json_opt(r.mod_date))
+    s
+}
+
+priv fn fmt_f32_2(v: f32) -> str {
+    let x = v
+    if !std.f32.is_finite(x) { return "0.00" }
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    let scaled = std.f32.round(ax * 100.0).to_i64()
+    let whole = scaled / 100i64
+    let frac = scaled % 100i64
+    let s = ""
+    if neg { s.push("-") }
+    std.text.push_i64(mut s, whole)
+    s.push(".")
+    if frac < 10i64 { s.push("0") }
+    std.text.push_i64(mut s, frac)
+    s
+}
+
+priv fn fmt_f32_0(v: f32) -> str {
+    let x = v
+    if !std.f32.is_finite(x) { return "0" }
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    let scaled = std.f32.round(ax).to_i64()
+    let s = ""
+    if neg { s.push("-") }
+    std.text.push_i64(mut s, scaled)
+    s
+}
+
+priv fn json_color(c: Option<[u8; 3]>) -> str {
+    match c {
+        .Some(v) => "[${v[0]},${v[1]},${v[2]}]",
+        .None => "null",
+    }
+}
+
+priv fn item_type_label(t: ItemType) -> str {
+    match t {
+        .Text => "text",
+        .Image => "image",
+        .Link { .. } => "link",
+        .FormField => "form_field",
+    }
+}
+
+priv fn json_bold_source(b: Option<BoldSource>) -> str {
+    match b {
+        .Some(s) => "\"${s.as_str()}\"",
+        .None => "null",
+    }
+}
+
+priv fn json_opt_u16(v: Option<u16>) -> str {
+    match v {
+        .Some(x) => "${x}",
+        .None => "null",
+    }
+}
+
+priv fn json_opt_bool(v: Option<bool>) -> str {
+    match v {
+        .Some(x) => if x { "true" } else { "false" },
+        .None => "null",
+    }
+}
+
+priv fn json_opt_u8(v: Option<u8>) -> str {
+    match v {
+        .Some(x) => "${x}",
+        .None => "null",
+    }
+}
+
+priv fn json_opt_i64(v: Option<i64>) -> str {
+    match v {
+        .Some(x) => "${x}",
+        .None => "null",
+    }
+}
+
+priv fn format_items_json(items: Vec<TextItem>) -> str {
+    let underlined: u64 = 0
+    for i in 0..items.len() { if items[i].is_underline { underlined += 1 } }
+    let s = "{\"total_items\":"
+    std.text.push_u64(mut s, items.len())
+    s.push(",\"underlined_count\":")
+    std.text.push_u64(mut s, underlined)
+    s.push(",\"items\":[")
+    for i in 0..items.len() {
+        let it = items[i]
+        if i > 0 { s.push(",") }
+        s.push("{\"text\":\"")
+        s.push(json_escape(it.text))
+        s.push("\",\"page\":")
+        std.text.push_u64(mut s, it.page.to_u64())
+        s.push(",\"x\":")
+        s.push(fmt_f32_2(it.x))
+        s.push(",\"y\":")
+        s.push(fmt_f32_2(it.y))
+        s.push(",\"width\":")
+        s.push(fmt_f32_2(it.width))
+        s.push(",\"height\":")
+        s.push(fmt_f32_2(it.height))
+        s.push(",\"rotation\":")
+        s.push(fmt_f32_2(it.rotation))
+        s.push(",\"advance_known\":")
+        s.push(if it.advance_known { "true" } else { "false" })
+        s.push(",\"font\":\"")
+        s.push(json_escape(it.font))
+        s.push("\",\"font_tag\":\"")
+        s.push(json_escape(it.font_tag))
+        s.push("\",\"font_size\":")
+        s.push(fmt_f32_2(it.font_size))
+        s.push(",\"is_bold\":")
+        s.push(if it.is_bold { "true" } else { "false" })
+        s.push(",\"is_italic\":")
+        s.push(if it.is_italic { "true" } else { "false" })
+        s.push(",\"font_weight\":")
+        s.push(json_opt_u16(it.font_weight))
+        s.push(",\"bold_source\":")
+        s.push(json_bold_source(it.bold_source))
+        s.push(",\"fixed_pitch\":")
+        s.push(json_opt_bool(it.fixed_pitch))
+        s.push(",\"fill_color\":")
+        s.push(json_color(it.fill_color))
+        s.push(",\"stroke_color\":")
+        s.push(json_color(it.stroke_color))
+        s.push(",\"render_mode\":")
+        s.push(json_opt_u8(it.render_mode))
+        s.push(",\"is_underline\":")
+        s.push(if it.is_underline { "true" } else { "false" })
+        s.push(",\"is_strikeout\":")
+        s.push(if it.is_strikeout { "true" } else { "false" })
+        s.push(",\"baseline_shift\":")
+        s.push(fmt_f32_2(it.baseline_shift))
+        s.push(",\"item_type\":\"")
+        s.push(item_type_label(it.item_type))
+        s.push("\",\"mcid\":")
+        s.push(json_opt_i64(it.mcid))
+        match it.item_type {
+            .Link { url } => {
+                s.push(",\"url\":\"")
+                s.push(json_escape(url))
+                s.push("\"")
+            },
+            _ => {},
+        }
+        s.push("}")
+    }
+    s.push("]}")
+    s
+}
+
 priv fn read_input(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
     let res: Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(path)?) } catch { e => .Err(e) }
     match res {
@@ -93,152 +324,635 @@ priv fn read_input(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
     }
 }
 
-priv fn cmd_pdf2md(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let path: Option<str> = .None
-    let json = false
-    let detect_only = false
-    for i in 0..args.len() {
-        let a = args[i]
-        if a == "--json" { json = true }
-        else if a == "--raw" { }
-        else if a == "--detect-only" { detect_only = true }
-        else if a == "--help" || a == "-h" { out(usage()); return 0u8 }
-        else if a.starts_with("-") {
-            err("unknown option: ${a}\n")
-            return 2u8
-        } else {
-            if path is .Some(_) {
-                err("unexpected argument: ${a}\n")
-                return 2u8
+priv fn parse_page_spec(spec: str) -> Result<Vec<u32>, str> {
+    let pages: Vec<u32> = []
+    let parts = spec.split(",")
+    for pi in 0..parts.len() {
+        let part = parts[pi].trim()
+        if part.len() == 0 { return .Err("invalid page number: ") }
+        let dash: Option<u64> = try { .Some(part.find("-")?) } catch { std.NotFound { .. } => .None }
+        if dash is .Some(di) {
+            let a = part[0..di].trim()
+            let b = part[(di + 1u64)..].trim()
+            let start = std.num.parse_u64(a) catch { std.Malformed { .. } => return .Err("invalid page number: ${a}"), std.Overflow { .. } => return .Err("invalid page number: ${a}") }
+            let end = std.num.parse_u64(b) catch { std.Malformed { .. } => return .Err("invalid page number: ${b}"), std.Overflow { .. } => return .Err("invalid page number: ${b}") }
+            if start == 0u64 || end == 0u64 { return .Err("page numbers are 1-indexed") }
+            if start > end { return .Err("invalid range: ${a}-${b}") }
+            let p = start
+            while p <= end {
+                let v = p.to_u32()
+                let dup = false
+                for k in 0..pages.len() { if pages[k] == v { dup = true; break } }
+                if !dup { pages.push(v) }
+                p += 1u64
             }
-            path = .Some(a.clone())
+        } else {
+            let p = std.num.parse_u64(part) catch { std.Malformed { .. } => return .Err("invalid page number: ${part}"), std.Overflow { .. } => return .Err("invalid page number: ${part}") }
+            if p == 0u64 { return .Err("page numbers are 1-indexed") }
+            let v = p.to_u32()
+            let dup = false
+            for k in 0..pages.len() { if pages[k] == v { dup = true; break } }
+            if !dup { pages.push(v) }
         }
     }
-    let .Some(p) = path else {
-        err("missing PDF file\n")
-        return 2u8
+    .Ok(pages)
+}
+
+priv fn argument_value(args: Vec<str>, name: str) -> Result<Option<str>, str> {
+    for i in 0..args.len() {
+        if args[i] == name {
+            if i + 1 < args.len() { return .Ok(.Some(args[i + 1].clone())) }
+            return .Err("${name} requires a value")
+        }
     }
-    let bytes = match read_input(p) {
-        .Ok(b) => b,
-        .Err(m) => { err("${m}\n"); return 1u8 },
+    .Ok(.None)
+}
+
+priv fn is_value_option(a: str) -> bool {
+    a == "--select-pages" || a == "--password" || a == "--ocr" || a == "--ocr-dpi"
+        || a == "--ocr-min-confidence" || a == "--ocr-hosted-threshold" || a == "--ocr-model-dir"
+}
+
+priv fn positional_args(args: Vec<str>) -> Result<Vec<str>, ()> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let positional = false
+    while i < args.len() {
+        let a = args[i]
+        if positional {
+            out.push(a.clone())
+            i += 1
+            continue
+        }
+        if a == "--" {
+            positional = true
+            i += 1
+            continue
+        }
+        if a == "--help" || a == "-h" { return .Err(()) }
+        if a.starts_with("-") && a != "-" {
+            if is_value_option(a) && i + 1 < args.len() { i += 1 }
+            i += 1
+            continue
+        }
+        out.push(a.clone())
+        i += 1
     }
-    let opts = if detect_only { PdfOptions.detect_only() } else { PdfOptions.new() }
-    let res = process_pdf_mem_with_options(bytes, opts)
-    match res {
-        .Err(e) => { err("${e.message()}\n"); 1u8 },
+    if out.len() == 0 || out.len() > 2 { return .Err(()) }
+    .Ok(out)
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for i in 0..args.len() { if args[i] == flag { return true } }
+    false
+}
+
+priv fn exit_ocr_error(message: str, json_output: bool) -> u8 needs { std.sys.Stdio } {
+    if json_output {
+        out("{\"schema_version\":1,\"error\":\"${json_escape(message)}\"}\n")
+    } else {
+        err("Error: ${message}\n")
+    }
+    1u8
+}
+
+priv fn print_layout_info(layout: LayoutComplexity) needs { std.sys.Stdio } {
+    if layout.is_complex {
+        err("Layout: COMPLEX\n")
+        if layout.pages_with_tables.len() > 0 {
+            err("  Pages with tables: ${json_u32_list(layout.pages_with_tables)}\n")
+        }
+        if layout.pages_with_columns.len() > 0 {
+            err("  Pages with columns: ${json_u32_list(layout.pages_with_columns)}\n")
+        }
+    } else {
+        err("Layout: simple\n")
+    }
+}
+
+priv fn cmd_pdf2md(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let positionals = match positional_args(args.clone()) {
+        .Ok(p) => p,
+        .Err(_) => { err(pdf2md_usage()); return 1u8 },
+    }
+    let pdf_path = positionals[0].clone()
+    let output_file: Option<str> = if positionals.len() > 1 { .Some(positionals[1].clone()) } else { .None }
+    let json_output = has_flag(args.clone(), "--json")
+    let items_json_output = has_flag(args.clone(), "--items-json")
+    let raw_output = has_flag(args.clone(), "--raw")
+    let compact_output = has_flag(args.clone(), "--compact")
+    let page_numbers = has_flag(args.clone(), "--pages")
+    let detect_only = has_flag(args.clone(), "--detect-only")
+    let analyze = has_flag(args.clone(), "--analyze")
+
+    let ocr_mode_argument = match argument_value(args.clone(), "--ocr") {
+        .Ok(v) => v,
+        .Err(e) => { err("Error: ${e}\n"); return 1u8 },
+    }
+    let password = match argument_value(args.clone(), "--password") {
+        .Ok(v) => v,
+        .Err(e) => { err("Error: ${e}\n"); return 1u8 },
+    }
+    let page_filter: Option<Vec<u32>> = match argument_value(args.clone(), "--select-pages") {
+        .Ok(v) => match v {
+            .Some(spec) => match parse_page_spec(spec) {
+                .Ok(p) => .Some(p),
+                .Err(e) => { err("Error: invalid --select-pages value: ${e}\n"); return 1u8 },
+            },
+            .None => .None,
+        },
+        .Err(_) => { err("Error: --select-pages requires a value (e.g. 1,3,5-10)\n"); return 1u8 },
+    }
+
+    let has_ocr_only_option = has_flag(args.clone(), "--ocr-dpi") || has_flag(args.clone(), "--ocr-min-confidence")
+        || has_flag(args.clone(), "--ocr-hosted-threshold") || has_flag(args.clone(), "--ocr-model-dir")
+        || has_flag(args.clone(), "--ocr-offline")
+    if ocr_mode_argument is .None && has_ocr_only_option {
+        return exit_ocr_error("OCR options require --ocr off, --ocr auto, or --ocr force", json_output)
+    }
+    if ocr_mode_argument is .Some(_) {
+        if items_json_output || detect_only || analyze {
+            return exit_ocr_error("--ocr cannot be combined with --items-json, --detect-only, or --analyze", json_output)
+        }
+        return exit_ocr_error("this pdf2md build does not include OCR; rebuild with --features ocr", json_output)
+    }
+
+    if items_json_output {
+        match extract_text_with_positions_pages_with_password(pdf_path, page_filter, password) {
+            .Ok(items) => { out("${format_items_json(items)}\n"); return 0u8 },
+            .Err(e) => { out("{\"error\":\"${json_escape(e.message())}\"}\n"); return 1u8 },
+        }
+    }
+
+    let process_mode = if detect_only { ProcessMode.DetectOnly } else if analyze { ProcessMode.Analyze } else { ProcessMode.Full }
+    let options = PdfOptions.new().mode(process_mode)
+    if compact_output { options.markdown.profile = .Compact }
+    options.markdown.include_page_numbers = page_numbers
+    if page_filter is .Some(p) { options.page_filter = .Some(p) }
+    options.password = password
+
+    match process_pdf_with_options(pdf_path, options) {
+        .Err(e) => {
+            if json_output {
+                out("{\"error\":\"${json_escape(e.message())}\"}\n")
+            } else {
+                err("Error: ${e.message()}\n")
+            }
+            1u8
+        },
         .Ok(r) => {
-            if json {
+            if detect_only || analyze {
+                if json_output {
+                    let s = "{\"pdf_type\":\""
+                    s.push(type_name(r.pdf_type))
+                    s.push("\",\"page_count\":")
+                    std.text.push_u64(mut s, r.page_count.to_u64())
+                    s.push(",\"processing_time_ms\":")
+                    std.text.push_u64(mut s, r.processing_time_ms)
+                    s.push(",\"pages_needing_ocr\":")
+                    s.push(json_u32_list(r.pages_needing_ocr))
+                    s.push(",\"ocr_reasons_by_page\":")
+                    s.push(json_reasons(r.ocr_reasons_by_page))
+                    s.push(",\"is_complex\":")
+                    s.push(if r.layout.is_complex { "true" } else { "false" })
+                    s.push(",\"pages_with_tables\":")
+                    s.push(json_u32_list(r.layout.pages_with_tables))
+                    s.push(",\"pages_with_columns\":")
+                    s.push(json_u32_list(r.layout.pages_with_columns))
+                    s.push(",\"has_encoding_issues\":")
+                    s.push(if r.has_encoding_issues { "true" } else { "false" })
+                    s.push(",\"cmap_gaps\":")
+                    s.push(json_cmap_gaps(r.cmap_gaps))
+                    s.push(",")
+                    s.push(json_doc_info(r))
+                    s.push("}\n")
+                    out(s)
+                } else {
+                    err("Type: ${type_name(r.pdf_type)}\n")
+                    err("Pages: ${r.page_count}\n")
+                    err("Processing time: ${r.processing_time_ms}ms\n")
+                    if r.pages_needing_ocr.len() > 0 {
+                        err("Pages needing OCR: ${json_u32_list(r.pages_needing_ocr)}\n")
+                    }
+                    if analyze { print_layout_info(r.layout) }
+                }
+                return 0u8
+            }
+            if json_output {
+                let md_text = match r.markdown {
+                    .Some(m) => m,
+                    .None => "",
+                }
                 let s = "{\"pdf_type\":\""
                 s.push(type_name(r.pdf_type))
                 s.push("\",\"page_count\":")
                 std.text.push_u64(mut s, r.page_count.to_u64())
-                s.push(",\"confidence\":")
-                s.push("${r.confidence}")
+                s.push(",\"has_text\":")
+                s.push(if r.markdown is .Some(_) { "true" } else { "false" })
+                s.push(",\"processing_time_ms\":")
+                std.text.push_u64(mut s, r.processing_time_ms)
+                s.push(",\"markdown_length\":")
+                std.text.push_u64(mut s, md_text.len())
                 s.push(",\"pages_needing_ocr\":")
                 s.push(json_u32_list(r.pages_needing_ocr))
                 s.push(",\"ocr_reasons_by_page\":")
                 s.push(json_reasons(r.ocr_reasons_by_page))
+                s.push(",\"is_complex\":")
+                s.push(if r.layout.is_complex { "true" } else { "false" })
+                s.push(",\"pages_with_tables\":")
+                s.push(json_u32_list(r.layout.pages_with_tables))
+                s.push(",\"pages_with_columns\":")
+                s.push(json_u32_list(r.layout.pages_with_columns))
                 s.push(",\"has_encoding_issues\":")
                 s.push(if r.has_encoding_issues { "true" } else { "false" })
-                s.push(",\"title\":")
-                s.push(json_opt(r.title))
-                s.push(",\"author\":")
-                s.push(json_opt(r.author))
-                s.push(",\"subject\":")
-                s.push(json_opt(r.subject))
-                s.push(",\"keywords\":")
-                s.push(json_opt(r.keywords))
-                s.push(",\"creator\":")
-                s.push(json_opt(r.creator))
-                s.push(",\"producer\":")
-                s.push(json_opt(r.producer))
-                s.push(",\"creation_date\":")
-                s.push(json_opt(r.creation_date))
-                s.push(",\"mod_date\":")
-                s.push(json_opt(r.mod_date))
-                s.push(",\"markdown\":")
-                s.push(json_opt(r.markdown))
-                s.push("}\n")
+                s.push(",\"cmap_gaps\":")
+                s.push(json_cmap_gaps(r.cmap_gaps))
+                s.push(",")
+                s.push(json_doc_info(r))
+                s.push(",\"markdown\":\"")
+                s.push(json_escape(md_text))
+                s.push("\"}\n")
                 out(s)
+                return 0u8
+            }
+            if raw_output {
+                match r.pdf_type {
+                    .TextBased | .Mixed => {
+                        if r.markdown is .Some(m) { out(m) }
+                        0u8
+                    },
+                    .Scanned | .ImageBased => {
+                        err("Error: PDF requires OCR (type: ${type_debug(r.pdf_type)})\n")
+                        2u8
+                    },
+                }
             } else {
-                match r.markdown {
-                    .Some(md) => out(md),
-                    .None => { err("no markdown produced (${type_name(r.pdf_type)})\n"); return 1u8 },
+                err("PDF to Markdown Conversion\n")
+                err("==========================\n")
+                err("File: ${pdf_path}\n")
+                err("\n")
+                match r.pdf_type {
+                    .TextBased => {
+                        err("Type: TEXT-BASED (direct extraction)\n")
+                        err("Pages: ${r.page_count}\n")
+                        err("Processing time: ${r.processing_time_ms}ms\n")
+                        print_layout_info(r.layout)
+                        if r.pages_needing_ocr.len() > 0 {
+                            err("Pages needing OCR: ${json_u32_list(r.pages_needing_ocr)}\n")
+                        }
+                        if r.markdown is .Some(m) {
+                            if output_file is .Some(path) {
+                                let wres: Result<(), std.sys.IoError> = try { .Ok(std.sys.write_text(path, m)?) } catch { e => .Err(e) }
+                                if wres is .Err(_) { err("Failed to write output file\n"); return 1u8 }
+                                err("\n")
+                                err("Markdown written to: ${path}\n")
+                                err("Length: ${m.len()} characters\n")
+                            } else {
+                                err("\n")
+                                err("--- Markdown Output ---\n")
+                                err("\n")
+                                out("${m}\n")
+                            }
+                        }
+                        0u8
+                    },
+                    .Scanned | .ImageBased => {
+                        let label = if r.pdf_type is .Scanned { "SCANNED" } else { "IMAGE-BASED" }
+                        err("Type: ${label} (OCR required)\n")
+                        err("Pages: ${r.page_count}\n")
+                        err("Processing time: ${r.processing_time_ms}ms\n")
+                        err("\n")
+                        err("This PDF requires OCR for text extraction.\n")
+                        err("Consider using MinerU or similar OCR tool.\n")
+                        2u8
+                    },
+                    .Mixed => {
+                        err("Type: MIXED (partial text extraction)\n")
+                        err("Pages: ${r.page_count}\n")
+                        err("Processing time: ${r.processing_time_ms}ms\n")
+                        print_layout_info(r.layout)
+                        if r.markdown is .Some(m) {
+                            err("\n")
+                            if r.pages_needing_ocr.len() == 0 {
+                                err("Note: Some pages may contain images that require OCR.\n")
+                            } else {
+                                err("Pages needing OCR: ${json_u32_list(r.pages_needing_ocr)}\n")
+                            }
+                            err("\n")
+                            if output_file is .Some(path) {
+                                let wres: Result<(), std.sys.IoError> = try { .Ok(std.sys.write_text(path, m)?) } catch { e => .Err(e) }
+                                if wres is .Err(_) { err("Failed to write output file\n"); return 1u8 }
+                                err("Markdown written to: ${path}\n")
+                                err("Length: ${m.len()} characters\n")
+                            } else {
+                                err("--- Markdown Output ---\n")
+                                err("\n")
+                                out("${m}\n")
+                            }
+                        }
+                        0u8
+                    },
                 }
             }
-            0u8
         },
     }
 }
 
-priv fn cmd_detect(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let path: Option<str> = .None
-    let json = false
+priv fn page_count_hint(path: str) -> Option<u32> needs { std.sys.Fs } {
+    match read_input(path) {
+        .Ok(bytes) => {
+            let n = estimate_page_count_from_bytes(bytes)
+            if n > 0u32 { .Some(n) } else { .None }
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn print_detect_error(e: PdfError, path: str, json_output: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    if json_output {
+        match page_count_hint(path) {
+            .Some(n) => out("{\"error\":\"${json_escape(e.message())}\",\"page_count_hint\":${n}}\n"),
+            .None => out("{\"error\":\"${json_escape(e.message())}\"}\n"),
+        }
+    } else {
+        err("Error: ${e.message()}\n")
+        if page_count_hint(path) is .Some(n) { err("Page count hint: ${n}\n") }
+    }
+}
+
+priv fn detect_type_label(t: PdfType) -> str {
+    match t {
+        .TextBased => "TEXT-BASED (extractable text)",
+        .Scanned => "SCANNED (OCR needed)",
+        .ImageBased => "IMAGE-BASED (mostly images, OCR may help)",
+        .Mixed => "MIXED (some text, some images)",
+    }
+}
+
+priv fn cmd_detect(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let json_output = false
+    let analyze = false
+    let pdf_path: Option<str> = .None
+    let positional = false
     for i in 0..args.len() {
         let a = args[i]
-        if a == "--json" { json = true }
-        else if a == "--help" || a == "-h" { out(usage()); return 0u8 }
-        else if a.starts_with("-") {
-            err("unknown option: ${a}\n")
-            return 2u8
-        } else {
-            if path is .Some(_) {
-                err("unexpected argument: ${a}\n")
-                return 2u8
-            }
-            path = .Some(a.clone())
+        if positional {
+            if pdf_path is .Some(_) { err(detect_usage()); return 1u8 }
+            pdf_path = .Some(a.clone())
+            continue
+        }
+        if a == "--" { positional = true }
+        else if a == "--json" { json_output = true }
+        else if a == "--analyze" { analyze = true }
+        else if a == "--help" || a == "-h" { err(detect_usage()); return 1u8 }
+        else if a.starts_with("-") && a != "-" { }
+        else {
+            if pdf_path is .Some(_) { err(detect_usage()); return 1u8 }
+            pdf_path = .Some(a.clone())
         }
     }
-    let .Some(p) = path else {
-        err("missing PDF file\n")
-        return 2u8
+    let .Some(path) = pdf_path else { err(detect_usage()); return 1u8 }
+
+    if analyze {
+        let timer = std.time.Timer.start()
+        match process_pdf_with_options(path, PdfOptions.new().mode(.Analyze)) {
+            .Err(e) => { print_detect_error(e, path, json_output); return 1u8 },
+            .Ok(r) => {
+                let elapsed = timer.elapsed_ms()
+                if json_output {
+                    let s = "{\"pdf_type\":\""
+                    s.push(type_name(r.pdf_type))
+                    s.push("\",\"page_count\":")
+                    std.text.push_u64(mut s, r.page_count.to_u64())
+                    s.push(",\"pages_needing_ocr\":")
+                    s.push(json_u32_list(r.pages_needing_ocr))
+                    s.push(",\"ocr_reasons_by_page\":")
+                    s.push(json_reasons(r.ocr_reasons_by_page))
+                    s.push(",\"is_complex\":")
+                    s.push(if r.layout.is_complex { "true" } else { "false" })
+                    s.push(",\"pages_with_tables\":")
+                    s.push(json_u32_list(r.layout.pages_with_tables))
+                    s.push(",\"pages_with_columns\":")
+                    s.push(json_u32_list(r.layout.pages_with_columns))
+                    s.push(",\"cmap_gaps\":")
+                    s.push(json_cmap_gaps(r.cmap_gaps))
+                    s.push(",")
+                    s.push(json_doc_info(r))
+                    s.push(",\"detection_time_ms\":")
+                    std.text.push_u64(mut s, elapsed)
+                    s.push("}\n")
+                    out(s)
+                } else {
+                    out("PDF Type Detection + Layout Analysis\n")
+                    out("=====================================\n")
+                    out("File: ${path}\n")
+                    out("\n")
+                    out("Type: ${detect_type_label(r.pdf_type)}\n")
+                    out("Page count: ${r.page_count}\n")
+                    if r.pages_needing_ocr.len() > 0 {
+                        out("Pages needing OCR: ${json_u32_list(r.pages_needing_ocr)}\n")
+                        for i in 0..r.ocr_reasons_by_page.len() {
+                            let pr = r.ocr_reasons_by_page[i]
+                            let joined = ""
+                            for k in 0..pr.reasons.len() {
+                                if k > 0 { joined.push(", ") }
+                                joined.push(pr.reasons[k])
+                            }
+                            out("  page ${pr.page}: ${joined}\n")
+                        }
+                    }
+                    out("\n")
+                    if r.layout.is_complex {
+                        out("Layout: COMPLEX\n")
+                        if r.layout.pages_with_tables.len() > 0 {
+                            out("  Pages with tables: ${json_u32_list(r.layout.pages_with_tables)}\n")
+                        }
+                        if r.layout.pages_with_columns.len() > 0 {
+                            out("  Pages with columns: ${json_u32_list(r.layout.pages_with_columns)}\n")
+                        }
+                    } else {
+                        out("Layout: simple\n")
+                    }
+                    out("\n")
+                    out("Detection time: ${elapsed}ms\n")
+                }
+                0u8
+            },
+        }
+    } else {
+        let timer = std.time.Timer.start()
+        match detect_pdf_type(path) {
+            .Err(e) => { print_detect_error(e, path, json_output); return 1u8 },
+            .Ok(r) => {
+                let elapsed = timer.elapsed_ms()
+                if json_output {
+                    let s = "{\"pdf_type\":\""
+                    s.push(type_name(r.pdf_type))
+                    s.push("\",\"page_count\":")
+                    std.text.push_u64(mut s, r.page_count.to_u64())
+                    s.push(",\"pages_sampled\":")
+                    std.text.push_u64(mut s, r.pages_sampled.to_u64())
+                    s.push(",\"pages_with_text\":")
+                    std.text.push_u64(mut s, r.pages_with_text.to_u64())
+                    s.push(",\"confidence\":")
+                    s.push(fmt_f32_2(r.confidence))
+                    s.push(",")
+                    s.push(json_doc_info_result(r))
+                    s.push(",\"ocr_recommended\":")
+                    s.push(if r.ocr_recommended { "true" } else { "false" })
+                    s.push(",\"pages_needing_ocr\":")
+                    s.push(json_u32_list(r.pages_needing_ocr))
+                    s.push(",\"ocr_reasons_by_page\":")
+                    s.push(json_reasons(r.ocr_reasons_by_page))
+                    s.push(",\"detection_time_ms\":")
+                    std.text.push_u64(mut s, elapsed)
+                    s.push("}\n")
+                    out(s)
+                } else {
+                    out("PDF Type Detection Results\n")
+                    out("==========================\n")
+                    out("File: ${path}\n")
+                    out("\n")
+                    out("Type: ${detect_type_label(r.pdf_type)}\n")
+                    out("Confidence: ${fmt_f32_0(r.confidence * 100.0)}%\n")
+                    out("\n")
+                    out("Page count: ${r.page_count}\n")
+                    out("Pages sampled: ${r.pages_sampled}\n")
+                    out("Pages with text: ${r.pages_with_text}\n")
+                    out("OCR recommended: ${if r.ocr_recommended { "YES" } else { "NO" }}\n")
+                    if r.pages_needing_ocr.len() > 0 {
+                        if r.pages_needing_ocr.len() == r.page_count.to_u64() {
+                            out("Pages needing OCR: all (of ${r.page_count})\n")
+                        } else {
+                            out("Pages needing OCR: ${json_u32_list(r.pages_needing_ocr)} (of ${r.page_count})\n")
+                        }
+                        for i in 0..r.ocr_reasons_by_page.len() {
+                            let pr = r.ocr_reasons_by_page[i]
+                            let joined = ""
+                            for k in 0..pr.reasons.len() {
+                                if k > 0 { joined.push(", ") }
+                                joined.push(pr.reasons[k])
+                            }
+                            out("  page ${pr.page}: ${joined}\n")
+                        }
+                    }
+                    if r.title is .Some(t) { out("Title: ${t}\n") }
+                    out("\n")
+                    out("Detection time: ${elapsed}ms\n")
+                    out("\n")
+                    if r.ocr_recommended {
+                        match r.pdf_type {
+                            .Mixed => out("Recommendation: Use OCR - images provide essential context (template PDF)\n"),
+                            .Scanned => out("Recommendation: Use OCR (MinerU or similar)\n"),
+                            .ImageBased => out("Recommendation: Use OCR for best results\n"),
+                            _ => out("Recommendation: Use OCR for complete extraction\n"),
+                        }
+                    } else {
+                        out("Recommendation: Use direct text extraction (fast)\n")
+                    }
+                }
+                0u8
+            },
+        }
     }
-    let bytes = match read_input(p) {
+}
+
+priv fn operand_debug(op: Operand) -> str {
+    match op {
+        .Num(v) => "Number(${v})",
+        .Str(b) => {
+            let s = "String("
+            for i in 0..b.len() {
+                if i > 0 { s.push(" ") }
+                std.text.push_u64(mut s, b[i].to_u64())
+            }
+            s.push(")")
+            s
+        },
+        .Name(n) => "Name(\"${n}\")",
+        .Array(arr) => {
+            let s = "Array(["
+            for i in 0..arr.len() {
+                if i > 0 { s.push(", ") }
+                s.push(operand_debug(arr[i]))
+            }
+            s.push("])")
+            s
+        },
+        .Dict(entries) => {
+            let s = "Dictionary({"
+            for i in 0..entries.len() {
+                if i > 0 { s.push(", ") }
+                s.push("\"${entries[i].0}\": ")
+                s.push(operand_debug(entries[i].1))
+            }
+            s.push("})")
+            s
+        },
+        .Bool(v) => if v { "Boolean(true)" } else { "Boolean(false)" },
+        .Null => "Null",
+    }
+}
+
+priv fn cmd_dump_ops(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let positionals: Vec<str> = []
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" { err("Usage: pdf_inspector dump_ops <pdf> [page] [search]\n"); return 1u8 }
+        if a.starts_with("-") && a != "-" { continue }
+        positionals.push(a.clone())
+    }
+    if positionals.len() == 0 { err("Usage: pdf_inspector dump_ops <pdf> [page] [search]\n"); return 1u8 }
+    let path = positionals[0].clone()
+    let target_page: u32 = if positionals.len() > 1 {
+        (std.num.parse_u64(positionals[1]) catch { std.Malformed { .. } => 1u64, std.Overflow { .. } => 1u64 }).to_u32()
+    } else { 1u32 }
+    let search: Option<str> = if positionals.len() > 2 { .Some(positionals[2].clone()) } else { .None }
+    let bytes = match read_input(path) {
         .Ok(b) => b,
         .Err(m) => { err("${m}\n"); return 1u8 },
     }
-    let res = detect_pdf_mem(bytes)
-    match res {
-        .Err(e) => { err("${e.message()}\n"); 1u8 },
-        .Ok(r) => {
-            if json {
-                let s = "{\"pdf_type\":\""
-                s.push(type_name(r.pdf_type))
-                s.push("\",\"page_count\":")
-                std.text.push_u64(mut s, r.page_count.to_u64())
-                s.push(",\"confidence\":")
-                s.push("${r.confidence}")
-                s.push(",\"pages_needing_ocr\":")
-                s.push(json_u32_list(r.pages_needing_ocr))
-                s.push(",\"ocr_reasons_by_page\":")
-                s.push(json_reasons(r.ocr_reasons_by_page))
-                s.push(",\"title\":")
-                s.push(json_opt(r.title))
-                s.push(",\"author\":")
-                s.push(json_opt(r.author))
-                s.push("}\n")
-                out(s)
-            } else {
-                let s = "type: "
-                s.push(type_name(r.pdf_type))
-                s.push("\npages: ")
-                std.text.push_u64(mut s, r.page_count.to_u64())
-                s.push("\npages_needing_ocr: ")
-                s.push(json_u32_list(r.pages_needing_ocr))
-                s.push("\n")
-                out(s)
-            }
-            0u8
-        },
+    let d = match load_pdf_mem(bytes) {
+        .Ok(d) => d,
+        .Err(e) => { err("Error: ${e.message()}\n"); return 1u8 },
     }
+    if target_page < 1u32 || target_page > d.page_count {
+        err("Error: page ${target_page} out of range\n")
+        return 1u8
+    }
+    let content = page_content_bytes(mut d, d.pages[(target_page - 1u32).to_u64()])
+    let ops = tokenize(content)
+    let found_region = search is .None
+    let line_count: u64 = 0
+    for i in 0..ops.len() {
+        let op = ops[i]
+        let line = "Operation { operator: \"${op.operator}\", operands: ["
+        for k in 0..op.operands.len() {
+            if k > 0 { line.push(", ") }
+            line.push(operand_debug(op.operands[k]))
+        }
+        line.push("] }")
+        if search is .Some(s) {
+            if line.contains(s) {
+                found_region = true
+                line_count = 0
+            }
+        }
+        if found_region {
+            out("${line}\n")
+            line_count += 1
+            if search is .Some(_) && line_count > 60u64 { return 0u8 }
+        }
+    }
+    0u8
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args: Vec<str> = std.os.args()
         if args.len() == 0 {
-            out(usage())
-            return 0u8
+            err(usage())
+            return 1u8
         }
         let first = args[0]
         if first == "--version" || first == "-V" {
@@ -253,6 +967,7 @@ pub fn main() -> u8 {
         for i in 1..args.len() { rest.push(args[i].clone()) }
         if first == "pdf2md" { return cmd_pdf2md(rest) }
         if first == "detect" { return cmd_detect(rest) }
+        if first == "dump_ops" { return cmd_dump_ops(rest) }
         err("unknown command: ${first}\n")
         err(usage())
         2u8
