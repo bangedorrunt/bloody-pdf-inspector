@@ -84,6 +84,16 @@ priv fn json_u32_list(v: Vec<u32>) -> str {
     out
 }
 
+priv fn debug_u32_list(v: Vec<u32>) -> str {
+    let out = "["
+    for i in 0..v.len() {
+        if i > 0 { out.push(", ") }
+        std.text.push_u64(mut out, v[i].to_u64())
+    }
+    out.push("]")
+    out
+}
+
 priv fn json_reasons(v: Vec<PageOcrReasons>) -> str {
     let out = "["
     for i in 0..v.len() {
@@ -164,32 +174,11 @@ priv fn json_doc_info_result(r: PdfTypeResult) -> str {
 }
 
 priv fn fmt_f32_2(v: f32) -> str {
-    let x = v
-    if !std.f32.is_finite(x) { return "0.00" }
-    let neg = x < 0.0
-    let ax = if neg { -x } else { x }
-    let scaled = std.f32.round(ax * 100.0).to_i64()
-    let whole = scaled / 100i64
-    let frac = scaled % 100i64
-    let s = ""
-    if neg { s.push("-") }
-    std.text.push_i64(mut s, whole)
-    s.push(".")
-    if frac < 10i64 { s.push("0") }
-    std.text.push_i64(mut s, frac)
-    s
+    format_f32_fixed(v, 2u64)
 }
 
 priv fn fmt_f32_0(v: f32) -> str {
-    let x = v
-    if !std.f32.is_finite(x) { return "0" }
-    let neg = x < 0.0
-    let ax = if neg { -x } else { x }
-    let scaled = std.f32.round(ax).to_i64()
-    let s = ""
-    if neg { s.push("-") }
-    std.text.push_i64(mut s, scaled)
-    s
+    format_f32_fixed(v, 0u64)
 }
 
 priv fn json_color(c: Option<[u8; 3]>) -> str {
@@ -420,13 +409,43 @@ priv fn print_layout_info(layout: LayoutComplexity) needs { std.sys.Stdio } {
     if layout.is_complex {
         err("Layout: COMPLEX\n")
         if layout.pages_with_tables.len() > 0 {
-            err("  Pages with tables: ${json_u32_list(layout.pages_with_tables)}\n")
+            err("  Pages with tables: ${debug_u32_list(layout.pages_with_tables)}\n")
         }
         if layout.pages_with_columns.len() > 0 {
-            err("  Pages with columns: ${json_u32_list(layout.pages_with_columns)}\n")
+            err("  Pages with columns: ${debug_u32_list(layout.pages_with_columns)}\n")
         }
     } else {
         err("Layout: simple\n")
+    }
+}
+
+priv fn extract_items_with_links_and_forms(path: str, page_filter: Option<Vec<u32>>, password: Option<str>) -> Result<Vec<TextItem>, PdfError> needs { std.sys.Fs } {
+    let bytes = match read_input(path) {
+        .Ok(b) => b,
+        .Err(_) => return .Err(.Io { message: "failed to read file" }),
+    }
+    let loaded: Result<PdfDoc, PdfError> = load_pdf_mem_with_password(bytes, password)
+    match loaded {
+        .Err(e) => .Err(e),
+        .Ok(doc) => {
+            let ex = extract_document(mut doc, page_filter)
+            let has_links = false
+            let has_forms = false
+            for i in 0..ex.items.len() {
+                if ex.items[i].item_type is .Link { has_links = true }
+                if ex.items[i].item_type is .FormField { has_forms = true }
+            }
+            let items = ex.items
+            if !has_links {
+                let links = extract_document_links(mut doc, page_filter)
+                items = merge_page_links(items, links)
+            }
+            if !has_forms {
+                let forms = extract_document_form_fields(mut doc, page_filter)
+                for i in 0..forms.len() { items.push(forms[i].clone()) }
+            }
+            .Ok(items)
+        },
     }
 }
 
@@ -478,7 +497,7 @@ priv fn cmd_pdf2md(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
     }
 
     if items_json_output {
-        match extract_text_with_positions_pages_with_password(pdf_path, page_filter, password) {
+        match extract_items_with_links_and_forms(pdf_path, page_filter, password) {
             .Ok(items) => { out("${format_items_json(items)}\n"); return 0u8 },
             .Err(e) => { out("{\"error\":\"${json_escape(e.message())}\"}\n"); return 1u8 },
         }
@@ -532,7 +551,7 @@ priv fn cmd_pdf2md(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
                     err("Pages: ${r.page_count}\n")
                     err("Processing time: ${r.processing_time_ms}ms\n")
                     if r.pages_needing_ocr.len() > 0 {
-                        err("Pages needing OCR: ${json_u32_list(r.pages_needing_ocr)}\n")
+                        err("Pages needing OCR: ${debug_u32_list(r.pages_needing_ocr)}\n")
                     }
                     if analyze { print_layout_info(r.layout) }
                 }
@@ -598,7 +617,7 @@ priv fn cmd_pdf2md(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
                         err("Processing time: ${r.processing_time_ms}ms\n")
                         print_layout_info(r.layout)
                         if r.pages_needing_ocr.len() > 0 {
-                            err("Pages needing OCR: ${json_u32_list(r.pages_needing_ocr)}\n")
+                            err("Pages needing OCR: ${debug_u32_list(r.pages_needing_ocr)}\n")
                         }
                         if r.markdown is .Some(m) {
                             if output_file is .Some(path) {
@@ -636,7 +655,7 @@ priv fn cmd_pdf2md(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
                             if r.pages_needing_ocr.len() == 0 {
                                 err("Note: Some pages may contain images that require OCR.\n")
                             } else {
-                                err("Pages needing OCR: ${json_u32_list(r.pages_needing_ocr)}\n")
+                                err("Pages needing OCR: ${debug_u32_list(r.pages_needing_ocr)}\n")
                             }
                             err("\n")
                             if output_file is .Some(path) {
@@ -750,7 +769,7 @@ priv fn cmd_detect(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
                     out("Type: ${detect_type_label(r.pdf_type)}\n")
                     out("Page count: ${r.page_count}\n")
                     if r.pages_needing_ocr.len() > 0 {
-                        out("Pages needing OCR: ${json_u32_list(r.pages_needing_ocr)}\n")
+                        out("Pages needing OCR: ${debug_u32_list(r.pages_needing_ocr)}\n")
                         for i in 0..r.ocr_reasons_by_page.len() {
                             let pr = r.ocr_reasons_by_page[i]
                             let joined = ""
@@ -765,10 +784,10 @@ priv fn cmd_detect(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
                     if r.layout.is_complex {
                         out("Layout: COMPLEX\n")
                         if r.layout.pages_with_tables.len() > 0 {
-                            out("  Pages with tables: ${json_u32_list(r.layout.pages_with_tables)}\n")
+                            out("  Pages with tables: ${debug_u32_list(r.layout.pages_with_tables)}\n")
                         }
                         if r.layout.pages_with_columns.len() > 0 {
-                            out("  Pages with columns: ${json_u32_list(r.layout.pages_with_columns)}\n")
+                            out("  Pages with columns: ${debug_u32_list(r.layout.pages_with_columns)}\n")
                         }
                     } else {
                         out("Layout: simple\n")
@@ -824,7 +843,7 @@ priv fn cmd_detect(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
                         if r.pages_needing_ocr.len() == r.page_count.to_u64() {
                             out("Pages needing OCR: all (of ${r.page_count})\n")
                         } else {
-                            out("Pages needing OCR: ${json_u32_list(r.pages_needing_ocr)} (of ${r.page_count})\n")
+                            out("Pages needing OCR: ${debug_u32_list(r.pages_needing_ocr)} (of ${r.page_count})\n")
                         }
                         for i in 0..r.ocr_reasons_by_page.len() {
                             let pr = r.ocr_reasons_by_page[i]
@@ -857,43 +876,6 @@ priv fn cmd_detect(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
     }
 }
 
-priv fn operand_debug(op: Operand) -> str {
-    match op {
-        .Num(v) => "Number(${v})",
-        .Str(b) => {
-            let s = "String("
-            for i in 0..b.len() {
-                if i > 0 { s.push(" ") }
-                std.text.push_u64(mut s, b[i].to_u64())
-            }
-            s.push(")")
-            s
-        },
-        .Name(n) => "Name(\"${n}\")",
-        .Array(arr) => {
-            let s = "Array(["
-            for i in 0..arr.len() {
-                if i > 0 { s.push(", ") }
-                s.push(operand_debug(arr[i]))
-            }
-            s.push("])")
-            s
-        },
-        .Dict(entries) => {
-            let s = "Dictionary({"
-            for i in 0..entries.len() {
-                if i > 0 { s.push(", ") }
-                s.push("\"${entries[i].0}\": ")
-                s.push(operand_debug(entries[i].1))
-            }
-            s.push("})")
-            s
-        },
-        .Bool(v) => if v { "Boolean(true)" } else { "Boolean(false)" },
-        .Null => "Null",
-    }
-}
-
 priv fn cmd_dump_ops(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let positionals: Vec<str> = []
     for i in 0..args.len() {
@@ -920,28 +902,24 @@ priv fn cmd_dump_ops(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         err("Error: page ${target_page} out of range\n")
         return 1u8
     }
-    let content = page_content_bytes(mut d, d.pages[(target_page - 1u32).to_u64()])
-    let ops = tokenize(content)
+    let streams = page_content_streams(mut d, d.pages[(target_page - 1u32).to_u64()])
     let found_region = search is .None
     let line_count: u64 = 0
-    for i in 0..ops.len() {
-        let op = ops[i]
-        let line = "Operation { operator: \"${op.operator}\", operands: ["
-        for k in 0..op.operands.len() {
-            if k > 0 { line.push(", ") }
-            line.push(operand_debug(op.operands[k]))
-        }
-        line.push("] }")
-        if search is .Some(s) {
-            if line.contains(s) {
-                found_region = true
-                line_count = 0
+    for si in 0..streams.len() {
+        let ops = parse_dump_ops(streams[si])
+        for i in 0..ops.len() {
+            let line = format_dump_op(ops[i])
+            if search is .Some(s) {
+                if line.contains(s) {
+                    found_region = true
+                    line_count = 0
+                }
             }
-        }
-        if found_region {
-            out("${line}\n")
-            line_count += 1
-            if search is .Some(_) && line_count > 60u64 { return 0u8 }
+            if found_region {
+                out("${line}\n")
+                line_count += 1
+                if search is .Some(_) && line_count > 60u64 { return 0u8 }
+            }
         }
     }
     0u8
