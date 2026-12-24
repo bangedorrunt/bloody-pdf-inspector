@@ -117,7 +117,7 @@ pub fn join_cell_items(items: [TextItem], indices: [u64]) -> str {
 }
 
 pub fn push_cell_item(mut cell: str, mut last: Option<u64>, items: [TextItem], item_idx: u64, text: str) {
-    if text.trim().len() == 0 { return }
+    if text.trim_view().len() == 0 { return }
     let item = items[item_idx]
     if cell.len() > 0 {
         let needs_space = true

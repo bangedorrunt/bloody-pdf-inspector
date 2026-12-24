@@ -296,7 +296,7 @@ pub fn clean_table_cells(cells: [Vec<str>]) -> (Vec<Vec<str>>, Vec<str>) {
     let footnotes: Vec<str> = []
     for row in cells {
         let row_empty = true
-        for c in row { if c.trim().len() > 0 { row_empty = false; break } }
+        for c in row { if c.trim_view().len() > 0 { row_empty = false; break } }
         if row_empty { continue }
         let first_cell: str = if row.len() > 0 { row[0].trim().clone() } else { "" }
         if is_footnote_row(first_cell) {
@@ -313,7 +313,7 @@ pub fn clean_table_cells(cells: [Vec<str>]) -> (Vec<Vec<str>>, Vec<str>) {
         }
         let num_cols = row.len()
         let filled_cells: u64 = 0
-        for c in row { if c.trim().len() > 0 { filled_cells += 1 } }
+        for c in row { if c.trim_view().len() > 0 { filled_cells += 1 } }
         let non_first_cells: Vec<str> = []
         for ci in 1..row.len() {
             let t = row[ci].trim()
@@ -343,7 +343,7 @@ pub fn clean_table_cells(cells: [Vec<str>]) -> (Vec<Vec<str>>, Vec<str>) {
         for cell in plain_cells { if starts_with_uppercase_word(cell) { uppercase_leading_cells += 1 } }
         let first_non_empty_col: Option<u64> = .None
         for ci in 0..row.len() {
-            if row[ci].trim().len() > 0 { first_non_empty_col = .Some(ci); break }
+            if row[ci].trim_view().len() > 0 { first_non_empty_col = .Some(ci); break }
         }
         let first_non_empty_cell: str = if first_non_empty_col is .Some(idx) { row[idx].trim().clone() } else { "" }
         let title_like_later_cells: u64 = 0
@@ -353,11 +353,11 @@ pub fn clean_table_cells(cells: [Vec<str>]) -> (Vec<Vec<str>>, Vec<str>) {
                 if t.len() > 0 && starts_with_uppercase_alpha(t) { title_like_later_cells += 1 }
             }
         }
-        let prev_first_cell_empty = cleaned.len() > 0 && cleaned[cleaned.len() - 1].len() > 0 && cleaned[cleaned.len() - 1][0].trim().len() == 0
+        let prev_first_cell_empty = cleaned.len() > 0 && cleaned[cleaned.len() - 1].len() > 0 && cleaned[cleaned.len() - 1][0].trim_view().len() == 0
         let prev_first_cell: str = if cleaned.len() > 0 && cleaned[cleaned.len() - 1].len() > 0 { cleaned[cleaned.len() - 1][0].trim().clone() } else { "" }
         let header_filled: u64 = if cleaned.len() > 0 {
             let n: u64 = 0
-            for c in cleaned[0] { if c.trim().len() > 0 { n += 1 } }
+            for c in cleaned[0] { if c.trim_view().len() > 0 { n += 1 } }
             n
         } else { num_cols }
         let looks_like_spanning_first_column_row = first_cell.len() == 0 && row.len() >= 4
@@ -380,7 +380,7 @@ pub fn clean_table_cells(cells: [Vec<str>]) -> (Vec<Vec<str>>, Vec<str>) {
             && cleaned.len() > 1
         let prev_filled: u64 = if cleaned.len() > 0 {
             let n: u64 = 0
-            for c in cleaned[cleaned.len() - 1] { if c.trim().len() > 0 { n += 1 } }
+            for c in cleaned[cleaned.len() - 1] { if c.trim_view().len() > 0 { n += 1 } }
             n
         } else { 0 }
         let max_filled_for_merge = if header_filled >= 5 { header_filled / 2 } else { header_filled - 1 }

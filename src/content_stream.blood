@@ -563,7 +563,7 @@ pub fn ClipRect.intersection(a: ClipRect, b: ClipRect) -> Option<ClipRect> {
     }
 }
 
-pub fn ClipRect.from_path(operands: Vec<Operand>, ctm: [f32; 6]) -> Option<ClipRect> {
+pub fn ClipRect.from_path(operands: [Operand], ctm: [f32; 6]) -> Option<ClipRect> {
     if operands.len() != 4 { return .None }
     for i in 0..6 {
         if !std.f32.is_finite(ctm[i]) { return .None }
@@ -718,7 +718,7 @@ priv fn paint_device_srgb(values: [f32; 4], n: u64) -> Option<[u8; 3]> {
     .None
 }
 
-priv fn paint_set_color(space: u8, space_n: u64, operands: Vec<Operand>) -> Option<PaintColor> {
+priv fn paint_set_color(space: u8, space_n: u64, operands: [Operand]) -> Option<PaintColor> {
     if space == 255u8 || space == 4u8 { return .None }
     if operands.len() != space_n { return .None }
     let values: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
@@ -730,7 +730,7 @@ priv fn paint_set_color(space: u8, space_n: u64, operands: Vec<Operand>) -> Opti
     .Some(PaintColor { space, n: space_n, values })
 }
 
-priv fn paint_srgb_of(space: u8, space_n: u64, operands: Vec<Operand>) -> Option<[u8; 3]> {
+priv fn paint_srgb_of(space: u8, space_n: u64, operands: [Operand]) -> Option<[u8; 3]> {
     if operands.len() > 4 { return .None }
     if space == 255u8 || space == 4u8 { return .None }
     if operands.len() != space_n { return .None }
@@ -846,7 +846,7 @@ priv fn paint_extgstate_harmless(mut d: PdfDoc, resources: Option<pdf.ObjId>, na
     false
 }
 
-priv fn observe_paint(mut st: InterpState, op: str, operands: Vec<Operand>, mut d: PdfDoc, resources: Option<pdf.ObjId>) {
+priv fn observe_paint(mut st: InterpState, op: str, operands: [Operand], mut d: PdfDoc, resources: Option<pdf.ObjId>) {
     if op == "Tr" {
         if operands.len() > 0 {
             if operand_num(operands[0]) is .Some(mode) {
@@ -906,20 +906,20 @@ priv fn observe_paint(mut st: InterpState, op: str, operands: Vec<Operand>, mut 
         let n: u64 = if op == "g" { 1u64 } else if op == "rg" { 3u64 } else { 4u64 }
         st.paint.fill_space = space
         st.paint.fill_space_n = n
-        st.paint.fill = paint_set_color(space, n, operands.clone())
+        st.paint.fill = paint_set_color(space, n, operands)
         st.paint.fill_srgb = paint_srgb_of(space, n, operands)
     } else if op == "G" || op == "RG" || op == "K" {
         let space: u8 = if op == "G" { 0u8 } else if op == "RG" { 1u8 } else { 2u8 }
         let n: u64 = if op == "G" { 1u64 } else if op == "RG" { 3u64 } else { 4u64 }
         st.paint.stroke_space = space
         st.paint.stroke_space_n = n
-        st.paint.stroke = paint_set_color(space, n, operands.clone())
+        st.paint.stroke = paint_set_color(space, n, operands)
         st.paint.stroke_srgb = paint_srgb_of(space, n, operands)
     } else if op == "sc" || op == "scn" {
-        st.paint.fill = paint_set_color(st.paint.fill_space, st.paint.fill_space_n, operands.clone())
+        st.paint.fill = paint_set_color(st.paint.fill_space, st.paint.fill_space_n, operands)
         st.paint.fill_srgb = paint_srgb_of(st.paint.fill_space, st.paint.fill_space_n, operands)
     } else if op == "SC" || op == "SCN" {
-        st.paint.stroke = paint_set_color(st.paint.stroke_space, st.paint.stroke_space_n, operands.clone())
+        st.paint.stroke = paint_set_color(st.paint.stroke_space, st.paint.stroke_space_n, operands)
         st.paint.stroke_srgb = paint_srgb_of(st.paint.stroke_space, st.paint.stroke_space_n, operands)
     }
 }
@@ -953,7 +953,7 @@ pub fn paint_is_paintable_subtype(subtype: str) -> bool {
     subtype == "Type0" || subtype == "Type1" || subtype == "MMType1" || subtype == "TrueType"
 }
 
-priv fn observe_clip(mut st: InterpState, op: str, operands: Vec<Operand>) {
+priv fn observe_clip(mut st: InterpState, op: str, operands: [Operand]) {
     if op == "q" {
         st.clip_saved.push(st.clip_active)
     } else if op == "Q" {
@@ -1177,11 +1177,8 @@ pub fn advanced_tm(tm: [f32; 6], advance_ts: f32, horizontal_scale: f32) -> [f32
     [tm[0], tm[1], tm[2], tm[3], tm[4] + advance * tm[0], tm[5] + advance * tm[1]]
 }
 
-pub fn shown_glyph_count(raw: [u8], font: Option<FontInfo>) -> u64 {
-    let code_size: u64 = match font {
-        .Some(f) => if f.is_cid { 2u64 } else { 1u64 },
-        .None => 1u64,
-    }
+pub fn shown_glyph_count(raw: [u8], font: FontInfo, has_font: bool) -> u64 {
+    let code_size: u64 = if has_font { if font.is_cid { 2u64 } else { 1u64 } } else { 1u64 }
     (raw.len() + code_size - 1u64) / code_size
 }
 
@@ -1193,12 +1190,9 @@ pub fn estimated_advance_ts(text: str, font_size_ts: f32) -> f32 {
     estimated_advance_for_glyphs(std.text.char_count(text), font_size_ts)
 }
 
-pub fn estimated_string_advance_ts(raw: [u8], font: Option<FontInfo>, em_ts: f32, char_spacing: f32, word_spacing: f32) -> f32 {
-    let glyphs = shown_glyph_count(raw.clone(), font)
-    let is_cid = match font {
-        .Some(f) => f.is_cid,
-        .None => false,
-    }
+pub fn estimated_string_advance_ts(raw: [u8], font: FontInfo, has_font: bool, em_ts: f32, char_spacing: f32, word_spacing: f32) -> f32 {
+    let glyphs = shown_glyph_count(raw, font, has_font)
+    let is_cid = if has_font { font.is_cid } else { false }
     let spaces: u64 = if is_cid {
         0u64
     } else {
@@ -1541,8 +1535,8 @@ pub fn extract_page(
     }
     let logical_items: Vec<u64> = []
     let visual_rtl = fix_visual_order_rtl(mut items, on_page_candidates, votes.logical_ops, votes.visual_ops, logical_items)
-    let kept_items: Vec<TextItem> = []
-    let kept_clips: Vec<Option<ClipRect>> = []
+    let kept_items: Vec<TextItem> = Vec.with_capacity<TextItem>(items.len())
+    let kept_clips: Vec<Option<ClipRect>> = Vec.with_capacity<Option<ClipRect>>(items.len())
     for i in 0..items.len() {
         let clip: Option<ClipRect> = if i < item_clips.len() { item_clips[i] } else { .None }
         if excluded_by_clip(items[i], clip) { continue }
@@ -1658,8 +1652,8 @@ priv fn interpret_ops(
         let op = ops[oi]
         let name = op.operator
         let operands = op.operands
-        observe_clip(mut st, name, operands.clone())
-        observe_paint(mut st, name, operands.clone(), mut d, resources)
+        observe_clip(mut st, name, operands)
+        observe_paint(mut st, name, operands, mut d, resources)
         if name == "Tj" || name == "TJ" || name == "'" || name == "\"" {
             st.shown_clip = clip_rect_of(st)
         } else {
@@ -2270,7 +2264,7 @@ priv fn emit_actual_text(
     mut items: Vec<TextItem>,
     mut votes: RtlVotes,
 ) {
-    if at.text.trim().len() == 0 { return }
+    if at.text.trim_view().len() == 0 { return }
     let start_tm = if at.glyph_tm is .Some(t) { t } else { at.start_tm }
     let rise = if at.glyph_tm is .Some(_) { at.glyph_rise } else { at.start_rise }
     let paint_font_name = if at.glyph_font.len() > 0 { at.glyph_font.clone() } else { st.current_font.clone() }
@@ -2324,12 +2318,12 @@ priv fn show_string(
     mut cmap_stats: Vec<(str, CidDecodeStats)>,
     mut votes: RtlVotes,
 ) {
-    let font_opt: Option<FontInfo> = .None
-    if find_font(fonts, st.current_font) is .Some(f) { font_opt = .Some(f.to_owned()) }
+    let font_opt = find_font(fonts, st.current_font)
+    let has_font = font_opt is .Some(_)
     let font = font_opt ?? FontInfo.default()
-    let (text, stats) = decode_operand_bytes(font, raw.clone())
-    add_cmap_stat(mut cmap_stats, font.display_name(), stats)
-    let width_ts = string_width_ts(font, raw.clone(), st.current_font_size, st.char_spacing, st.word_spacing)
+    let (text, stats) = decode_operand_bytes(font, raw)
+    if font.is_cid { add_cmap_stat(mut cmap_stats, font.display_name(), stats) }
+    let width_ts = string_width_ts(font, raw, st.current_font_size, st.char_spacing, st.word_spacing)
     let combined = multiply_matrices(rise_adjusted(st.text_matrix, st.text_rise), st.ctm)
     let rendered_size = effective_font_size(st.current_font_size, combined) * font.type3_scale
     let geom = run_geometry(combined, .Some(width_ts * st.horizontal_scale), width_ts * st.horizontal_scale, rendered_size, font.type3_y_flip)
@@ -2371,7 +2365,8 @@ priv fn show_string(
         items.len() - 1u64,
         raw,
         text,
-        font_opt,
+        font,
+        has_font,
         st.current_font_size,
         st.char_spacing,
         st.word_spacing,
@@ -2391,8 +2386,8 @@ priv fn show_array(
     mut cmap_stats: Vec<(str, CidDecodeStats)>,
     mut votes: RtlVotes,
 ) {
-    let font_opt: Option<FontInfo> = .None
-    if find_font(fonts, st.current_font) is .Some(f) { font_opt = .Some(f.to_owned()) }
+    let font_opt = find_font(fonts, st.current_font)
+    let has_font = font_opt is .Some(_)
     let font = font_opt ?? FontInfo.default()
     if active_actual_index(st) is .Some(idx) {
         let old = std.mem.replace(mut st.actual_stack[idx], .None)
@@ -2438,8 +2433,8 @@ priv fn show_array(
         return
     }
     let is_invisible = st.text_rendering_mode == 3 && !include_invisible
-    let space_threshold = word_gap_threshold(font_opt)
-    let tracking: Option<f32> = if is_invisible { .None } else { tj_tracking(arr.clone(), font_opt, space_threshold) }
+    let space_threshold = word_gap_threshold(font, has_font)
+    let tracking: Option<f32> = if is_invisible { .None } else { tj_tracking(arr, font, has_font, space_threshold) }
     let combined_tm = multiply_matrices(st.text_matrix, st.ctm)
     let baseline_horizontal = std.f32.abs(combined_tm[0]) >= std.f32.abs(combined_tm[1])
     let (word_gap, split_gap) = tj_gap_thresholds(space_threshold, tracking, baseline_horizontal)
@@ -2495,20 +2490,20 @@ priv fn show_array(
                         }
                     }
                 }
-                let element_estimate_ts = estimated_string_advance_ts(raw.clone(), font_opt, st.current_font_size * type3_scale, st.char_spacing, st.word_spacing)
-                if font_opt is .Some(fi) {
-                    total_width_ts += string_width_ts(fi, raw.clone(), st.current_font_size, st.char_spacing, st.word_spacing)
+                let element_estimate_ts = estimated_string_advance_ts(raw, font, has_font, st.current_font_size * type3_scale, st.char_spacing, st.word_spacing)
+                if has_font {
+                    total_width_ts += string_width_ts(font, raw, st.current_font_size, st.char_spacing, st.word_spacing)
                 } else {
                     total_width_ts += element_estimate_ts
                     current_estimate_ts += element_estimate_ts
                 }
                 if raw.len() > 0 {
-                    pen_high_water.painted(total_width_ts, is_dependent_sign(raw.clone(), font_opt))
+                    pen_high_water.painted(total_width_ts, is_dependent_sign(raw, font, has_font))
                 }
                 if !is_invisible {
-                    let (text, stats) = decode_operand_bytes(font, raw.clone())
-                    add_cmap_stat(mut cmap_stats, font.display_name(), stats)
-                    let candidate = word_gap_candidate(raw.clone(), text.clone(), font_opt, st.current_font_size, st.char_spacing, st.word_spacing, space_threshold)
+                    let (text, stats) = decode_operand_bytes(font, raw)
+                    if font.is_cid { add_cmap_stat(mut cmap_stats, font.display_name(), stats) }
+                    let candidate = word_gap_candidate(raw, text, font, has_font, st.current_font_size, st.char_spacing, st.word_spacing, space_threshold)
                     let strings_follow = last_string_index is .Some(last) && index < last
                     let chosen = text.clone()
                     if candidate is .Some(c) {

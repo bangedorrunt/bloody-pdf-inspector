@@ -1070,14 +1070,14 @@ pub fn try_build_grid(items: [TextItem], group_rects: [(f32, f32, f32, f32)], pa
     let non_empty_rows: u64 = 0
     for row in cells {
         let any = false
-        for c in row { if c.trim().len() > 0 { any = true; break } }
+        for c in row { if c.trim_view().len() > 0 { any = true; break } }
         if any { non_empty_rows += 1 }
     }
     let min_rows = if strict { num_rows / 2 } else { 2 }
     if non_empty_rows < min_rows { return .FewNonEmptyRows }
     let non_empty_cells: u64 = 0
     for row in cells {
-        for c in row { if c.trim().len() > 0 { non_empty_cells += 1 } }
+        for c in row { if c.trim_view().len() > 0 { non_empty_cells += 1 } }
     }
     let content_ratio = non_empty_cells.to_f32() / total_cells
     let min_content = if strict { 0.40 } else { 0.25 }
@@ -1092,7 +1092,7 @@ pub fn try_build_grid(items: [TextItem], group_rects: [(f32, f32, f32, f32)], pa
     let first_non_empty: Option<u64> = .None
     for col in 0..num_cols {
         let any = false
-        for row in cells { if col < row.len() && row[col].trim().len() > 0 { any = true; break } }
+        for row in cells { if col < row.len() && row[col].trim_view().len() > 0 { any = true; break } }
         if any { first_non_empty = .Some(col); break }
     }
     let last_non_empty: Option<u64> = .None
@@ -1100,7 +1100,7 @@ pub fn try_build_grid(items: [TextItem], group_rects: [(f32, f32, f32, f32)], pa
     while col > 0 {
         col -= 1
         let any = false
-        for row in cells { if col < row.len() && row[col].trim().len() > 0 { any = true; break } }
+        for row in cells { if col < row.len() && row[col].trim_view().len() > 0 { any = true; break } }
         if any { last_non_empty = .Some(col); break }
     }
     if first_non_empty is .None || last_non_empty is .None { return .Failed }
@@ -1109,7 +1109,7 @@ pub fn try_build_grid(items: [TextItem], group_rects: [(f32, f32, f32, f32)], pa
     if !(last_col > first_col) { return .Failed }
     for col in first_col..=last_col {
         let any = false
-        for row in cells { if col < row.len() && row[col].trim().len() > 0 { any = true; break } }
+        for row in cells { if col < row.len() && row[col].trim_view().len() > 0 { any = true; break } }
         if !any { return .Failed }
     }
     let out_columns = columns.clone()
@@ -1182,14 +1182,14 @@ pub fn row_stripe_is_sparse_prose_outline(cells: [Vec<str>]) -> bool {
     let non_empty_rows: u64 = 0
     for row in cells {
         let any = false
-        for cell in row { if cell.trim().len() > 0 { any = true; break } }
+        for cell in row { if cell.trim_view().len() > 0 { any = true; break } }
         if any { non_empty_rows += 1 }
     }
     if non_empty_rows < 4 { return false }
     let col_counts: Vec<u64> = [0, 0]
     for row in cells {
         for idx in 0..row.len() {
-            if row[idx].trim().len() > 0 { col_counts[idx] += 1 }
+            if row[idx].trim_view().len() > 0 { col_counts[idx] += 1 }
         }
     }
     let sparse_col = if col_counts[0] <= col_counts[1] { 0u64 } else { 1u64 }
@@ -1199,7 +1199,7 @@ pub fn row_stripe_is_sparse_prose_outline(cells: [Vec<str>]) -> bool {
     if sparse_count * 2 >= non_empty_rows || dense_count * 3 < non_empty_rows * 2 { return false }
     let blank_sparse_dense_rows: u64 = 0
     for row in cells {
-        if row[sparse_col].trim().len() == 0 && row[dense_col].trim().len() > 0 { blank_sparse_dense_rows += 1 }
+        if row[sparse_col].trim_view().len() == 0 && row[dense_col].trim_view().len() > 0 { blank_sparse_dense_rows += 1 }
     }
     if blank_sparse_dense_rows * 2 < non_empty_rows { return false }
     let long_dense_cells: u64 = 0
@@ -1370,14 +1370,14 @@ pub fn detect_row_stripe_table(items: [TextItem], group_rects: [(f32, f32, f32, 
     let non_empty_rows: u64 = 0
     for row in cells {
         let any = false
-        for c in row { if c.trim().len() > 0 { any = true; break } }
+        for c in row { if c.trim_view().len() > 0 { any = true; break } }
         if any { non_empty_rows += 1 }
     }
     if non_empty_rows < 2 { return .None }
     let total_cells = (num_cols * num_rows).to_f32()
     let non_empty_cells: u64 = 0
     for row in cells {
-        for c in row { if c.trim().len() > 0 { non_empty_cells += 1 } }
+        for c in row { if c.trim_view().len() > 0 { non_empty_cells += 1 } }
     }
     let content_ratio = non_empty_cells.to_f32() / total_cells
     if content_ratio < 0.40 { return .None }
@@ -1390,7 +1390,7 @@ pub fn detect_row_stripe_table(items: [TextItem], group_rects: [(f32, f32, f32, 
     let first_col: Option<u64> = .None
     for col in 0..num_cols {
         let any = false
-        for row in cells { if col < row.len() && row[col].trim().len() > 0 { any = true; break } }
+        for row in cells { if col < row.len() && row[col].trim_view().len() > 0 { any = true; break } }
         if any { first_col = .Some(col); break }
     }
     let last_col: Option<u64> = .None
@@ -1398,7 +1398,7 @@ pub fn detect_row_stripe_table(items: [TextItem], group_rects: [(f32, f32, f32, 
     while col > 0 {
         col -= 1
         let any = false
-        for row in cells { if col < row.len() && row[col].trim().len() > 0 { any = true; break } }
+        for row in cells { if col < row.len() && row[col].trim_view().len() > 0 { any = true; break } }
         if any { last_col = .Some(col); break }
     }
     if first_col is .None || last_col is .None { return .None }
@@ -1407,7 +1407,7 @@ pub fn detect_row_stripe_table(items: [TextItem], group_rects: [(f32, f32, f32, 
     if !(last_col > first_col) { return .None }
     for col in first_col..=last_col {
         let any = false
-        for row in cells { if col < row.len() && row[col].trim().len() > 0 { any = true; break } }
+        for row in cells { if col < row.len() && row[col].trim_view().len() > 0 { any = true; break } }
         if !any { return .None }
     }
     let out_edges = col_edges.clone()
@@ -1521,7 +1521,7 @@ pub fn has_external_segmented_bar_labels(items: [TextItem], page: u32, geometry:
         let row_top = band.1
         let has_label = false
         for item in items {
-            if item.page != page || item.text.trim().len() == 0 { continue }
+            if item.page != page || item.text.trim_view().len() == 0 { continue }
             let item_left = std.f32.min(item.x, item.x + item.width)
             let item_right = std.f32.max(item.x, item.x + item.width)
             let item_center_x = (item_left + item_right) / 2.0
@@ -1789,7 +1789,7 @@ pub fn detect_row_stripe_table_from_cell_rects(items: [TextItem], group_rects: [
     let non_empty_rows: u64 = 0
     for row in cells {
         let any = false
-        for c in row { if c.trim().len() > 0 { any = true; break } }
+        for c in row { if c.trim_view().len() > 0 { any = true; break } }
         if any { non_empty_rows += 1 }
     }
     if non_empty_rows < 2 { return .None }
@@ -1797,7 +1797,7 @@ pub fn detect_row_stripe_table_from_cell_rects(items: [TextItem], group_rects: [
     let total_cells = (num_cols * num_rows).to_f32()
     let non_empty_cells: u64 = 0
     for row in cells {
-        for c in row { if c.trim().len() > 0 { non_empty_cells += 1 } }
+        for c in row { if c.trim_view().len() > 0 { non_empty_cells += 1 } }
     }
     let density = if total_cells > 0.0 { non_empty_cells.to_f32() / total_cells } else { 0.0 }
     if density < 0.25 { return .None }
@@ -1829,7 +1829,7 @@ pub fn detect_row_stripe_table_from_cell_rects(items: [TextItem], group_rects: [
             for c in 0..num_cols {
                 let n: u64 = 0
                 for row in cells {
-                    if c < row.len() && row[c].trim().len() > 0 { n += 1 }
+                    if c < row.len() && row[c].trim_view().len() > 0 { n += 1 }
                 }
                 if n >= 2 { filled_cols += 1 }
             }
@@ -1861,7 +1861,7 @@ pub fn collapse_multiline_description_rows(cells: Vec<Vec<str>>, row_edges: Vec<
     for row in cells {
         let has = false
         for c in 0..description_col {
-            if c < row.len() && row[c].trim().len() > 0 { has = true; break }
+            if c < row.len() && row[c].trim_view().len() > 0 { has = true; break }
         }
         if has { labeled_rows += 1 }
     }
@@ -1876,23 +1876,23 @@ pub fn collapse_multiline_description_rows(cells: Vec<Vec<str>>, row_edges: Vec<
         let desc_text = if description_col < row.len() { row[description_col].trim() } else { "" }
         let left_label = false
         for c in 0..description_col {
-            if c < row.len() && row[c].trim().len() > 0 { left_label = true; break }
+            if c < row.len() && row[c].trim_view().len() > 0 { left_label = true; break }
         }
         let non_desc_non_empty: u64 = 0
         for c in 0..row.len() {
-            if c != description_col && row[c].trim().len() > 0 { non_desc_non_empty += 1 }
+            if c != description_col && row[c].trim_view().len() > 0 { non_desc_non_empty += 1 }
         }
         let is_description_continuation = row_idx > 0 && desc_text.len() > 0 && !left_label && non_desc_non_empty == 0 && new_cells.len() > 0
         let only_first_col = true
         for c in 0..row.len() {
-            if c != 0 && row[c].trim().len() > 0 { only_first_col = false; break }
+            if c != 0 && row[c].trim_view().len() > 0 { only_first_col = false; break }
         }
         let is_header_continuation = row_idx > 0 && only_first_col && row.len() > 0
-            && row[0].trim().len() > 0 && std.text.char_count(row[0].trim()) <= 24 && new_cells.len() > 0
+            && row[0].trim_view().len() > 0 && std.text.char_count(row[0].trim()) <= 24 && new_cells.len() > 0
         if is_header_continuation {
             let prev = new_cells[new_cells.len() - 1]
             let prev_filled: u64 = 0
-            for c in prev { if c.trim().len() > 0 { prev_filled += 1 } }
+            for c in prev { if c.trim_view().len() > 0 { prev_filled += 1 } }
             if prev_filled < 2 { is_header_continuation = false }
         }
         if is_description_continuation || is_header_continuation {
@@ -1901,7 +1901,7 @@ pub fn collapse_multiline_description_rows(cells: Vec<Vec<str>>, row_edges: Vec<
                 for col in 0..row.len() {
                     let text = row[col].trim()
                     if text.len() == 0 { continue }
-                    if new_cells[pi][col].trim().len() > 0 { new_cells[pi][col].push(" ") }
+                    if new_cells[pi][col].trim_view().len() > 0 { new_cells[pi][col].push(" ") }
                     new_cells[pi][col].push(text)
                 }
             }
@@ -1964,14 +1964,14 @@ pub fn detect_merged_cluster_table(items: [TextItem], all_rects: [(f32, f32, f32
     let non_empty_rows: u64 = 0
     for row in cells {
         let any = false
-        for c in row { if c.trim().len() > 0 { any = true; break } }
+        for c in row { if c.trim_view().len() > 0 { any = true; break } }
         if any { non_empty_rows += 1 }
     }
     if non_empty_rows < 2 { return .None }
     let total_cells = (num_cols * num_rows).to_f32()
     let non_empty_cells: u64 = 0
     for row in cells {
-        for c in row { if c.trim().len() > 0 { non_empty_cells += 1 } }
+        for c in row { if c.trim_view().len() > 0 { non_empty_cells += 1 } }
     }
     let content_ratio = non_empty_cells.to_f32() / total_cells
     if content_ratio < 0.40 { return .None }
@@ -1983,7 +1983,7 @@ pub fn detect_merged_cluster_table(items: [TextItem], all_rects: [(f32, f32, f32
     if has_dominant_prose_cell(cells) { return .None }
     for col in 0..num_cols {
         let any = false
-        for row in cells { if col < row.len() && row[col].trim().len() > 0 { any = true; break } }
+        for row in cells { if col < row.len() && row[col].trim_view().len() > 0 { any = true; break } }
         if !any { return .None }
     }
     let column_centers: Vec<f32> = []

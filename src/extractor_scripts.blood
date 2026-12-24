@@ -25,7 +25,7 @@ pub struct ScriptRun {
 }
 
 priv fn is_script_participant(item: TextItem) -> bool {
-    (item.item_type is .Text || item.item_type is .Link { .. }) && item.font_size > 0.0 && item.text.trim().len() > 0
+    (item.item_type is .Text || item.item_type is .Link { .. }) && item.font_size > 0.0 && item.text.trim_view().len() > 0
 }
 
 priv fn is_script_marker_symbol(c: u32) -> bool {
@@ -38,7 +38,7 @@ priv fn is_script_marker_symbol(c: u32) -> bool {
 }
 
 priv fn is_script_glyph_text(text: str) -> bool {
-    if text.trim().len() != text.len() { return false }
+    if text.trim_view().len() != text.len() { return false }
     let chars: u64 = 0
     let letters: u64 = 0
     for c in text.chars() {
@@ -120,9 +120,7 @@ priv fn detect_script_runs(items: Vec<TextItem>) -> Vec<ScriptRun> {
     for idx in 0..items.len() {
         if is_script_participant(items[idx]) {
             let page = items[idx].page
-            let cur = by_page.lookup(page) ?? []
-            cur.push(idx)
-            by_page.insert(page, cur)
+            by_page.push_entry(page, idx)
         }
     }
     let pages: Vec<u32> = []
@@ -132,18 +130,8 @@ priv fn detect_script_runs(items: Vec<TextItem>) -> Vec<ScriptRun> {
     let runs: Vec<ScriptRun> = []
     for pi in 0..pages.len() {
         let page = pages[pi]
-        let by_y = by_page.lookup(page) ?? []
-        // Stable sort by y ascending.
-        for a in 1..by_y.len() {
-            let key = by_y[a]
-            let ky = items[key].y
-            let b = a
-            while b > 0 && pdf_inspector.math.f32_total_cmp(items[by_y[b - 1u64]].y, ky) is .Greater {
-                by_y[b] = by_y[b - 1u64]
-                b -= 1
-            }
-            by_y[b] = key
-        }
+        let by_y = by_page.remove(page) ?? []
+        by_y.sort_by { a, b => pdf_inspector.math.f32_total_cmp(items[a].y, items[b].y) }
         let max_fs: f32 = 0.0
         for k in 0..by_y.len() {
             let fs = items[by_y[k]].font_size
@@ -156,38 +144,33 @@ priv fn detect_script_runs(items: Vec<TextItem>) -> Vec<ScriptRun> {
             let idx = by_y[k]
             if is_script_glyph_text(items[idx].text) { glyphs.push(idx) }
         }
-        // Stable sort by x then y.
-        for a in 1..glyphs.len() {
-            let key = glyphs[a]
-            let kx = items[key].x
-            let ky = items[key].y
-            let b = a
-            while b > 0 {
-                let prev = glyphs[b - 1u64]
-                let px = items[prev].x
-                let py = items[prev].y
-                let cx = pdf_inspector.math.f32_total_cmp(px, kx)
-                let after = if cx is .Greater { true }
-                    else if cx is .Less { false }
-                    else { pdf_inspector.math.f32_total_cmp(py, ky) is .Greater }
-                if !after { break }
-                glyphs[b] = prev
-                b -= 1
-            }
-            glyphs[b] = key
+        glyphs.sort_by { a, b =>
+            let cx = pdf_inspector.math.f32_total_cmp(items[a].x, items[b].x)
+            if cx is .Equal { pdf_inspector.math.f32_total_cmp(items[a].y, items[b].y) } else { cx }
         }
         let chains: Vec<Vec<u64>> = []
+        let chain_right: Vec<f32> = []
+        let active: Vec<u64> = []
         for gi in 0..glyphs.len() {
             let g = glyphs[gi]
             let glyph = items[g]
+            let glyph_right = script_item_right(glyph)
+            let prune_below = glyph.x - max_fs * SCRIPT_CHAIN_GAP
+            let kept: Vec<u64> = []
+            for ai in 0..active.len() {
+                let ci = active[ai]
+                if chain_right[ci] >= prune_below { kept.push(ci) }
+            }
+            active = kept
             let joined: Option<u64> = .None
-            let ci = chains.len()
-            while ci > 0 {
-                ci -= 1
+            let ai = active.len()
+            while ai > 0 {
+                ai -= 1
+                let ci = active[ai]
                 let chain = chains[ci]
                 let last = items[chain[chain.len() - 1u64]]
                 let fs = std.f32.max(last.font_size, glyph.font_size)
-                let gap = glyph.x - script_item_right(last)
+                let gap = glyph.x - chain_right[ci]
                 if std.f32.abs(last.y - glyph.y) <= SCRIPT_RUN_BASELINE_TOL
                     && std.f32.abs(last.font_size - glyph.font_size) <= fs * SCRIPT_RUN_SIZE_STEP
                     && gap <= fs * SCRIPT_CHAIN_GAP
@@ -199,8 +182,16 @@ priv fn detect_script_runs(items: Vec<TextItem>) -> Vec<ScriptRun> {
             }
             if joined is .Some(ci) {
                 chains[ci].push(g)
+                chain_right[ci] = glyph_right
+                let pos: Option<u64> = .None
+                for ai in 0..active.len() { if active[ai] == ci { pos = .Some(ai); break } }
+                if pos is .Some(p) { let _ = active.remove(p) ?? 0u64 }
+                active.push(ci)
             } else {
+                let ci = chains.len()
                 chains.push([g])
+                chain_right.push(glyph_right)
+                active.push(ci)
             }
         }
 
@@ -225,8 +216,7 @@ priv fn detect_script_runs(items: Vec<TextItem>) -> Vec<ScriptRun> {
             }
 
             // Nearest anchor wins; on a tie the preceding word does.
-            let lo: u64 = 0
-            while lo < by_y.len() && items[by_y[lo]].y < first.y - window { lo += 1 }
+            let lo = lower_bound_item_y(items, by_y, first.y - window)
             let best_gap: f32 = 0.0
             let best_anchor: Option<u64> = .None
             let best_left = false
@@ -396,7 +386,7 @@ priv fn apply_script_runs(items: Vec<TextItem>, runs: Vec<ScriptRun>) -> Vec<Tex
 pub fn merge_scripts(items: Vec<TextItem>) -> Vec<TextItem> {
     if items.len() < 2 { return items.clone() }
     let line_groups = group_fragments_into_lines(items)
-    let ordered: Vec<TextItem> = []
+    let ordered: Vec<TextItem> = Vec.with_capacity<TextItem>(items.len())
     for gi in 0..line_groups.len() {
         let fl = line_groups[gi]
         let group: Vec<TextItem> = Vec.with_capacity<TextItem>(fl.fragments.len())

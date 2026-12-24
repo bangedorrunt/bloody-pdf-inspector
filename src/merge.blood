@@ -163,7 +163,7 @@ pub fn should_preserve_overlapping_stream_order(group: Vec<TextItem>) -> bool {
     if group.len() < 3u64 { return false }
     let first_idx: i64 = -1
     for i in 0..group.len() {
-        if group[i].text.trim().len() > 0 { first_idx = i.to_i64(); break }
+        if group[i].text.trim_view().len() > 0 { first_idx = i.to_i64(); break }
     }
     if first_idx < 0 { return false }
     let first = group[first_idx.to_u64()]
@@ -177,7 +177,7 @@ pub fn should_preserve_overlapping_stream_order(group: Vec<TextItem>) -> bool {
     let max_font_size = first.font_size
     for i in 0..group.len() {
         let it = group[i]
-        if it.text.trim().len() > 0 { nonempty_count += 1 }
+        if it.text.trim_view().len() > 0 { nonempty_count += 1 }
         if std.f32.abs(it.font_size - first.font_size) > first.font_size * 0.25 { return false }
         if it.font_size > max_font_size { max_font_size = it.font_size }
         for ch in it.text.chars() {
@@ -239,7 +239,7 @@ pub fn should_preserve_overlapping_stream_order(group: Vec<TextItem>) -> bool {
                 while k2 > bullet_index.to_u64() + 1u64 {
                     k2 -= 1
                     let it = group[k2]
-                    if it.text.trim().len() > 0 {
+                    if it.text.trim_view().len() > 0 {
                         if count_cps(it.text.trim()) <= 8u64 && has_phrase_continuation_shape(next.text) {
                             has_near_bullet = true
                         }
@@ -776,7 +776,7 @@ pub fn merge_text_items_with_clips_replaced(
         }
         groups[b] = key
     }
-    let merged: Vec<TextItem> = []
+    let merged: Vec<TextItem> = Vec.with_capacity<TextItem>(items.len())
     for gi in 0..groups.len() {
         let lg = groups[gi]
         let group = lg.group
@@ -812,8 +812,8 @@ pub fn merge_text_items_with_clips_replaced(
                 if gap > x_gap_max { break }
                 if gap < -first.font_size * 0.5 && !lg.preserve_stream_order && !is_zero_width_mark(next) { break }
                 if separated_runs(group[j - 1u64], lg.clips[j - 1u64], next, lg.clips[j]) { break }
-                let digits_prev = text.trim().len() > 0 && all_digits(text.trim())
-                let digits_next = next_text.trim().len() > 0 && all_digits(next_text.trim())
+                let digits_prev = text.trim_view().len() > 0 && all_digits(text.trim())
+                let digits_next = next_text.trim_view().len() > 0 && all_digits(next_text.trim())
                 if !lg.preserve_stream_order && std.f32.abs(next.y - first.y) > first.font_size * 0.3
                     && gap < -effective_merge_width(next) * 0.5 && digits_prev && digits_next
                 {
@@ -833,7 +833,7 @@ pub fn merge_text_items_with_clips_replaced(
                 } else {
                     first.font_size * 0.08
                 }
-                let needs_bullet_space = lg.preserve_stream_order && is_standalone_bullet_text(text) && next_text.trim().len() > 0
+                let needs_bullet_space = lg.preserve_stream_order && is_standalone_bullet_text(text) && next_text.trim_view().len() > 0
                 let effective_threshold = threshold
                 if tracked is .Some((run_end, floor)) && j <= run_end {
                     effective_threshold = floor

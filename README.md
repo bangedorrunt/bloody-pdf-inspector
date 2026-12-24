@@ -5,16 +5,20 @@ A pure-Blood port of [firecrawl/pdf-inspector](https://github.com/firecrawl/pdf-
 no FFI, no network: the library, CLI, verification harness, and fixtures are all
 Blood.
 
-**Status: Phase 1 — layout, tables, Markdown, bidi/RTL, base-14 metrics,
-embedded glyph names, and verification.** The core PDF loader,
-encodings/fonts, content-stream interpreter, text extractor, detector,
-layout/reading order, table detection/formatting, Markdown pipeline, full
-bidi/RTL resolution, base-14 Symbol/ZapfDingbats metrics, embedded TrueType
-glyph-name resolution, Adobe Korea1 CMap, underline/strikeout detection,
-layout complexity, per-page extraction, CLI, `pkg/verify` models, property
-tests, and gated differential harness are implemented and green. Structure-tree
-roles/tagged tables, region/table public APIs, math, and OCR/vision remain
-deferred to later phases and are listed under **Documented gaps** below.
+**Status: Phase 2 complete — full parity with the vendored reference on the
+46-fixture corpus.** The loader (encryption/decryption, xref repair, form bbox
+repair, overlong numerals, stream filters/predictors), encodings/fonts/CMaps
+(full 4,532-entry glyph table, 168 embedded bcmaps, Type1 builtin encodings,
+TrueType/CFF metadata, ToUnicode variable-length/3-byte/subset/control-repair),
+content-stream interpreter (Form XObjects, inline images, ActualText, painted
+bold/colour/strikeout, clip boundaries, word gaps, underline/strikeout),
+extractor pipeline (merge, scripts, links, AcroForm fields, positioned APIs,
+display frame, page box), detector (reference content scan, form recursion,
+inline images, masks, budgets, font fallback), layout/reading order, table
+detection/formatting, Markdown pipeline, Phase 2 APIs (structure tree/tagged
+tables, region text/table extraction, vector grid, math/LaTeX, form bbox
+widening), CLI, `pkg/verify` models, property tests, and the gated differential
+harness are implemented and green.
 
 The Rust reference is vendored under `reference/pdf-inspector/` (source,
 license, pinned commit) for comparison only; it is not built or linked by this
@@ -23,10 +27,10 @@ port. Reference fixtures live in `fixtures/`, reference Markdown snapshots in
 
 ## Requirements
 
-- Blood 0.0.19 (`export PATH="$HOME/.blood/bin:$PATH"`).
+- Blood 0.0.21 (`export PATH="$HOME/.blood/bin:$PATH"`).
 - Built-in `pkg/pdf` (resolved from the Blood package registry; see
   `package.lock`) for PDF object parsing. Missing pieces — ASCII85/LZW/
-  RunLength filters, Flate raw-deflate fallback, encryption detection, xref
+  RunLength filters, Flate raw-deflate fallback, encryption/decryption, xref
   repair with object-stream expansion, lenient page-tree collection, content
   tokenizer, fonts/CMaps — are implemented in this repo.
 - `pkg/verify` (test dependency) for property tests and the verification models.
@@ -38,8 +42,8 @@ port. Reference fixtures live in `fixtures/`, reference Markdown snapshots in
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check                         # type/ownership/effect check
-blood test                          # 169 tests: unit, fixture, snapshot, property, verify models
-blood lint src cli/src              # 0 warnings
+blood test                          # 1092 tests: unit, fixture, snapshot, property, verify models
+blood lint src cli/src              # exit 0; advice-only diagnostics (see Lint below)
 blood build pdf_inspector.main -o pdf_inspector
 ./pdf_inspector --version           # pdf_inspector 0.1.0
 ./pdf_inspector pdf2md --raw fixtures/base_encoding_without_differences.pdf
@@ -52,18 +56,46 @@ scripts/build-release.sh            # optimized release binary: LTO + PGO traine
 `blood test` exits 2 when no test matches a filter; use `blood test --list` to
 see test names. The built binary is ignored by git (`/pdf_inspector`).
 
+**Lint:** `blood lint src cli/src` exits 0 and prints advice-only diagnostics
+(no warnings or errors). `blood-lint.json` allows `unwired_export` and
+`clone_in_loop`; the remaining advice covers style suggestions such as
+`unmarked_copy`, `manual_for_else`, `needless_clone`, `indexed_for_mut`,
+`large_copy_struct`, and `shadowed_param`.
+
+## Differential harness
+
 The differential harness runs only with `PDFI_DIFF=1`. It expects the Rust
 reference binaries at `~/.capy/work/pdfi-ref/pdf-inspector/target/release/`
-(override with `PDFI_REF_DIR`), uses a temporary directory, and compares:
+(override with `PDFI_REF_DIR`), uses a temporary directory, and compares all 46
+fixtures:
 
 - detector JSON (`pdf_type`, `page_count`, `pages_needing_ocr`,
-  `ocr_reasons_by_page`, `confidence`, `title`, `author`) on all 46 fixtures;
-- Markdown (`pdf2md --raw`) on the 17 parity fixtures (the five Phase 0
-  fixtures plus the 12 previously deferred snapshots closed in Phase 1).
+  `ocr_reasons_by_page`, `confidence`, `title`, `author`, and the full detect
+  schema fields);
+- Markdown (`pdf2md --raw`) on all 46 fixtures;
+- `pdf2md --raw` exit codes on all 46 fixtures;
+- `pdf2md --json` schema keys and core fields (`markdown_length`,
+  `pages_with_tables`, `pages_with_columns`, `is_complex`, `has_encoding_issues`,
+  `pages_needing_ocr`, `ocr_reasons_by_page`, document info).
 
-Current result: **46/46 detector fixtures match, 17/17 Markdown parity fixtures
-match**, 1 Markdown snapshot deferred (`2013-app2`, tagged structure-tree table)
-and reported as a note.
+Current result:
+
+- detector parity: **45/46 fixtures match**, 1 documented divergence
+  (`shinagawa_identity_h`);
+- markdown parity: **45/46 fixtures match**, 1 documented divergence
+  (`shinagawa_identity_h`);
+- `pdf2md --raw` exit codes: **46/46 match**;
+- JSON schema parity: **0 issues** (only the documented `shinagawa_identity_h`
+  fields differ).
+
+`--items-json` was also compared against the reference binary on all 46
+fixtures: **45/46 are byte-identical**; only `shinagawa_identity_h` differs
+(documented below). The 16 synthetic fixtures under `fixtures/synth/` cover
+LZW KwKwK/clear/table-full, Form-only/nested/own-resource text, inline images,
+rotated pages, ActualText (inline/FFFD/named/nested), links, and zero-page
+PDFs; all match the reference except the two documented ActualText
+spec-correctness divergences below. TIFF predictor cases are covered by unit
+tests in `src/regression_predictor_tests.blood`.
 
 ## Benchmarks
 
@@ -78,37 +110,103 @@ scripts/build-release.sh            # PGO + LTO release build -> ./pdf_inspector
 python3 scripts/bench.py --samples 5 --warmup 1 --json bench.json
 ```
 
-Measured on Mikasa (Apple M4 Max, macOS arm64), release builds, 5 samples,
-median wall time:
+Measured on Mikasa (Apple M4 Max, macOS arm64), release PGO+LTO build, 5
+samples, median wall time:
 
-| Benchmark | Blood | Rust | Speedup |
+| Fixture | detect Blood ms | detect Rust ms | detect speedup | pdf2md Blood ms | pdf2md Rust ms | pdf2md speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| `2013-app2` | 5.6 | 11.6 | 2.06x | 27.9 | 41.0 | 1.47x |
+| `accessory_building_permit_prose_frame` | 4.4 | 5.1 | 1.15x | 10.1 | 17.3 | 1.71x |
+| `author_block_superscripts` | 2.3 | 3.8 | 1.63x | 3.4 | 7.0 | 2.02x |
+| `bare_name_struct` | 2.4 | 3.6 | 1.50x | 2.7 | 6.8 | 2.50x |
+| `base_encoding_without_differences` | 2.3 | 3.6 | 1.58x | 2.9 | 6.7 | 2.27x |
+| `bits_pilani_feedback` | 151.3 | 266.4 | 1.76x | 13543.1 | 32547.7 | 2.40x |
+| `broken_startxref_pointer` | 2.9 | 4.2 | 1.43x | 4.4 | 10.1 | 2.32x |
+| `cropbox_offset_origin` | 2.9 | 4.1 | 1.44x | 3.2 | 7.7 | 2.40x |
+| `encrypted-secret123` | 6.0 | 7.8 | 1.30x | 5.8 | 7.5 | 1.30x |
+| `firecrawl_docs_tagged` | 3.9 | 6.2 | 1.58x | 10.7 | 17.5 | 1.64x |
+| `font_metadata_faces` | 3.3 | 4.7 | 1.41x | 4.5 | 9.4 | 2.10x |
+| `forecast_table_chart` | 3.1 | 4.8 | 1.58x | 4.4 | 10.0 | 2.28x |
+| `glyph_names_in_embedded_fonts` | 2.8 | 4.5 | 1.60x | 3.2 | 8.4 | 2.59x |
+| `government_positions_women` | 3.2 | 5.1 | 1.57x | 4.9 | 11.9 | 2.43x |
+| `greencomp_competence` | 4.5 | 4.8 | 1.07x | 26.9 | 44.8 | 1.67x |
+| `handmade-mixed` | 2.8 | 4.1 | 1.45x | 6.1 | 14.5 | 2.37x |
+| `hebrew_visual_order` | 2.7 | 4.2 | 1.54x | 5.5 | 14.0 | 2.54x |
+| `ligature_glyph_names` | 3.0 | 4.2 | 1.39x | 6.7 | 15.7 | 2.35x |
+| `math_scripts` | 2.6 | 4.6 | 1.75x | 7.0 | 24.0 | 3.42x |
+| `multiline_indent_cell_rect_grid` | 35.1 | 78.8 | 2.25x | 1092.3 | 1832.0 | 1.68x |
+| `nexo-price-en` | 4.8 | 5.0 | 1.04x | 9.6 | 14.6 | 1.52x |
+| `p1244-1996` | 3.6 | 5.7 | 1.60x | 8.1 | 14.3 | 1.78x |
+| `real-estate-pricing` | 4.6 | 6.2 | 1.36x | 10.1 | 17.8 | 1.76x |
+| `rotated_margin_stamp` | 2.8 | 4.1 | 1.45x | 2.9 | 7.4 | 2.51x |
+| `rtl_arabic_presentation_forms` | 3.0 | 4.4 | 1.47x | 3.2 | 8.1 | 2.48x |
+| `rtl_hebrew_glyph_by_glyph` | 2.7 | 4.4 | 1.64x | 3.6 | 8.4 | 2.34x |
+| `rtl_hebrew_invisible_logical_words` | 3.1 | 4.2 | 1.34x | 3.0 | 4.9 | 1.60x |
+| `rtl_hebrew_visual_words` | 2.8 | 4.7 | 1.68x | 3.8 | 9.0 | 2.36x |
+| `rtl_hebrew_visual_words_in_reading_order` | 3.0 | 4.3 | 1.46x | 3.7 | 9.6 | 2.61x |
+| `rtl_mixed_direction` | 2.7 | 4.8 | 1.78x | 4.3 | 9.8 | 2.31x |
+| `scan_with_native_header_text` | 2.9 | 4.2 | 1.47x | 3.3 | 5.6 | 1.67x |
+| `shannon-entropy-p1-2` | 3.4 | 4.9 | 1.46x | 8.4 | 14.8 | 1.75x |
+| `shifted_cipher_tounicode` | 3.9 | 5.6 | 1.43x | 8.4 | 15.8 | 1.88x |
+| `shinagawa_identity_h` (documented divergence) | 4.6 | 4.7 | 1.02x | 10.2 | 7.3 | 0.72x |
+| `stacked_header_glyph_runs` | 3.0 | 4.0 | 1.35x | 3.3 | 7.6 | 2.28x |
+| `stacked_header_string_runs` | 2.7 | 4.5 | 1.64x | 3.5 | 8.1 | 2.30x |
+| `symbol_builtin_encoding` | 2.8 | 4.0 | 1.42x | 5.3 | 9.3 | 1.76x |
+| `td9264` | 3.5 | 5.9 | 1.69x | 11.4 | 19.0 | 1.67x |
+| `text_page_with_watermark_image` | 2.7 | 3.9 | 1.42x | 3.9 | 8.7 | 2.23x |
+| `thermo-freon12` | 3.1 | 5.1 | 1.64x | 7.2 | 13.3 | 1.84x |
+| `tnagriculture_06_12` | 4.1 | 5.9 | 1.42x | 15.7 | 25.1 | 1.60x |
+| `upstage_key_functions` | 3.8 | 5.0 | 1.33x | 10.1 | 40.1 | 3.98x |
+| `vector_outlined_text_with_caption` | 3.1 | 4.7 | 1.53x | 7.6 | 17.7 | 2.34x |
+| `wired_header_data_misalign` | 3.3 | 5.2 | 1.57x | 11.2 | 32.4 | 2.88x |
+| `wireless_dense_no_rects` | 3.1 | 4.5 | 1.45x | 8.6 | 21.3 | 2.47x |
+| `wireless_two_col_no_rects` | 3.0 | 5.0 | 1.67x | 11.1 | 24.9 | 2.24x |
+| **Total** | **333.3** | **561.1** | **1.68x** | **14957.4** | **35028.7** | **2.34x** |
+
+CLI startup and repeated runs:
+
+| Benchmark | Blood ms | Rust ms | speedup |
 |---|---:|---:|---:|
-| detect-pdf total (46 fixtures) | 313.1 ms | 548.4 ms | 1.75x |
-| pdf2md total (46 fixtures) | 7521.1 ms | 30717.2 ms | 4.08x |
-| detect bits_pilani_feedback (6.2 MB, 430 pages) | 161.4 ms | 276.5 ms | 1.71x |
-| detect multiline_indent_cell_rect_grid (1.7 MB) | 34.1 ms | 74.3 ms | 2.18x |
-| pdf2md bits_pilani_feedback | 6845.4 ms | 28429.5 ms | 4.15x |
-| pdf2md multiline_indent_cell_rect_grid | 473.5 ms | 1821.5 ms | 3.85x |
-| startup: --help | 2.3 ms | 3.4 ms | 1.48x |
-| repeated: detect small x20 | 57.7 ms | 92.8 ms | 1.61x |
-| repeated: pdf2md medium x10 | 77.8 ms | 138.7 ms | 1.78x |
+| startup: help | 7.7 | 16.4 | 2.11x |
+| startup: no args | 6.9 | 7.9 | 1.15x |
+| repeated: detect small x20 | 95.7 | 167.3 | 1.75x |
+| repeated: detect medium x10 | 61.6 | 102.1 | 1.66x |
+| repeated: pdf2md medium x10 | 94.2 | 192.2 | 2.04x |
 
-Every fixture and every benchmark is faster in Blood; the smallest per-file
-margin is 1.42x (CLI startup). Parity stays 46/46 detector and 17/17 Markdown
-(`2013-app2` deferred).
+`shinagawa_identity_h` is the documented intentional divergence: Blood decodes
+the embedded Adobe-Japan1-UCS2 CMap and emits the real text, while the Rust
+reference reports garbled text and routes the page to OCR (so its `pdf2md`
+output is empty and its `pdf2md` time is lower). Every other fixture is faster
+in Blood on both `detect` and `pdf2md`; aggregate speedups are 1.68x for
+`detect` and 2.34x for `pdf2md`.
+
 
 ## Library API
 
-Namespace `pdf_inspector` (`src/lib.blood`):
+Namespace `pdf_inspector` (`src/lib.blood`, `src/extractor_pipeline.blood`,
+`src/regions.blood`, `src/tables_struct.blood`, `src/structure_tree.blood`,
+`src/vector_grid.blood`, `src/math.blood`):
 
 ```blood
 // Memory entry points
 process_pdf_mem(buffer: [u8]) -> Result<PdfProcessResult, PdfError>
 detect_pdf_mem(buffer: [u8]) -> Result<PdfProcessResult, PdfError>
 process_pdf_mem_with_options(buffer: [u8], options: PdfOptions) -> Result<PdfProcessResult, PdfError>
+process_pdf_mem_with_options_timed(buffer: [u8], options: PdfOptions) -> Result<PdfProcessResult, PdfError> needs { std.sys.Clock }
 process_pdf_mem_with_config(buffer: [u8], config: DetectionConfig, markdown_options: MarkdownOptions) -> Result<PdfProcessResult, PdfError>
 classify_pdf_mem(buffer: [u8]) -> Result<PdfClassification, PdfError>
+detect_pdf_type_mem(buffer: [u8]) -> Result<PdfTypeResult, PdfError>
+detect_pdf_type_mem_with_config(buffer: [u8], config: DetectionConfig) -> Result<PdfTypeResult, PdfError>
+estimate_page_count_from_bytes(buffer: [u8]) -> u32
 extract_pages_markdown_mem(buffer: [u8], pages: Option<Vec<u32>>) -> Result<PagesExtractionResult, PdfError>
+extract_text_mem(buffer: [u8]) -> Result<str, PdfError>
+extract_text_with_positions_mem(buffer: [u8]) -> Result<Vec<TextItem>, PdfError>
+extract_text_with_positions_mem_pages(buffer: [u8], page_filter: Option<Vec<u32>>) -> Result<Vec<TextItem>, PdfError>
+extract_text_with_positions_mem_in_frame(buffer: [u8], page_filter: Option<Vec<u32>>, frame: PositionFrame) -> Result<Vec<TextItem>, PdfError>
+extract_text_with_positions_mem_with_options(buffer: [u8], page_filter: Option<Vec<u32>>, options: PositionOptions) -> Result<Vec<TextItem>, PdfError>
+extract_text_with_positions_and_rotations_mem(buffer: [u8]) -> Result<(Vec<TextItem>, Map<u32, PageRotation>), PdfError>
+extract_text_with_positions_and_rotations_mem_in_frame(buffer: [u8], page_filter: Option<Vec<u32>>, frame: PositionFrame) -> Result<(Vec<TextItem>, Map<u32, PageRotation>), PdfError>
+extract_text_with_positions_and_rotations_mem_with_options(buffer: [u8], page_filter: Option<Vec<u32>>, options: PositionOptions) -> Result<(Vec<TextItem>, Map<u32, PageRotation>), PdfError>
 
 // File entry points (need { std.sys.Fs })
 process_pdf(path: str) -> Result<PdfProcessResult, PdfError>
@@ -116,71 +214,149 @@ detect_pdf(path: str) -> Result<PdfProcessResult, PdfError>
 process_pdf_with_options(path: str, options: PdfOptions) -> Result<PdfProcessResult, PdfError>
 process_pdf_with_config(path: str, config: DetectionConfig, markdown_options: MarkdownOptions) -> Result<PdfProcessResult, PdfError>
 process_pdf_with_config_pages(path: str, config: DetectionConfig, markdown_options: MarkdownOptions, page_filter: Option<Vec<u32>>) -> Result<PdfProcessResult, PdfError>
+detect_pdf_type(path: str) -> Result<PdfTypeResult, PdfError>
+detect_pdf_type_with_config(path: str, config: DetectionConfig) -> Result<PdfTypeResult, PdfError>
 extract_pages_markdown(path: str, pages: Option<Vec<u32>>) -> Result<PagesExtractionResult, PdfError>
+extract_text(path: str) -> Result<str, PdfError>
+extract_text_with_positions(path: str) -> Result<Vec<TextItem>, PdfError>
+extract_text_with_positions_pages(path: str, page_filter: Option<Vec<u32>>) -> Result<Vec<TextItem>, PdfError>
+extract_text_with_positions_pages_with_password(path: str, page_filter: Option<Vec<u32>>, password: Option<str>) -> Result<Vec<TextItem>, PdfError>
+extract_text_with_positions_pages_with_password_frame(path: str, page_filter: Option<Vec<u32>>, password: Option<str>, frame: PositionFrame) -> Result<Vec<TextItem>, PdfError>
+
+// Phase 2 APIs
+extract_structure_elements_mem(buffer: [u8], pages: Option<Vec<u32>>) -> Result<Vec<StructureElement>, PdfError>
+extract_structure_elements(path: str, pages: Option<Vec<u32>>) -> Result<Vec<StructureElement>, PdfError>
+extract_text_in_regions_mem(buffer: [u8], page_regions: Vec<(u32, Vec<[f32; 4]>)>) -> Result<Vec<PageRegionResult>, PdfError>
+extract_text_in_regions_mem_in_frame(buffer: [u8], page_regions: Vec<(u32, Vec<[f32; 4]>)>, frame: PositionFrame) -> Result<Vec<PageRegionResult>, PdfError>
+extract_text_in_regions_mem_with_options(buffer: [u8], page_regions: Vec<(u32, Vec<[f32; 4]>)>, options: PositionOptions) -> Result<Vec<PageRegionResult>, PdfError>
+extract_tables_in_regions_mem(buffer: [u8], page_regions: Vec<(u32, Vec<[f32; 4]>)>) -> Result<Vec<PageRegionResult>, PdfError>
+extract_tables_in_regions_mem_in_frame(buffer: [u8], page_regions: Vec<(u32, Vec<[f32; 4]>)>, frame: PositionFrame) -> Result<Vec<PageRegionResult>, PdfError>
+extract_tables_in_regions_mem_with_options(buffer: [u8], page_regions: Vec<(u32, Vec<[f32; 4]>)>, options: PositionOptions) -> Result<Vec<PageRegionResult>, PdfError>
+extract_tables_with_structure_mem(buffer: [u8], inputs: [TsrTableInput]) -> Result<Vec<str>, PdfError>
+extract_tables_with_structure_auto_mem(buffer: [u8], inputs: [TsrTableInput]) -> Result<Vec<TableExtractionResult>, PdfError>
+extract_tables_with_structure_cells_mem(buffer: [u8], inputs: [TsrTableInput]) -> Result<Vec<Vec<StructuredCell>>, PdfError>
+collect_text_in_region(items: [TextItem], rx1: f32, ry1: f32, rx2: f32, ry2: f32, page_height: f32) -> str
+collect_text_in_region_in_frame(items: [TextItem], rx1: f32, ry1: f32, rx2: f32, ry2: f32, page_height: f32, rotation: PageRotation) -> str
+collect_text_in_region_with_options(items: [TextItem], rx1: f32, ry1: f32, rx2: f32, ry2: f32, page_height: f32, coord_space: RegionCoordSpace, adaptive_threshold: f32) -> str
+detect_vector_grid_in_region_mem(buffer: [u8], page_idx: u32, region_pdf_pt_bbox: [f32; 4], render_dpi: f32) -> Result<Option<VectorGridDetection>, PdfError>
+extract_math_latex_in_regions_mem(buffer: [u8], page_regions: Vec<(u32, Vec<[f32; 4]>)>, frame: PositionFrame) -> Result<Vec<PageMathRegions>, PdfError>
+widen_degenerate_form_bboxes_mem(buffer: [u8]) -> Result<Option<Vec<u8>>, PdfError>
 ```
 
 `PdfProcessResult` carries `pdf_type`, `markdown`, `page_count`,
 `pages_needing_ocr` (1-indexed), `ocr_reasons_by_page`, document-info fields
 (`title`, `author`, `subject`, `keywords`, `creator`, `producer`,
 `creation_date`, `mod_date`), `confidence`, `layout`, `has_encoding_issues`,
-and `cmap_gaps`. `classify_pdf_mem` returns 0-indexed OCR pages, matching the
-reference.
+`cmap_gaps`, and `processing_time_ms`. `classify_pdf_mem` returns 0-indexed OCR
+pages, matching the reference. `processing_time_ms` is filled by the file entry
+points and `process_pdf_mem_with_options_timed`; the pure memory entry points
+return 0 because they carry no clock effect.
 
-CLI (`cli/src/main.blood`, binary `pdf_inspector`):
+CLI (`cli/src/main.blood`, single binary `pdf_inspector` with subcommands
+`pdf2md`, `detect`, and `dump_ops`):
 
 ```text
-pdf_inspector pdf2md <file> [--raw] [--json] [--detect-only]
-pdf_inspector detect <file> [--json]
+pdf_inspector pdf2md <file> [output_file] [options]
+pdf_inspector detect <file> [--json] [--analyze]
+pdf_inspector dump_ops <file> [page] [search]
 pdf_inspector --version | --help
 ```
+
+`pdf2md` accepts the reference flags: `--json`, `--items-json`, `--raw`,
+`--compact`, `--pages`, `--select-pages N`, `--password PW`, `--detect-only`,
+`--analyze`, `--ocr MODE`, `--ocr-dpi N`, `--ocr-min-confidence N`,
+`--ocr-hosted-threshold N`, `--ocr-model-dir DIR`, `--ocr-offline`, `--`, and a
+positional output file. Unknown flags are ignored like the reference. `detect`
+accepts `--json`, `--analyze`, and `--`. Encrypted PDFs return structured JSON
+errors (`{"error":"PDF is encrypted","page_count_hint":N}` for detect,
+`{"error":"PDF is encrypted"}` for pdf2md); image-based PDFs exit 2 with
+`Error: PDF requires OCR (type: ImageBased)`; missing files report the
+reference IO message including the working directory for relative paths. OCR
+flags are accepted and return the reference build's
+`Error: this pdf2md build does not include OCR; rebuild with --features ocr`
+error because OCR/vision is out of scope.
 
 ## Module map
 
 - `src/types.blood` — public types, options, errors, constants.
+- `src/lib.blood` — public API and pipeline (`detect → extract → layout
+  complexity → Markdown`, Mixed invisible-text retry, garbage-text handling,
+  sparse-extraction OCR flag, per-page extraction, timed variants, IO error
+  formatting).
+- `src/pdf_doc.blood` — PDF loading, header validation, encryption/decryption
+  integration, xref repair, lenient page-tree collection, object/dict helpers,
+  stream filters (Flate with raw-deflate fallback, ASCIIHex, ASCII85, LZW,
+  RunLength) and PNG/TIFF predictors (TIFF bpc 1/2/4/8/16 and partial rows).
+- `src/xref_repair.blood` — append-EOF, recover-startxref, short-xref rebuild,
+  and container repair candidates.
+- `src/form_bbox_repair.blood` — degenerate Form XObject bbox widening.
+- `src/overlong_numerals.blood` — overlong numeric token saturation.
+- `src/text_quality.blood` — encoding/CID/C1/PUA/replacement text-quality
+  analysis.
+- `src/encryption.blood` — standard security handler (RC4/AES, R2–R6 key
+  derivation, permissions, object/stream decryption).
 - `src/encoding_tables.blood` — generated base encodings (Standard, WinAnsi,
-  MacRoman, MacExpert, Symbol, ZapfDingbats), 3304 glyph names, base-14 width
+  MacRoman, MacExpert, Symbol, ZapfDingbats), 4,532 glyph names, base-14 width
   tables for Courier/Helvetica/Times (regular/bold/oblique/bold-oblique).
-- `src/base14_metrics.blood` — Symbol and ZapfDingbats base-14 width metrics.
+- `src/base14_metrics.blood` — Symbol and ZapfDingbats base-14 width metrics and
+  full base-14 lookup by font name.
 - `src/encoding.blood` — text-string decoding, glyph-name lookup, ligature
   expansion, font style heuristics, garbage/CID-garbage detection, encoding
   issue detection.
-- `src/tounicode.blood` — ToUnicode CMap parsing, lookup, decoding, and
+- `src/bcmaps.blood` — 168 embedded pdf.js binary CMaps with sorted lookup and
+  directory override.
+- `src/tounicode.blood` — ToUnicode CMap parsing (text/binary, codespaces,
+  variable-length and 3-byte codes, UTF-16BE surrogates), lookup, decoding,
+  gap interpolation, control-destination repair, subset remap, passthrough, and
   `CidDecodeStats`.
 - `src/adobe_korea1.blood` — Adobe Korea1 CMap table for CJK decoding.
-- `src/pdf_doc.blood` — PDF loading, header validation, encryption marker
-  detection, xref repair (classic rebuild, object-stream expansion, `/Info`
-  preservation), lenient page-tree collection, object/dict helpers, stream
-  filters (Flate with raw-deflate fallback, ASCIIHex, ASCII85, LZW, RunLength)
-  and PNG/TIFF predictors.
 - `src/fonts.blood` — font dictionaries, simple/Type0 parsing, `/W` arrays,
-  `/Differences`, base-14 width fallback, decoding, string widths.
+  `/Differences`, base-14 width fallback, Type1 builtin encoding wiring,
+  descriptor/OS2/post/head metadata, measured fixed-pitch detection, decoding,
+  string widths, item font naming.
 - `src/ttf.blood`, `src/mac_glyph_order.blood`, `src/glyph_resolve.blood` —
-  embedded TrueType `cmap`/glyph-name resolution and Mac glyph ordering.
-- `src/content_stream.blood` — tokenizer, geometry, page content interpreter
-  (`q/Q/cm/BT/ET/Tf/TL/Tr/Tc/Tw/Tz/Ts/Td/TD/Tm/T*/Tj/TJ/'/"`, `Do` forms and
-  images, paths/rects, marked content), TJ sub-run splitting and tracking.
+  embedded TrueType `cmap`/glyph-name resolution, OS/2/post/head/CFF metadata,
+  and Mac glyph ordering.
+- `src/type1.blood` — Type1 builtin encoding parser and program encoding
+  application.
+- `src/content_stream.blood` — tokenizer (lopdf-compatible operator and
+  stop-at-error semantics), geometry, page content interpreter (`q/Q/cm/BT/ET/
+  Tf/TL/Tr/Tc/Tw/Tz/Ts/Td/TD/Tm/T*/Tj/TJ/'/"`, `Do` forms and images, inline
+  images, paths/rects, marked content, ActualText, painted bold/colour/
+  strikeout, clip tracking, word gaps), TJ sub-run splitting and tracking.
 - `src/extractor.blood` — line grouping, super/subscript merging and digit
   fusion, line formatting (`**`, `*`, `<u>`, `<s>`, `<sup>`, `<sub>`), document
   extraction, text-quality analysis.
+- `src/extractor_pipeline.blood` — positioned extraction pipeline: page-box
+  clipping, gid-page detection, CMap coverage aggregation, page thresholds,
+  table-underline suppression, link/form-field rotation, visible-page-box
+  translation, display-frame conversion, folio context, and positioned public
+  APIs.
+- `src/extractor_scripts.blood` — script run detection and merging
+  (`merge_scripts`, `merge_subscript_items`).
+- `src/merge.blood` — fragment line grouping, item merging, detached spacing
+  accents, TJ tracking, bidi line ordering, clip-separated runs, and overlap
+  preservation.
+- `src/links.blood` — hyperlink and AcroForm field extraction (cycles, depth/
+  node budgets, UTF-16BE, parent inheritance, annotation fallback).
+- `src/word_gaps.blood` — word-gap thresholds, spacing take-back, pending word
+  gaps, TJ tracking, pen high-water tracking.
 - `src/underline.blood` — geometric underline/strikeout detection with
   repeated-ruling, segmented-row, tabular, fraction, flanking-vertical,
   connected-graphics, and snug-owner filters.
-- `src/bidi_tables.blood`, `src/bidi.blood` — Unicode bidi classes, mirroring,
-  paired brackets, presentation-form normalization, UBA levels, visual/logical
-  conversion, and `logical_line_order`.
-- `src/text_utils.blood` — shared text and item helpers.
-- `src/merge.blood` — fragment line grouping, item merging, TJ tracking,
-  bidi line ordering, and overlap preservation.
+- `src/reading_order.blood` — reading-order and display-frame ordering.
 - `src/layout.blood` — single-column and multi-column line grouping,
   newspaper/tabular ordering, straggler splitting, banded layout, and
   table-page skip.
-- `src/detector.blood` — page analysis (text ops, images, templates, vector
-  text, invisible text, font signals), classification, OCR routing, newspaper
-  layout signal, document info; pure `classify_page_analyses` used by the
-  verify SUT.
+- `src/detector.blood`, `src/detector_scan.blood`, `src/detector_mask.blood`,
+  `src/detector_resources.blood`, `src/detector_geometry.blood` — reference
+  content scan (form recursion, patterns, inline images, colour spaces,
+  byte/operation budgets, clip-only text, decoded text counts, image coverage
+  grid, font fallback checks), classification, OCR routing, newspaper layout
+  signal, document info; pure `classify_page_analyses` used by the verify SUT.
 - `src/markdown.blood` — positioned items to Markdown orchestration: table
   detection per page, page-number removal mask, furniture stripping, heading
-  and paragraph emission.
+  and paragraph emission, chart regions and side-by-side bands.
 - `src/markdown_analysis.blood` — font statistics, heading tiers, paragraph
   thresholds, isolation and wrapped-bold analysis.
 - `src/markdown_classify.blood` — line classification (headings, lists, code,
@@ -197,70 +373,47 @@ pdf_inspector --version | --help
 - `src/tables.blood`, `src/tables_rects.blood`, `src/tables_lines.blood`,
   `src/tables_heuristic.blood`, `src/tables_grid.blood`,
   `src/tables_cell_text.blood`, `src/tables_columns.blood`,
-  `src/tables_financial.blood`, `src/tables_format.blood` — table detection
-  from rects, lines, and heuristics; grid assignment, merged cells, cell
-  cleanup, financial/TOC handling, and Markdown formatting.
-- `src/lib.blood` — public API and pipeline (`detect → extract → layout
-  complexity → Markdown`, Mixed invisible-text retry, garbage-text handling,
-  sparse-extraction OCR flag, per-page extraction).
-- `src/verify/detector_model.blood` — `pkg/verify` model of detector
-  classification/OCR routing, conformance SUT over `classify_page_analyses`,
-  six planted-bug mutants, and six broken SUTs.
-- `src/verify/unionfind_model.blood` — union-find model with union-by-rank,
-  path compression, component-size and merge invariants, conformance SUT over
-  the real `UnionFind`, planted mutants, and broken SUTs.
-- `src/verify/table_pipeline_model.blood` — table validate/format pipeline
-  model, conformance SUT over `Table.new` / `is_complete_data_table` /
-  `table_to_markdown`, planted mutants, and broken SUTs.
-- `src/verify/reading_order_model.blood` — reading-order pipeline model,
-  conformance SUT over `group_into_lines_layout`, planted mutants, and broken
-  SUTs.
-- `src/verify/bidi_pipeline_model.blood` — bidi round-trip pipeline model,
-  conformance SUT over `logical_to_visual` / `visual_to_logical`, planted
-  mutants, and broken SUTs.
+  `src/tables_financial.blood`, `src/tables_format.blood`,
+  `src/tables_struct.blood` — table detection from rects, lines, heuristics,
+  and tagged structure; grid assignment, merged cells, cell cleanup,
+  financial/TOC handling, structured table extraction, and Markdown formatting.
+- `src/structure_tree.blood` — tagged PDF structure tree roles, MCID mapping,
+  and structure elements.
+- `src/regions.blood`, `src/region_tables.blood`, `src/vector_grid.blood` —
+  region text/table extraction, region coordinate spaces, vector-grid
+  detection, and form bbox widening.
+- `src/math.blood` — math region detection, glyph classification, LaTeX
+  emission, `MathGate`, `PageBox`, `DisplayPage`, and `PositionFrame`.
+- `src/bidi_tables.blood`, `src/bidi.blood` — Unicode bidi classes, mirroring,
+  paired brackets, presentation-form normalization, UBA levels, visual/logical
+  conversion, and `logical_line_order`.
+- `src/text_utils.blood` — shared text and item helpers.
+- `src/verify/*_model.blood` — 13 `pkg/verify` models with conformance SUTs over
+  real code, planted-bug mutants, and broken SUTs: detector, union-find, table
+  pipeline, reading order, bidi pipeline, structure tree, structure table,
+  encryption, page number, xref repair, form recursion, chart region, and
+  content stream.
 - `src/verify/*_model_tests.blood` — exhaustive exploration, conformance,
-  mutation checks, honest-survives, and broken-SUT checks.
-- `src/*_tests.blood` — unit, fixture, snapshot, property, and API tests.
-- `cli/src/main.blood` — minimal `pdf2md`/`detect` CLI for tests and the
-  differential harness.
+  mutation checks, honest-survives, and broken-SUT checks (114 `verify.breaks`
+  calls).
+- `src/*_tests.blood` — unit, fixture, snapshot, property, regression, and API
+  tests.
+- `cli/src/main.blood`, `cli/src/format.blood`, `cli/src/dump_ops.blood`,
+  `cli/src/cli_tests.blood` — CLI, Rust-compatible f32 formatting, lopdf-style
+  `dump_ops` formatter, and contract tests.
 - `scripts/gen_tables.py`, `scripts/gen_bidi_tables.py`,
-  `scripts/gen_korea1_table.py` — generated-table scripts.
+  `scripts/gen_korea1_table.py`, `scripts/gen_bcmaps.py` — generated-table
+  scripts.
 
 ## Verification
 
-- **Detector model** (`src/verify/detector_model.blood`): abstract state over
-  up to two pages, six page profiles (empty, text, scan, vector, invisible,
-  garbled), config (`min_ops`, threshold), and output (type, confidence, OCR
-  mask, per-page reasons). Invariants cover idle cleanliness, result presence,
-  confidence range, OCR mask bounds, scanned-not-text, threshold respect,
-  OCR pages for image docs, text-based OCR only on garbled pages, mixed
-  confidence, mixed OCR non-empty, and OCR/reason consistency. Conformance SUT
-  calls the real `classify_page_analyses`; six planted bugs are caught and the
-  honest proof survives.
-- **Union-find model** (`src/verify/unionfind_model.blood`): abstract
-  union-find over up to four elements with union-by-rank and path compression.
-  Invariants cover parent/rank/size bounds, acyclicity, component-size
-  consistency, find-returns-root, size-returns-component, and
-  union-merges-components. Conformance SUT drives the real `UnionFind`; planted
-  no-op-union, wrong-find, and wrong-size bugs are caught; broken SUTs that
-  skip union or misreport find are caught.
-- **Table pipeline model** (`src/verify/table_pipeline_model.blood`): load,
-  validate, format phases for data and TOC tables. Invariants cover idle/loaded
-  cleanliness, completeness rule, and formatted row/column/markdown shape.
-  Conformance SUT uses real `Table.new`, `is_complete_data_table`, and
-  `table_to_markdown`; planted always-complete, dropped-row, extra-column, and
-  empty-markdown bugs are caught; broken SUTs are caught.
-- **Reading-order model** (`src/verify/reading_order_model.blood`): load,
-  detect-columns, assign, order, emit phases. Invariants cover column validity,
-  assignment/order completeness, and emitted item uniqueness. Conformance SUT
-  calls real `group_into_lines_layout`; planted dropped-item, duplicate-item,
-  zero-column, and dropped-order bugs are caught; broken SUTs are caught.
-- **Bidi pipeline model** (`src/verify/bidi_pipeline_model.blood`): load,
-  resolve, emit phases over empty/LTR/RTL/mixed text and both base directions.
-  Invariants cover input length, script flags, output length preservation, and
-  round-trip preservation. Conformance SUT calls real `logical_to_visual` and
-  `visual_to_logical`; planted dropped-character, duplicated-character, and
-  broken-roundtrip bugs are caught; broken SUTs are caught.
+- **13 `pkg/verify` models** (`src/verify/`): detector classification/OCR
+  routing, union-find, table validate/format pipeline, reading-order pipeline,
+  bidi round-trip pipeline, structure tree, structure table, encryption,
+  page-number filtering, xref repair, form recursion, chart regions, and
+  content-stream interpretation. Each has a conformance SUT over real code,
+  planted-bug mutants caught by `verify.breaks`, honest-survives checks, and
+  broken-SUT checks.
 - **Property tests** (`src/property_tests.blood`): tokenizer never traps on
   arbitrary bytes; `expand_ligatures` is idempotent and strips controls;
   `decode_pdf_text_string` never traps; detector classification invariants
@@ -271,51 +424,70 @@ pdf_inspector --version | --help
 - **Fixture tests** (`src/detector_fixture_tests.blood`): all 46 fixtures match
   the reference detector's type, confidence, OCR pages/reasons, page count,
   title, and author (including the encrypted error).
-- **Snapshot tests** (`src/snapshot_tests.blood`): the 17 parity snapshots
-  match the vendored reference Markdown; `2013-app2` remains deferred.
-- **Layout complexity tests** (`src/lib_tests.blood`): table and column
-  fixtures report complex layout pages.
+- **Snapshot tests** (`src/snapshot_tests.blood`): all 18 reference Markdown
+  snapshots are asserted, plus API tests for encrypted/non-PDF/zero-page
+  errors, per-page extraction, scanned detection, and Japan1 CMap decoding.
+- **Reference test ports**: 43 underline tests, 67 detector scan/clip/budget/
+  form tests, 127 extractor pipeline/merge tests, 26 scripts tests, 70 merge
+  tests, 39 pipeline/folio/display-frame tests, plus links, encryption, xref
+  repair, form bbox repair, overlong numerals, text quality, bcmaps, ToUnicode,
+  fonts, TTF, Type1, math, regions, structure tree, tables, and CLI contract
+  tests.
+- **Differential harness** (`scripts/diff.sh`): detector, Markdown, JSON schema,
+  and exit codes on all 46 fixtures; `--items-json` compared on all 46 fixtures.
+- **Synthetic fixtures** (`fixtures/synth/`): 16 fixtures for LZW, Form text
+  (including nested and own-resource forms), inline images, rotation,
+  ActualText (inline/FFFD/named/nested), links, and zero-page PDFs; TIFF
+  predictor unit tests live in `src/regression_predictor_tests.blood`.
 
-## Phase plan
+## Intentional divergences and documented gaps
 
-- **Phase 0 (complete)** — scaffold, core types, PDF loader with xref repair
-  and object-stream expansion, encodings/fonts/CMaps, content-stream
-  interpreter, extractor with script merging, detector with OCR routing,
-  Markdown core, per-page extraction, CLI, fixtures/snapshots, property tests,
-  detector verify model, gated differential harness, README/report.
-- **Phase 1 (complete)** — layout/reading order (multi-column, newspaper/tabular
-  ordering, straggler splitting, banded layout, table-page skip), tables
-  (rect/line/heuristic detection and Markdown formatting), Markdown
-  convert/heading/analysis/furniture/postprocess, full bidi/RTL (UBA,
-  mirroring, presentation forms, mixed direction, glyph-by-glyph runs),
-  base-14 Symbol/ZapfDingbats metrics, embedded TrueType glyph names, Adobe
-  Korea1 CMap, underline/strikeout detection, layout complexity, 12 deferred
-  Markdown snapshots closed, and new `pkg/verify` models + property tests.
-- **Phase 2** — structure tree (tagged PDF roles, MCID mapping, tagged tables),
-  region text extraction, table extraction APIs, vector-grid detection, math
-  (glyph/latex), and remaining robustness work.
-- **Out of scope (per user directive)** — Python/Node/WASM bindings, OCR,
-  vision models, hosted services, and non-core language bindings. The CLI is
-  minimal and exists for tests and the differential harness.
-
-## Documented gaps (Phase 1)
-
-- **Tagged structure-tree tables**: `2013-app2` uses a PDF structure tree
-  (`/StructTreeRoot` table roles) in the reference; structure-tree role/MCID
-  mapping and tagged-table detection are Phase 2. The fixture is deferred and
-  reported by the differential harness.
-- **Region/table public APIs and math**: region text extraction, table
-  extraction APIs, and math/LaTeX are not implemented in Phase 1.
-- **Layout complexity heuristics**: `pages_with_tables` and
-  `pages_with_columns` are wired through the port's table and column
-  detectors; ambiguous pages can differ from the reference's full chart-region
-  and side-by-side band analysis.
-- **`processing_time_ms`**: reported as 0 (no clock dependency in the pure
-  library).
-- **`cmap_gaps`**: populated from extraction CMap stats; embedded-font cmap
-  gap reporting is limited to the resolved glyph-name path.
-- **OCR/vision**: out of scope; OCR flags and reasons are reported for the
-  caller.
+- **`shinagawa_identity_h` (intentional, better):** Blood decodes the embedded
+  Adobe-Japan1-UCS2 CMap and emits the real Japanese text; the reference
+  reports garbled text, routes the page to OCR, and emits 0 bytes of Markdown.
+  This is allowlisted in `scripts/diff.sh` and `scripts/bench.py` and asserted
+  by tests.
+- **ActualText named property lists and nested spans (intentional, spec-correct):**
+  Blood resolves `/Span /AT BDC` through `/Properties` to the named property
+  list's `/ActualText`, and an outer ActualText span wins over a nested inner
+  span. The reference ignores named property lists and emits the inner span.
+  Both behaviors are asserted by `fixtures/synth/actualtext_named.pdf` and
+  `actualtext_nested.pdf` tests.
+- **`dump_ops` on encrypted PDFs (intentional, better):** the reference binary
+  panics (exit 101); Blood returns a graceful error (exit 1).
+- **CLI shape:** Blood ships one binary `pdf_inspector` with `pdf2md`, `detect`,
+  and `dump_ops` subcommands; the reference ships three binaries. Flags, JSON
+  schemas, exit codes, and error text match the reference. Usage prints
+  `pdf_inspector <subcommand>` because `std.os.args()` omits argv0.
+- **OCR/vision/hosted services:** out of scope per user directive. OCR flags
+  are accepted and return the reference build's "does not include OCR" error.
+- **`processing_time_ms`:** filled by file entry points and
+  `process_pdf_mem_with_options_timed`; pure memory entry points return 0
+  because they carry no clock effect.
+- **Code-level approximations (honest):**
+  - Form XObject extraction is implemented inline in `content_stream.blood`
+    (recursive interpreter with depth cap 5, form resources, matrix, fonts,
+    images, clip reset) rather than as a separate `xobjects.blood`; it does not
+    carry the reference's separate `FormWalkBudget` invocation/operation
+    counters, though the depth cap bounds nested DAG expansion.
+  - `extract_text_from_doc` uses lopdf-compatible content-stream text
+    extraction (`Tf` flush, `Tj`/`TJ` collection, `'`/`"`/`T*`/`ET` newlines)
+    rather than the reference's `Document::extract_text` call; behavior matches
+    the reference on the corpus and tests.
+  - `page_has_gid_fonts` recomputes fonts per page and approximates the
+    reference's `glyph_index_chars` through Blood's `parse_font` differences/
+    sequences.
+  - The detector's `identity_h_font_has_fallback` omits the reference's
+    Mac-glyph-order fallback because Blood does not expose
+    `cid_to_gid_is_identity` / `font_file_follows_mac_order`.
+  - `decoded_text_counts_with_budget` uses Blood's tokenizer and an operation
+    count rather than the reference's bounded op parser.
+  - `content_stream` does not expose per-run `replaced_text`, per-run CMap
+    coverage positions, or `skipped_invisible` to the pipeline; the pipeline
+    passes empty replaced-text and page-level coverage.
+  - `layout.blood`'s `group_into_lines_with_thresholds_and_charts` passes
+    `filter_page_numbers=false` for the non-prefiltered variant; no current
+    caller uses that variant.
 
 ## Reference pin
 
@@ -323,6 +495,8 @@ pdf_inspector --version | --help
   `fb599f2ff4637d96c09aa5cbdeaff6893e40bcbc`, MIT license.
 - Vendored source: `reference/pdf-inspector/` (see `PINNED_COMMIT`).
 - License: `LICENSE` (MIT copy of the reference).
-- Fixtures: `fixtures/` (47 entries including `fonts/`), snapshots:
-  `snapshots/` (18 reference Markdown files).
-- Table generators: `scripts/gen_tables.py`, `scripts/gen_bidi_tables.py`, `scripts/gen_korea1_table.py`, and `scripts/enc_tables.txt`.
+- Fixtures: `fixtures/` (46 PDFs plus `fixtures/synth/` 16 synthetic PDFs),
+  snapshots: `snapshots/` (18 reference Markdown files).
+- Table generators: `scripts/gen_tables.py`, `scripts/gen_bidi_tables.py`,
+  `scripts/gen_korea1_table.py`, `scripts/gen_bcmaps.py`, and
+  `scripts/enc_tables.txt`.

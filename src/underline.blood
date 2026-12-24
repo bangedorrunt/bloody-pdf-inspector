@@ -17,7 +17,7 @@ priv fn underline_rule_width(rule: UnderlineRule) -> f32 {
 
 priv fn underline_is_candidate(item: TextItem) -> bool {
     if !(item.item_type is .Text) { return false }
-    if item.text.trim().len() == 0 { return false }
+    if item.text.trim_view().len() == 0 { return false }
     if item.width <= 0.0 { return false }
     if !item.advance_known { return false }
     let r = item.rotation

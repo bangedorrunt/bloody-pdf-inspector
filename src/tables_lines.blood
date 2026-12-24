@@ -149,7 +149,7 @@ pub fn split_independent_rule_runs(rules: [(f32, f32, f32)], items: [TextItem], 
             let x_max = std.f32.max(pair0.2, pair1.2) + RULE_JOIN_GAP
             let occupied_y: Vec<f32> = []
             for item in items {
-                if item.page == page && is_text_layout_item(item) && item.text.trim().len() > 0
+                if item.page == page && is_text_layout_item(item) && item.text.trim_view().len() > 0
                     && item.y > y_min && item.y < y_max
                     && item.x + std.f32.max(item.width, 0.0) >= x_min && item.x <= x_max
                 {
@@ -198,7 +198,7 @@ pub fn collect_anchored_rows(items: [TextItem], rules: [(f32, f32, f32)], page: 
     let selected: Vec<u64> = []
     for idx in 0..items.len() {
         let item = items[idx]
-        if item.page == page && is_text_layout_item(item) && item.text.trim().len() > 0
+        if item.page == page && is_text_layout_item(item) && item.text.trim_view().len() > 0
             && item.y >= y_bottom - RULE_Y_TOLERANCE && item.y <= y_top + RULE_Y_TOLERANCE
             && item.x + std.f32.max(item.width, 0.0) >= x_min - RULE_JOIN_GAP
             && item.x <= x_max + RULE_JOIN_GAP

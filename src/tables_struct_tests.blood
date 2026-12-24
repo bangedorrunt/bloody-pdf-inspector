@@ -935,7 +935,7 @@ test "tables_struct: extract_tables_with_structure_cells_mem fills cells" {
         assert cells_lists[0].len() == 4u64
         let nonempty: u64 = 0
         for i in 0..4u64 {
-            if cells_lists[0][i].text.trim().len() > 0 { nonempty += 1 }
+            if cells_lists[0][i].text.trim_view().len() > 0 { nonempty += 1 }
         }
         assert nonempty == 4u64
         let mds = extract_tables_with_structure_mem(data.clone(), inputs.clone())?

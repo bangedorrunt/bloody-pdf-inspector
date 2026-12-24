@@ -24,6 +24,16 @@ pub fn cross_extent(item: TextItem) -> f32 {
     if item.rotation == 0.0 { item.height } else { item.font_size }
 }
 
+pub fn lower_bound_item_y(items: [TextItem], indices: [u64], target: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = indices.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if items[indices[mid]].y < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
 pub fn effective_width(item: TextItem) -> f32 {
     if item.width > 0.0 { item.width } else { count_cps(item.text).to_f32() * item.font_size * 0.5 }
 }

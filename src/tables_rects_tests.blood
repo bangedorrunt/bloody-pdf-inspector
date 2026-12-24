@@ -1482,7 +1482,7 @@ test "rects: wired_header_data_misaligned_keeps_all_columns_from_rects" {
     assert table.columns.len() == 4
     for c in 0..4 {
         let any_populated = false
-        for row in table.cells { if row[c].trim().len() > 0 { any_populated = true; break } }
+        for row in table.cells { if row[c].trim_view().len() > 0 { any_populated = true; break } }
         assert any_populated
     }
     assert table.cells[0][0].trim() == "Item"

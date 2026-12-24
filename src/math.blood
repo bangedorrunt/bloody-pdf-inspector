@@ -382,7 +382,7 @@ pub fn from_math_glyph(m: MathGlyph) -> (Option<G>, bool) {
             text = std.text.from_scalar(c)
         }
     }
-    if text.trim().len() == 0 {
+    if text.trim_view().len() == 0 {
         return (.None, text.len() == 0)
     }
     if any_unmapped(text) {

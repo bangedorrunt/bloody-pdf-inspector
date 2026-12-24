@@ -1340,7 +1340,7 @@ priv fn cs_show_string(mut st: CsState, fonts: Vec<FontInfo>, raw: Vec<u8>, mut 
     let combined = multiply_matrices(rise_adjusted(st.tm, st.text_rise), st.ctm)
     let rendered_size = effective_font_size(st.font_size, combined)
     let mcid = cs_current_mcid(st)
-    if st.render_mode != 3 && text.trim().len() > 0 {
+    if st.render_mode != 3 && text.trim_view().len() > 0 {
         runs.push(CsRun { mcid, text: expand_ligatures(text), x: combined[4], y: combined[5], font_size: rendered_size })
     }
     let cursor = width_ts * st.horizontal_scale
@@ -1381,7 +1381,7 @@ priv fn cs_show_array(mut st: CsState, fonts: Vec<FontInfo>, arr: Vec<CsTok>, mu
             _ => {},
         }
     }
-    if !invisible && sub_text.trim().len() > 0 {
+    if !invisible && sub_text.trim_view().len() > 0 {
         let combined = multiply_matrices(rise_adjusted(sub_start_tm, st.text_rise), st.ctm)
         let rendered_size = effective_font_size(st.font_size, combined)
         let mcid = cs_current_mcid(st)
