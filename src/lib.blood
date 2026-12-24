@@ -223,8 +223,51 @@ priv fn process_document(mut d: PdfDoc, options: PdfOptions) -> Result<PdfProces
         }
     }
 
-    let quality = analyze_text_quality(ex.items)
     let reasons = detection_reasons
+    if pdf_type is .TextBased && pages_needing_ocr.len() > 0u64 {
+        let garbage_pages: Vec<u32> = []
+        for pi in 0..pages_needing_ocr.len() {
+            let pg = pages_needing_ocr[pi]
+            if !page_selected(options.page_filter, pg) { continue }
+            let page_text = ""
+            for i in 0..ex.items.len() {
+                if ex.items[i].page == pg { page_text.push(ex.items[i].text) }
+            }
+            if is_cid_garbage(page_text) {
+                let seen = false
+                for k in 0..garbage_pages.len() { if garbage_pages[k] == pg { seen = true; break } }
+                if !seen {
+                    garbage_pages.push(pg)
+                    add_reason(mut reasons, pg, OCR_REASON_SUSPECTED_GARBLED_TEXT)
+                }
+            }
+        }
+        if garbage_pages.len() > 0u64 {
+            let kept_items: Vec<TextItem> = []
+            for i in 0..ex.items.len() {
+                let is_garbage = false
+                for k in 0..garbage_pages.len() { if ex.items[i].page == garbage_pages[k] { is_garbage = true; break } }
+                if !is_garbage { kept_items.push(ex.items[i].clone()) }
+            }
+            ex.items = kept_items
+            let kept_rects: Vec<PdfRect> = []
+            for i in 0..ex.rects.len() {
+                let is_garbage = false
+                for k in 0..garbage_pages.len() { if ex.rects[i].page == garbage_pages[k] { is_garbage = true; break } }
+                if !is_garbage { kept_rects.push(ex.rects[i]) }
+            }
+            ex.rects = kept_rects
+            let kept_lines: Vec<PdfLine> = []
+            for i in 0..ex.lines.len() {
+                let is_garbage = false
+                for k in 0..garbage_pages.len() { if ex.lines[i].page == garbage_pages[k] { is_garbage = true; break } }
+                if !is_garbage { kept_lines.push(ex.lines[i]) }
+            }
+            ex.lines = kept_lines
+        }
+    }
+
+    let quality = analyze_text_quality(ex.items)
     merge_reasons(mut reasons, quality.reasons_by_page)
 
     let cmap_gaps: Vec<FontCMapGaps> = []
