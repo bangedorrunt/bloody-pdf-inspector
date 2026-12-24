@@ -669,9 +669,9 @@ pub fn to_markdown_from_lines_with_tables_and_images_roles(
         prev_x = line_x
 
         let text = line_text(line, options.detect_bold, options.detect_italic, options.detect_underline)
-        let trimmed = text.trim()
+        let trimmed = trim_unicode(text)
         let plain_text = line_plain_text(line)
-        let plain_trimmed = plain_text.trim()
+        let plain_trimmed = trim_unicode(plain_text)
         if trimmed.len() == 0u64 { continue }
 
         let struct_role: Option<StructRole> = match struct_roles {
@@ -790,7 +790,7 @@ pub fn to_markdown_from_lines_with_tables_and_images_roles(
             } else {
                 plain_text.clone()
             }
-            output.push(heading_text.trim())
+            output.push(trim_unicode(heading_text))
             output.push("\n\n")
             if is_toc_marker_heading(plain_trimmed) { toc_suppress_page = .Some(line.page) }
             in_list = false
@@ -886,7 +886,7 @@ priv fn conv_contains_u32(v: Vec<u32>, x: u32) -> bool {
 }
 
 priv fn flush_code_block(mut output: str, mut pending_code: str) {
-    let trimmed = pending_code.trim()
+    let trimmed = trim_unicode(pending_code)
     if count_cps(trimmed) < 3u64 {
         if trimmed.len() > 0u64 {
             output.push(trimmed)

@@ -304,3 +304,26 @@ pub fn is_page_number_line(text: str) -> bool {
     let b = rest.byte(i)
     b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
+
+pub fn trim_unicode(s: str) -> str {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if !std.text.is_whitespace(d.c) { break }
+        i += d.len
+        start = i
+    }
+    let end: u64 = s.len()
+    let j: u64 = s.len()
+    while j > start {
+        let prev = j - 1u64
+        let p = prev
+        while p > start && !s.is_char_boundary(p) { p -= 1u64 }
+        let d = std.text.decode_char(s, p)
+        if !std.text.is_whitespace(d.c) { break }
+        j = p
+        end = j
+    }
+    s[start..end].clone()
+}

@@ -238,7 +238,7 @@ priv fn push_item_text(mut result: str, item: TextItem, text: str) {
 priv fn needs_space_between(prev_item: TextItem, item: TextItem, result: str, single_char_threshold: f32) -> bool {
     let text = item.text
     let prev_ends_with_hyphen = result.ends_with("-")
-    let curr_is_hyphen = text.trim() == "-"
+    let curr_is_hyphen = trim_unicode(text) == "-"
     let curr_starts_with_hyphen = text.starts_with("-")
     let prev_ends_with_space = result.ends_with(" ")
     let curr_starts_with_space = text.starts_with(" ")
@@ -268,7 +268,7 @@ pub fn line_text(line: TextLine, format_bold: bool, format_italic: bool, format_
     for i in 0..n {
         let item = line.items[i]
         let text = item.text.clone()
-        let text_trimmed = text.trim()
+        let text_trimmed = trim_unicode(text)
         if text_trimmed.len() == 0 { continue }
         let needs_space = if i == 0u64 || result.len() == 0u64 {
             false
