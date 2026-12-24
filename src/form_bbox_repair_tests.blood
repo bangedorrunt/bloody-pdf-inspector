@@ -1,0 +1,325 @@
+namespace pdf_inspector
+
+// Tests for src/form_bbox_repair.blood, ported from the reference unit tests
+// in reference/pdf-inspector/src/form_bbox_repair.rs, plus synthetic fixture
+// and property tests.
+
+priv fn fbt_pad10(n: u64) -> str {
+    let s = ""
+    std.text.push_u64_pad_start(mut s, n, 10, std.text.Char(48))
+    s
+}
+
+/// Objects numbered from 1, written out with a classic xref table and a
+/// trailer naming the first as the catalog.
+priv fn fbt_assemble(objects: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let offsets: Vec<u64> = []
+    for i in 0..objects.len() {
+        offsets.push(out.len())
+        out.push_u64(i + 1)
+        out.push_str(" 0 obj\n")
+        out.push_str(objects[i])
+        out.push_str("\nendobj\n")
+    }
+    let xref = out.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(objects.len() + 1)
+    out.push_str("\n0000000000 65535 f \n")
+    for i in 0..offsets.len() {
+        out.push_str(fbt_pad10(offsets[i]))
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(objects.len() + 1)
+    out.push_str(" /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
+}
+
+/// The same page as `fbt_pdf_with_form`, with `objects` as objects 6, 7, ...
+priv fn fbt_pdf_with_objects(objects: Vec<str>) -> Vec<u8> {
+    let all: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> /XObject << /Fm1 6 0 R >> >> /Contents 4 0 R >>",
+        "<< /Length 35 >>\nstream\nq Q q 0 0 612 792 re W n /Fm1 Do Q\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    for i in 0..objects.len() { all.push(objects[i].clone()) }
+    fbt_assemble(all)
+}
+
+priv fn fbt_form(bbox: str, content: str) -> str {
+    "<< /Type /XObject /Subtype /Form /BBox $bbox /Resources << /Font << /F1 5 0 R >> >> /Length ${content.len()} >>\nstream\n$content\nendstream"
+}
+
+priv fn fbt_pdf_with_form(bbox: str, content: str) -> Vec<u8> {
+    fbt_pdf_with_objects([fbt_form(bbox, content)])
+}
+
+priv fn fbt_page_through_degenerate_form() -> Vec<u8> {
+    let form_content = "BT /F1 24 Tf 72 700 Td (Drawn through the form) Tj ET"
+    let form = "<< /Type /XObject /Subtype /Form /BBox [0 0 0 0] /Resources << /Font << /F1 5 0 R >> >> /Length ${form_content.len()} >>\nstream\n$form_content\nendstream"
+    fbt_pdf_with_objects([form])
+}
+
+priv fn fbt_bbox_vec(mut d: PdfDoc, num: u32) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if form_bbox_edges(mut d, num) is .Some(e) {
+        for k in 0..4u64 { out.push(e[k]) }
+    }
+    out
+}
+
+priv fn fbt_wide_vec() -> Vec<f64> {
+    let e = UNCLIPPED_FORM_BBOX_EXTENT.to_f64()
+    [-e, -e, e, e]
+}
+
+test "form_bbox_repair: is_degenerate_bbox_edges_matches_reference" {
+    assert is_degenerate_bbox_edges([0.0, 0.0, 0.0, 0.0])
+    assert is_degenerate_bbox_edges([10.0, 10.0, 10.0, 200.0])
+    assert is_degenerate_bbox_edges([0.0, 20.5, 612.0, 20.5])
+    assert !is_degenerate_bbox_edges([0.0, 0.0, 612.0, 792.0])
+    assert !is_degenerate_bbox_edges([0.0, 0.0, 0.01, 792.0])
+    assert !is_degenerate_bbox_edges([612.0, 792.0, 0.0, 0.0])
+    assert !is_degenerate_bbox_edges([16_777_216.0, 0.0, 16_777_217.0, 792.0])
+    let ints = unclipped_bbox_ints()
+    assert ints[0] == -1_000_000 && ints[1] == -1_000_000 && ints[2] == 1_000_000 && ints[3] == 1_000_000
+    let edges = unclipped_bbox_edges()
+    assert edges[0] == -1_000_000.0 && edges[3] == 1_000_000.0
+    assert unclipped_bbox_text() == "[-1000000 -1000000 1000000 1000000]"
+}
+
+test "form_bbox_repair: zero_area_boxes_are_widened_and_others_left_alone" {
+    let objects: Vec<str> = [
+        fbt_form("[0 0 0 0]", "BT /F1 12 Tf 72 700 Td (form) Tj ET"),
+        fbt_form("[10 10 10 200]", "BT /F1 12 Tf 72 700 Td (form) Tj ET"),
+        fbt_form("[0.0 20.5 612.0 20.5]", "BT /F1 12 Tf 72 700 Td (form) Tj ET"),
+        fbt_form("[0 0 612 792]", "BT /F1 12 Tf 72 700 Td (form) Tj ET"),
+        fbt_form("[0.0 0.0 0.01 792.0]", "BT /F1 12 Tf 72 700 Td (form) Tj ET"),
+        fbt_form("[612 792 0 0]", "BT /F1 12 Tf 72 700 Td (form) Tj ET"),
+        fbt_form("[16777216 0 16777217 792]", "BT /F1 12 Tf 72 700 Td (form) Tj ET"),
+    ]
+    let bytes = fbt_pdf_with_objects(objects)
+    let loaded = load_pdf_mem(bytes)
+    assert loaded is .Ok(_)
+    let .Ok(doc) = loaded else { return }
+    let degenerate = degenerate_form_bboxes(mut doc)
+    assert degenerate.len() == 3
+    assert degenerate[0] == 6 && degenerate[1] == 7 && degenerate[2] == 8
+
+    let widened = widen_degenerate_form_bboxes_bytes(bytes)
+    assert widened is .Some(_)
+    let .Some((out, count)) = widened else { return }
+    assert count == 3
+    assert out.len() > bytes.len()
+    let reloaded = load_pdf_mem(out)
+    assert reloaded is .Ok(_)
+    let .Ok(d2) = reloaded else { return }
+    assert degenerate_form_bboxes(mut d2).len() == 0
+    let wide = fbt_wide_vec()
+    for num in [6u32, 7u32, 8u32] {
+        let edges = fbt_bbox_vec(mut d2, num)
+        assert edges.len() == 4
+        for k in 0..4u64 { assert edges[k] == wide[k] }
+    }
+    let page_box = fbt_bbox_vec(mut d2, 9)
+    assert page_box.len() == 4 && page_box[0] == 0.0 && page_box[2] == 612.0 && page_box[3] == 792.0
+    let thin = fbt_bbox_vec(mut d2, 10)
+    assert thin.len() == 4 && thin[2] == 0.01 && thin[3] == 792.0
+    let negative = fbt_bbox_vec(mut d2, 11)
+    assert negative.len() == 4 && negative[0] == 612.0 && negative[2] == 0.0
+    let far = fbt_bbox_vec(mut d2, 12)
+    assert far.len() == 4 && far[2] == 16_777_217.0
+    // A second pass finds nothing left to repair.
+    assert widen_degenerate_form_bboxes_bytes(out) is .None
+}
+
+test "form_bbox_repair: an_indirect_zero_area_box_is_replaced_in_the_form" {
+    let objects: Vec<str> = [
+        "<< /Type /XObject /Subtype /Form /BBox 7 0 R /Resources << /Font << /F1 5 0 R >> >> /Length 35 >>\nstream\nBT /F1 12 Tf 72 700 Td (form) Tj ET\nendstream",
+        "[0 0 0 0]",
+        "<< /Type /XObject /Subtype /Form /BBox [9 0 R 0 9 0 R 792] /Resources << /Font << /F1 5 0 R >> >> /Length 35 >>\nstream\nBT /F1 12 Tf 72 700 Td (form) Tj ET\nendstream",
+        "0",
+        "<< /Type /XObject /Subtype 11 0 R /BBox [0 0 0 0] /Resources << /Font << /F1 5 0 R >> >> /Length 35 >>\nstream\nBT /F1 12 Tf 72 700 Td (form) Tj ET\nendstream",
+        "/Form",
+    ]
+    let bytes = fbt_pdf_with_objects(objects)
+    let loaded = load_pdf_mem(bytes)
+    assert loaded is .Ok(_)
+    let .Ok(doc) = loaded else { return }
+    let degenerate = degenerate_form_bboxes(mut doc)
+    assert degenerate.len() == 3
+    assert degenerate[0] == 6 && degenerate[1] == 8 && degenerate[2] == 10
+
+    let widened = widen_degenerate_form_bboxes_bytes(bytes)
+    assert widened is .Some(_)
+    let .Some((out, count)) = widened else { return }
+    assert count == 3
+    let reloaded = load_pdf_mem(out)
+    assert reloaded is .Ok(_)
+    let .Ok(d2) = reloaded else { return }
+    let wide = fbt_wide_vec()
+    for num in [6u32, 8u32, 10u32] {
+        let edges = fbt_bbox_vec(mut d2, num)
+        assert edges.len() == 4
+        for k in 0..4u64 { assert edges[k] == wide[k] }
+    }
+    // The shared array object itself is left as it was.
+    assert find_bytes(out, b"[0 0 0 0]") is .Some(_)
+}
+
+test "form_bbox_repair: malformed_boxes_and_other_streams_are_not_touched" {
+    let huge = std.bytes.Bytes.new()
+    for _ in 0..400 { huge.push_byte('9') }
+    let huge_s = huge.to_str_ascii() ?? "99999999999999999999"
+    let objects: Vec<str> = [
+        fbt_form("[0 0 0]", "BT /F1 12 Tf 72 700 Td (form) Tj ET"),
+        fbt_form("[0 0 /zero 0]", "BT /F1 12 Tf 72 700 Td (form) Tj ET"),
+        "<< /Type /XObject /Subtype /Form /BBox 99 0 R /Resources << /Font << /F1 5 0 R >> >> /Length 35 >>\nstream\nBT /F1 12 Tf 72 700 Td (form) Tj ET\nendstream",
+        fbt_form("[$huge_s 0 $huge_s 0]", "BT /F1 12 Tf 72 700 Td (form) Tj ET"),
+        "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /BBox [0 0 0 0] /Length 1 >>\nstream\nx\nendstream",
+        "<< /PatternType 1 /BBox [0 0 0 0] /Length 0 >>\nstream\n\nendstream",
+        "<< /Type /XObject /Subtype /Form /Resources << >> /Length 0 >>\nstream\n\nendstream",
+    ]
+    let bytes = fbt_pdf_with_objects(objects)
+    let loaded = load_pdf_mem(bytes)
+    assert loaded is .Ok(_)
+    let .Ok(doc) = loaded else { return }
+    assert degenerate_form_bboxes(mut doc).len() == 0
+    assert widen_degenerate_form_bboxes_bytes(bytes) is .None
+    assert form_bbox_edges(mut doc, 6) is .None
+    assert form_bbox_edges(mut doc, 7) is .None
+    assert form_bbox_edges(mut doc, 8) is .None
+    assert form_bbox_edges(mut doc, 9) is .None
+    let image_edges = fbt_bbox_vec(mut doc, 10)
+    assert image_edges.len() == 4 && image_edges[2] == 0.0
+    let pattern_edges = fbt_bbox_vec(mut doc, 11)
+    assert pattern_edges.len() == 4 && pattern_edges[2] == 0.0
+    assert form_bbox_edges(mut doc, 12) is .None
+}
+
+test "form_bbox_repair: page_through_degenerate_form_is_widened_and_renders" {
+    let bytes = fbt_page_through_degenerate_form()
+    let loaded = load_pdf_mem(bytes)
+    assert loaded is .Ok(_)
+    let .Ok(doc) = loaded else { return }
+    assert degenerate_form_bboxes(mut doc).len() == 1
+    let widened = widen_degenerate_form_bboxes_bytes(bytes)
+    assert widened is .Some(_)
+    let .Some((out, count)) = widened else { return }
+    assert count == 1
+    assert out.len() > bytes.len()
+    let reloaded = load_pdf_mem(out)
+    assert reloaded is .Ok(_)
+    let .Ok(d2) = reloaded else { return }
+    assert d2.page_count == 1
+    assert degenerate_form_bboxes(mut d2).len() == 0
+    let wide = fbt_wide_vec()
+    let edges = fbt_bbox_vec(mut d2, 6)
+    assert edges.len() == 4
+    for k in 0..4u64 { assert edges[k] == wide[k] }
+    // The form's text is still extracted.
+    let ex = extract_document(mut d2, .None)
+    let text = ""
+    for i in 0..ex.items.len() { text.push(ex.items[i].text) }
+    assert text.contains("Drawn through the form")
+    // serialize_for_rendering_bytes returns the widened copy, or the input
+    // unchanged when there is nothing to repair.
+    let rendered = serialize_for_rendering_bytes(bytes)
+    assert rendered is .Some(_)
+    let .Some(r) = rendered else { return }
+    assert std.bytes.eq(r, out)
+    let clean = fbt_pdf_with_form("[0 0 612 792]", "BT /F1 12 Tf 72 700 Td (form) Tj ET")
+    let clean_rendered = serialize_for_rendering_bytes(clean)
+    assert clean_rendered is .Some(_)
+    let .Some(cr) = clean_rendered else { return }
+    assert std.bytes.eq(cr, clean)
+}
+
+test "form_bbox_repair: encrypted_fixture_is_not_rewritten" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/encrypted-secret123.pdf")?
+        assert serialize_for_rendering_bytes(data) is .None
+        assert widen_degenerate_form_bboxes_bytes(data) is .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Property tests
+// ---------------------------------------------------------------------------
+
+test "property: degenerate bbox predicate matches edge equality" {
+    verify.property(seed: 211, trials: 120) { mut t =>
+        let x0: i64 = t.int_span(-1000i64, 1000i64)
+        let y0: i64 = t.int_span(-1000i64, 1000i64)
+        let x1: i64 = t.int_span(-1000i64, 1000i64)
+        let y1: i64 = t.int_span(-1000i64, 1000i64)
+        let edges: [f64; 4] = [x0.to_f64(), y0.to_f64(), x1.to_f64(), y1.to_f64()]
+        let expected = x1 == x0 || y1 == y0
+        is_degenerate_bbox_edges(edges) == expected
+    }
+}
+
+test "property: byte-level form bbox rewrite never traps on arbitrary bytes" {
+    verify.property(seed: 212, trials: 80) { mut t =>
+        let n: u64 = t.uint_span(0u64, 300u64)
+        let raw: Vec<u8> = t.bytes(n)
+        let ok: bool = true
+        let widened = widen_degenerate_form_bboxes_bytes(raw)
+        if widened is .Some((out, count)) {
+            if count == 0u64 { ok = false }
+            if out.len() <= raw.len() { ok = false }
+        }
+        let rendered = serialize_for_rendering_bytes(raw)
+        if rendered is .None {
+            // Only encrypted inputs return None.
+            if !has_encrypt_marker(raw) { ok = false }
+        }
+        ok
+    }
+}
+
+test "property: synthetic degenerate forms are widened exactly" {
+    verify.property(seed: 213, trials: 40) { mut t =>
+        let pick: u64 = t.uint_span(0u64, 5u64)
+        let bbox: str = if pick == 0u64 { "[0 0 0 0]" }
+            else if pick == 1u64 { "[10 10 10 200]" }
+            else if pick == 2u64 { "[0 0 612 792]" }
+            else if pick == 3u64 { "[0.0 0.0 0.01 792.0]" }
+            else if pick == 4u64 { "[612 792 0 0]" }
+            else { "[16777216 0 16777217 792]" }
+        let expected_degenerate = pick == 0u64 || pick == 1u64
+        let bytes = fbt_pdf_with_form(bbox, "BT /F1 12 Tf 72 700 Td (form) Tj ET")
+        let loaded = load_pdf_mem(bytes)
+        let ok: bool = loaded is .Ok(_)
+        if loaded is .Ok(doc) {
+            let found = degenerate_form_bboxes(mut doc)
+            if expected_degenerate {
+                if found.len() != 1 || found[0] != 6u32 { ok = false }
+            } else {
+                if found.len() != 0 { ok = false }
+            }
+        }
+        let widened = widen_degenerate_form_bboxes_bytes(bytes)
+        if expected_degenerate {
+            if widened is .Some((out, count)) {
+                if count != 1u64 { ok = false }
+                if load_pdf_mem(out) is .Ok(d2) {
+                    if degenerate_form_bboxes(mut d2).len() != 0 { ok = false }
+                } else {
+                    ok = false
+                }
+            } else {
+                ok = false
+            }
+        } else {
+            if widened is .Some(_) { ok = false }
+        }
+        ok
+    }
+}
