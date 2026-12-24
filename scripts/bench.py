@@ -22,26 +22,15 @@ REF_DETECT = os.path.join(REF_DIR, "target/release/detect-pdf")
 REF_PDF2MD = os.path.join(REF_DIR, "target/release/pdf2md")
 OURS = os.environ.get("PDFI_BLOOD_BIN", os.path.join(ROOT, "pdf_inspector"))
 
-PARITY_MD = {
-    "base_encoding_without_differences",
-    "ligature_glyph_names",
-    "symbol_builtin_encoding",
-    "hebrew_visual_order",
-    "author_block_superscripts",
-    "glyph_names_in_embedded_fonts",
-    "nexo-price-en",
-    "p1244-1996",
-    "real-estate-pricing",
-    "rtl_arabic_presentation_forms",
-    "rtl_hebrew_glyph_by_glyph",
-    "rtl_hebrew_visual_words",
-    "rtl_hebrew_visual_words_in_reading_order",
-    "rtl_mixed_direction",
-    "shannon-entropy-p1-2",
-    "td9264",
-    "thermo-freon12",
+# Intentional divergences from the Rust reference, with the reason. Every
+# fixture is checked for parity; listed ones are reported as notes instead of
+# failures.
+DOCUMENTED_DETECT = {
+    "shinagawa_identity_h": "Blood decodes the embedded Adobe-Japan1-UCS2 CMap, so the page is not garbled and needs no OCR; the reference reports suspected_garbled_text",
 }
-DEFERRED_MD = {"2013-app2"}
+DOCUMENTED_MD = {
+    "shinagawa_identity_h": "Blood decodes the embedded Adobe-Japan1-UCS2 CMap and emits the real text; the reference reports garbled text and routes the page to OCR",
+}
 
 
 def run(cmd):
@@ -59,7 +48,8 @@ def detect_parity(name, r, o):
     rrc, rout, rerr = r
     orc, oout, oerr = o
     if rrc != 0:
-        if orc == 0 or b"encrypted" not in oerr.lower():
+        combined = (oout or b"") + (oerr or b"")
+        if orc == 0 or b"encrypted" not in combined.lower():
             return f"expected error, got rc={orc} stderr={oerr[:120]!r}"
         return None
     if orc != 0:
@@ -170,7 +160,10 @@ def main():
             )
             diff = detect_parity(name, (r[1], r[2], r[3]), (b[1], b[2], b[3]))
             if diff:
-                result["parity"]["detect_fail"].append(f"{name}: {diff}")
+                if name in DOCUMENTED_DETECT:
+                    result["parity"].setdefault("detect_doc", []).append(f"{name}: {diff} ({DOCUMENTED_DETECT[name]})")
+                else:
+                    result["parity"]["detect_fail"].append(f"{name}: {diff}")
             result["detect"][name] = {"blood": bm, "rust": rm}
             tot_b += bm
             tot_r += rm
@@ -190,14 +183,11 @@ def main():
                 args.warmup,
             )
             diff = md_parity(name, (r[1], r[2], r[3]), (b[1], b[2], b[3]))
-            if name in PARITY_MD:
-                if diff:
-                    result["parity"]["md_fail"].append(f"{name}: {diff}")
-            elif name in DEFERRED_MD:
-                if diff is None:
-                    result["parity"]["md_deferred"].append(f"{name}: matches")
+            if diff:
+                if name in DOCUMENTED_MD:
+                    result["parity"].setdefault("md_doc", []).append(f"{name}: {diff} ({DOCUMENTED_MD[name]})")
                 else:
-                    result["parity"]["md_deferred"].append(f"{name}: deferred ({diff})")
+                    result["parity"]["md_fail"].append(f"{name}: {diff}")
             result["pdf2md"][name] = {"blood": bm, "rust": rm}
             tot_b += bm
             tot_r += rm
@@ -228,7 +218,9 @@ def main():
     print(f"markdown parity failures: {len(result['parity']['md_fail'])}")
     for line in result["parity"]["md_fail"]:
         print("  DIFF", line)
-    for line in result["parity"]["md_deferred"]:
+    for line in result["parity"].get("detect_doc", []):
+        print("  NOTE", line)
+    for line in result["parity"].get("md_doc", []):
         print("  NOTE", line)
 
     if args.json:

@@ -34,8 +34,15 @@ root, ref_pdf2md, ref_detect, ours, tmp = sys.argv[1:6]
 fixtures = sorted(glob.glob(os.path.join(root, "fixtures", "*.pdf")))
 # Intentional divergences from the Rust reference, with the reason. Each is
 # still compared and reported; only listed ones do not fail the gate.
-documented_md_divergences = {}
-documented_detect_divergences = {}
+documented_md_divergences = {
+    "shinagawa_identity_h": "Blood decodes the embedded Adobe-Japan1-UCS2 CMap and emits the real text; the reference reports garbled text and routes the page to OCR",
+}
+documented_detect_divergences = {
+    "shinagawa_identity_h": "Blood decodes the embedded Adobe-Japan1-UCS2 CMap, so the page is not garbled and needs no OCR; the reference reports suspected_garbled_text",
+}
+documented_json_divergences = {
+    "shinagawa_identity_h": "Blood decodes the embedded Adobe-Japan1-UCS2 CMap; the reference reports garbled text, OCR routing, and a different markdown length",
+}
 
 def run(cmd):
     return subprocess.run(cmd, capture_output=True, text=True)
@@ -44,9 +51,11 @@ def norm_conf(v):
     return round(float(v) * 100)
 
 detect_fail = []
+detect_doc = []
 md_fail = []
 md_doc = []
 json_fail = []
+json_doc = []
 rc_fail = []
 for f in fixtures:
     name = os.path.basename(f)[:-4]
@@ -64,9 +73,15 @@ for f in fixtures:
             oj = json.loads(o.stdout)
             for key in ("pdf_type", "page_count", "pages_needing_ocr", "ocr_reasons_by_page", "title", "author"):
                 if rj.get(key) != oj.get(key):
-                    detect_fail.append(f"{name}: {key} ref={rj.get(key)!r} ours={oj.get(key)!r}")
+                    if name in documented_detect_divergences:
+                        detect_doc.append(f"{name}: {key} ref={rj.get(key)!r} ours={oj.get(key)!r} ({documented_detect_divergences[name]})")
+                    else:
+                        detect_fail.append(f"{name}: {key} ref={rj.get(key)!r} ours={oj.get(key)!r}")
             if norm_conf(rj.get("confidence", 0)) != norm_conf(oj.get("confidence", 0)):
-                detect_fail.append(f"{name}: confidence ref={rj.get('confidence')} ours={oj.get('confidence')}")
+                if name in documented_detect_divergences:
+                    detect_doc.append(f"{name}: confidence ref={rj.get('confidence')} ours={oj.get('confidence')} ({documented_detect_divergences[name]})")
+                else:
+                    detect_fail.append(f"{name}: confidence ref={rj.get('confidence')} ours={oj.get('confidence')}")
             # JSON key parity for the detect schema.
             missing = sorted(set(rj.keys()) - set(oj.keys()))
             extra = sorted(set(oj.keys()) - set(rj.keys()))
@@ -74,7 +89,10 @@ for f in fixtures:
                 json_fail.append(f"{name}: detect keys missing={missing} extra={extra}")
             for key in ("pages_sampled", "pages_with_text", "subject", "keywords", "creator", "producer", "creation_date", "mod_date", "ocr_recommended"):
                 if rj.get(key) != oj.get(key):
-                    json_fail.append(f"{name}: detect {key} ref={rj.get(key)!r} ours={oj.get(key)!r}")
+                    if name in documented_json_divergences:
+                        json_doc.append(f"{name}: detect {key} ref={rj.get(key)!r} ours={oj.get(key)!r} ({documented_json_divergences[name]})")
+                    else:
+                        json_fail.append(f"{name}: detect {key} ref={rj.get(key)!r} ours={oj.get(key)!r}")
 
     rr = run([ref_pdf2md, "--raw", f])
     oo = run([ours, "pdf2md", "--raw", f])
@@ -102,13 +120,19 @@ for f in fixtures:
                 json_fail.append(f"{name}: pdf2md json keys missing={missing} extra={extra}")
             for key in ("pdf_type", "page_count", "has_text", "markdown_length", "pages_needing_ocr", "ocr_reasons_by_page", "is_complex", "pages_with_tables", "pages_with_columns", "has_encoding_issues", "cmap_gaps", "title", "author", "subject", "keywords", "creator", "producer", "creation_date", "mod_date"):
                 if rjd.get(key) != ojd.get(key):
-                    json_fail.append(f"{name}: pdf2md {key} ref={rjd.get(key)!r} ours={ojd.get(key)!r}")
+                    if name in documented_json_divergences:
+                        json_doc.append(f"{name}: pdf2md {key} ref={rjd.get(key)!r} ours={ojd.get(key)!r} ({documented_json_divergences[name]})")
+                    else:
+                        json_fail.append(f"{name}: pdf2md {key} ref={rjd.get(key)!r} ours={ojd.get(key)!r}")
         except Exception as e:
             json_fail.append(f"{name}: pdf2md json parse error {e}")
 
-print(f"detector parity: {len(fixtures) - len(detect_fail)}/{len(fixtures)} fixtures match")
+print(f"detector parity: {len(fixtures) - len(detect_fail) - len(set(l.split(':')[0] for l in detect_doc))}/{len(fixtures)} fixtures match")
 for line in detect_fail:
     print("  DIFF", line)
+print(f"documented detector divergences: {len(set(l.split(':')[0] for l in detect_doc))}")
+for line in detect_doc:
+    print("  NOTE", line)
 print(f"markdown parity: {len(fixtures) - len(md_fail) - len(md_doc)}/{len(fixtures)} fixtures match")
 for line in md_fail:
     print("  DIFF", line)
@@ -121,5 +145,8 @@ for line in rc_fail:
 print(f"json schema parity: {len(json_fail)} issue(s)")
 for line in json_fail:
     print("  DIFF", line)
+print(f"documented json divergences: {len(set(l.split(':')[0] for l in json_doc))}")
+for line in json_doc:
+    print("  NOTE", line)
 sys.exit(1 if detect_fail or md_fail or rc_fail or json_fail else 0)
 PY

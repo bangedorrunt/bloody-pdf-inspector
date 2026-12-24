@@ -130,9 +130,12 @@ pub fn analyze_page_images(mut d: PdfDoc, page: pdf.PageInfo) -> (bool, u64, boo
     (has_images, total_area, has_template)
 }
 
-priv fn add_unique(mut chars: Vec<u8>, b: u8) {
-    for i in 0..chars.len() { if chars[i] == b { return } }
-    chars.push(b)
+priv fn add_unique(mut chars: Vec<u8>, mut mask: Vec<u8>, b: u8) {
+    let bi = b.to_u64()
+    if mask[bi] == 0u8 {
+        mask[bi] = 1u8
+        chars.push(b)
+    }
 }
 
 pub struct ScanSaved {
@@ -153,6 +156,7 @@ pub struct DetectScan {
     pub path_ops: u32
     pub font_changes: u32
     pub unique: Vec<u8>
+    pub unique_mask: Vec<u8>
     pub used_font_ids: Vec<pdf.ObjId>
     pub font_infos: Vec<(pdf.ObjId, FontInfo)>
     pub decoded_alnum: u64
@@ -174,6 +178,7 @@ pub fn DetectScan.default(box: (f32, f32, f32, f32)) -> DetectScan {
     DetectScan {
         text_ops: 0, executed_text_ops: 0, hidden_text_ops: 0, image_count: 0,
         image_draw_area: 0.0, path_ops: 0, font_changes: 0, unique: [],
+        unique_mask: Vec.filled(256u64, 0u8),
         used_font_ids: [], font_infos: [], decoded_alnum: 0, decoded_distinct: [],
         through_cid_cmap: false, has_inline_image: false, render_mode: 0,
         ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], fill_is_white: false, current_font: "",
@@ -234,23 +239,37 @@ priv fn scan_add_image_area(mut sc: DetectScan) {
     }
 }
 
-priv fn scan_show_bytes(raw: Vec<u8>, font: Option<FontInfo>, mut sc: DetectScan) {
-    for i in 0..raw.len() { add_unique(mut sc.unique, raw[i]) }
-    if font is .Some(fi) {
-        if fi.is_cid && fi.to_unicode is .Some(cmap) {
-            sc.through_cid_cmap = true
-            let (text, _) = cmap.decode(raw)
-            for c in text.chars() {
-                if is_alnum_cp(c) {
-                    sc.decoded_alnum += 1
-                    let b = (c & 0xFFu32).to_u8()
-                    let seen = false
-                    for k in 0..sc.decoded_distinct.len() { if sc.decoded_distinct[k] == b { seen = true; break } }
-                    if !seen { sc.decoded_distinct.push(b) }
-                }
+priv fn scan_show_bytes(raw: Vec<u8>, font_idx: Option<u64>, mut sc: DetectScan) {
+    for i in 0..raw.len() { add_unique(mut sc.unique, mut sc.unique_mask, raw[i]) }
+    let .Some(fi) = font_idx else { return }
+    let is_cid = sc.font_infos[fi].1.is_cid
+    if !is_cid { return }
+    let text_opt: Option<str> = if sc.font_infos[fi].1.to_unicode is .Some(cmap) {
+        let (text, _) = cmap.decode(raw)
+        .Some(text)
+    } else {
+        .None
+    }
+    if text_opt is .Some(text) {
+        sc.through_cid_cmap = true
+        for c in text.chars() {
+            if is_alnum_cp(c) {
+                sc.decoded_alnum += 1
+                let b = (c & 0xFFu32).to_u8()
+                let seen = false
+                for k in 0..sc.decoded_distinct.len() { if sc.decoded_distinct[k] == b { seen = true; break } }
+                if !seen { sc.decoded_distinct.push(b) }
             }
         }
     }
+}
+
+priv fn scan_font_index(sc: DetectScan, font_id: Option<pdf.ObjId>) -> Option<u64> {
+    let .Some(fid) = font_id else { return .None }
+    for i in 0..sc.font_infos.len() {
+        if sc.font_infos[i].0 == fid { return .Some(i) }
+    }
+    .None
 }
 
 priv fn scan_font_info(sc: DetectScan, font_id: Option<pdf.ObjId>) -> Option<FontInfo> {
@@ -353,8 +372,19 @@ priv fn scan_content_ops(
                             if !seen {
                                 sc.used_font_ids.push(id)
                                 if pdf.arena_get(d.doc.arena, id) is .Dict { .. } {
-                                    let fi = parse_font(mut d, n, id)
-                                    sc.font_infos.push((id, fi))
+                                    let fi: Option<FontInfo> = .None
+                                    for k in 0..fonts.len() {
+                                        if fonts[k].resource_name == n {
+                                            fi = .Some(fonts[k].clone())
+                                            break
+                                        }
+                                    }
+                                    if fi is .None {
+                                        fi = .Some(parse_font(mut d, n, id))
+                                    }
+                                    if fi is .Some(f) {
+                                        sc.font_infos.push((id, f))
+                                    }
                                 }
                             }
                         }
@@ -368,7 +398,7 @@ priv fn scan_content_ops(
                 let idx: i64 = if name == "Tj" { 0 } else if name == "'" { 0 } else { 2 }
                 if idx >= 0 && operands.len().to_i64() > idx {
                     if operand_bytes(operands[idx.to_u64()]) is .Some(raw) {
-                        let fi = scan_font_info(sc, sc.current_font_id)
+                        let fi = scan_font_index(sc, sc.current_font_id)
                         scan_show_bytes(raw, fi, mut sc)
                     }
                 }
@@ -383,7 +413,7 @@ priv fn scan_content_ops(
                             for k in 0..arr.len() {
                                 match arr[k] {
                                     .Str(raw) => {
-                                        let fi = scan_font_info(sc, sc.current_font_id)
+                                        let fi = scan_font_index(sc, sc.current_font_id)
                                         scan_show_bytes(raw, fi, mut sc)
                                     },
                                     _ => {},
@@ -512,8 +542,13 @@ pub fn identity_h_font_has_fallback(mut d: PdfDoc, font_id: pdf.ObjId) -> bool {
 }
 
 pub fn analyze_page(mut d: PdfDoc, page: pdf.PageInfo) -> PageAnalysis {
+    let cache: Vec<(pdf.ObjId, FontInfo)> = []
+    analyze_page_cached(mut d, page, mut cache)
+}
+
+pub fn analyze_page_cached(mut d: PdfDoc, page: pdf.PageInfo, mut font_cache: Vec<(pdf.ObjId, FontInfo)>) -> PageAnalysis {
     let a = PageAnalysis.default()
-    let fonts = build_page_fonts(mut d, page)
+    let fonts = build_page_fonts_cached(mut d, page, mut font_cache)
     let entries = page_font_entries(mut d, page)
     let content = page_content_bytes(mut d, page)
     let ops = tokenize(content)
@@ -558,7 +593,8 @@ pub fn analyze_page(mut d: PdfDoc, page: pdf.PageInfo) -> PageAnalysis {
     let any_decodable = false
     for ui in 0..sc.used_font_ids.len() {
         let fid = sc.used_font_ids[ui]
-        let .Some(fi) = scan_font_info(sc, .Some(fid)) else { continue }
+        let .Some(fi_idx) = scan_font_index(sc, .Some(fid)) else { continue }
+        let fi = sc.font_infos[fi_idx].1
         if fi.subtype == "Type0" {
             let enc = dict_get_name(mut d, fid, "Encoding") ?? ""
             let is_identity = enc == "Identity-H" || enc == "Identity-V"
@@ -857,10 +893,11 @@ pub fn detect_from_document(mut d: PdfDoc, config: DetectionConfig) -> PdfTypeRe
     let pages_sampled: u32 = 0
     let cached_pages: Vec<u32> = []
     let cached_analysis: Vec<PageAnalysis> = []
+    let font_cache: Vec<(pdf.ObjId, FontInfo)> = []
     for si in 0..sample_indices.len() {
         let page_num = sample_indices[si]
         if page_num < 1 || page_num > total_pages { continue }
-        let a = analyze_page(mut d, d.pages[(page_num - 1).to_u64()])
+        let a = analyze_page_cached(mut d, d.pages[(page_num - 1).to_u64()], mut font_cache)
         pages_sampled += 1
         if page_counts_as_text(a, config) { pages_with_text += 1 }
         if a.has_images { pages_with_images += 1 }
@@ -904,7 +941,14 @@ pub fn detect_from_document(mut d: PdfDoc, config: DetectionConfig) -> PdfTypeRe
         .Scanned | .ImageBased => { for i in 1..=total_pages { pages_needing_ocr.push(i) } },
         .Mixed => {
             for page_num in 1..=total_pages {
-                let a = cached_analysis_for(mut d, cached_pages, cached_analysis, page_num)
+                let a = if cached_analysis_for_opt(cached_pages, cached_analysis, page_num) is .Some(c) {
+                    c
+                } else {
+                    let fresh = analyze_page_cached(mut d, d.pages[(page_num - 1).to_u64()], mut font_cache)
+                    cached_pages.push(page_num)
+                    cached_analysis.push(fresh)
+                    fresh
+                }
                 if mixed_page_needs_ocr(a, config) { pages_needing_ocr.push(page_num) }
             }
         },
@@ -920,9 +964,11 @@ pub fn detect_from_document(mut d: PdfDoc, config: DetectionConfig) -> PdfTypeRe
     if pages_needing_ocr.len() < total_pages.to_u64() {
         for page_num in 1..=total_pages {
             if contains_u32(cached_pages, page_num) || contains_u32(pages_needing_ocr, page_num) { continue }
-            let a = analyze_page(mut d, d.pages[(page_num - 1).to_u64()])
+            let a = analyze_page_cached(mut d, d.pages[(page_num - 1).to_u64()], mut font_cache)
             if a.has_identity_h_no_tounicode || a.has_only_type3_fonts {
                 pages_needing_ocr.push(page_num)
+                cached_pages.push(page_num)
+                cached_analysis.push(a)
             }
         }
     }
@@ -939,7 +985,7 @@ pub fn detect_from_document(mut d: PdfDoc, config: DetectionConfig) -> PdfTypeRe
         if cached_analysis_for_opt(cached_pages, cached_analysis, p) is .Some(a) {
             rs = page_ocr_reasons(a)
         } else if p >= 1 && p <= total_pages {
-            let a = analyze_page(mut d, d.pages[(p - 1).to_u64()])
+            let a = analyze_page_cached(mut d, d.pages[(p - 1).to_u64()], mut font_cache)
             rs = page_ocr_reasons(a)
         } else {
             rs.push(OCR_REASON_SCANNED.clone())
@@ -965,6 +1011,14 @@ priv fn cached_analysis_for_opt(pages: Vec<u32>, analyses: Vec<PageAnalysis>, pa
         if pages[i] == page { return .Some(analyses[i]) }
     }
     .None
+}
+
+priv fn cached_analysis_for_cached(mut d: PdfDoc, pages: Vec<u32>, analyses: Vec<PageAnalysis>, page: u32, mut font_cache: Vec<(pdf.ObjId, FontInfo)>) -> PageAnalysis {
+    if cached_analysis_for_opt(pages, analyses, page) is .Some(a) { return a }
+    if page >= 1 && page.to_u64() <= d.pages.len() {
+        return analyze_page_cached(mut d, d.pages[(page - 1).to_u64()], mut font_cache)
+    }
+    PageAnalysis.default()
 }
 
 priv fn cached_analysis_for(mut d: PdfDoc, pages: Vec<u32>, analyses: Vec<PageAnalysis>, page: u32) -> PageAnalysis {

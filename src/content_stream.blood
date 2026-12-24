@@ -136,13 +136,162 @@ priv fn parse_name(data: [u8], start: u64) -> (str, u64) {
 
 priv fn parse_number_token(data: [u8], start: u64) -> (f64, u64) {
     let i = start
+    let neg = false
+    if i < data.len() && (data[i] == '+' || data[i] == '-') {
+        neg = data[i] == '-'
+        i += 1
+    }
+    let int_part: f64 = 0.0
+    let any_digit = false
     while i < data.len() {
         let b = data[i]
-        if (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' { i += 1 } else { break }
+        if b >= '0' && b <= '9' {
+            int_part = int_part * 10.0 + (b - '0').to_f64()
+            any_digit = true
+            i += 1
+        } else { break }
     }
-    let s = std.text.from_utf8_lossy(data[start..i])
-    let v = std.num.parse_f64(s) catch { std.Malformed { .. } => 0.0 }
-    (v, i)
+    let frac_part: f64 = 0.0
+    let frac_scale: f64 = 1.0
+    if i < data.len() && data[i] == '.' {
+        i += 1
+        while i < data.len() {
+            let b = data[i]
+            if b >= '0' && b <= '9' {
+                frac_part = frac_part * 10.0 + (b - '0').to_f64()
+                frac_scale *= 10.0
+                any_digit = true
+                i += 1
+            } else { break }
+        }
+    }
+    let mut_val = int_part + frac_part / frac_scale
+    if i < data.len() && (data[i] == 'e' || data[i] == 'E') {
+        let save = i
+        i += 1
+        let exp_neg = false
+        if i < data.len() && (data[i] == '+' || data[i] == '-') {
+            exp_neg = data[i] == '-'
+            i += 1
+        }
+        let exp: i32 = 0
+        let exp_digits = false
+        while i < data.len() {
+            let b = data[i]
+            if b >= '0' && b <= '9' {
+                if exp < 1000 { exp = exp * 10 + (b - '0').to_i32() }
+                exp_digits = true
+                i += 1
+            } else { break }
+        }
+        if exp_digits {
+            let factor: f64 = 1.0
+            for _ in 0..exp { factor *= 10.0 }
+            if exp_neg { mut_val = mut_val / factor } else { mut_val = mut_val * factor }
+        } else {
+            i = save
+        }
+    }
+    if !any_digit { return (0.0, i) }
+    if neg { mut_val = -mut_val }
+    (mut_val, i)
+}
+
+priv fn kw_eq(data: [u8], start: u64, end: u64, lit: [u8]) -> bool {
+    if end - start != lit.len() { return false }
+    for k in 0..lit.len() {
+        if data[start + k] != lit[k] { return false }
+    }
+    true
+}
+
+priv fn intern_keyword(data: [u8], start: u64, end: u64) -> str {
+    let n = end - start
+    if n == 1u64 {
+        let b = data[start]
+        if b == 'q' { return "q" }
+        if b == 'Q' { return "Q" }
+        if b == 'g' { return "g" }
+        if b == 'G' { return "G" }
+        if b == 'k' { return "k" }
+        if b == 'K' { return "K" }
+        if b == 'f' { return "f" }
+        if b == 'F' { return "F" }
+        if b == 'B' { return "B" }
+        if b == 'b' { return "b" }
+        if b == 'S' { return "S" }
+        if b == 's' { return "s" }
+        if b == 'n' { return "n" }
+        if b == 'm' { return "m" }
+        if b == 'l' { return "l" }
+        if b == 'c' { return "c" }
+        if b == 'v' { return "v" }
+        if b == 'y' { return "y" }
+        if b == 'h' { return "h" }
+        if b == 'W' { return "W" }
+        if b == 'w' { return "w" }
+        if b == 'J' { return "J" }
+        if b == 'j' { return "j" }
+        if b == 'M' { return "M" }
+        if b == 'd' { return "d" }
+        if b == 'i' { return "i" }
+        if b == 'r' { return "r" }
+        if b == 'T' { return "T" }
+        if b == 'D' { return "D" }
+        if b == 'R' { return "R" }
+        if b == 'V' { return "V" }
+        if b == 'A' { return "A" }
+    }
+    if n == 2u64 {
+        if kw_eq(data, start, end, b"cm") { return "cm" }
+        if kw_eq(data, start, end, b"re") { return "re" }
+        if kw_eq(data, start, end, b"BT") { return "BT" }
+        if kw_eq(data, start, end, b"ET") { return "ET" }
+        if kw_eq(data, start, end, b"Tf") { return "Tf" }
+        if kw_eq(data, start, end, b"Tr") { return "Tr" }
+        if kw_eq(data, start, end, b"Tc") { return "Tc" }
+        if kw_eq(data, start, end, b"Tw") { return "Tw" }
+        if kw_eq(data, start, end, b"Tz") { return "Tz" }
+        if kw_eq(data, start, end, b"TL") { return "TL" }
+        if kw_eq(data, start, end, b"Ts") { return "Ts" }
+        if kw_eq(data, start, end, b"Td") { return "Td" }
+        if kw_eq(data, start, end, b"TD") { return "TD" }
+        if kw_eq(data, start, end, b"Tm") { return "Tm" }
+        if kw_eq(data, start, end, b"T*") { return "T*" }
+        if kw_eq(data, start, end, b"Tj") { return "Tj" }
+        if kw_eq(data, start, end, b"TJ") { return "TJ" }
+        if kw_eq(data, start, end, b"rg") { return "rg" }
+        if kw_eq(data, start, end, b"RG") { return "RG" }
+        if kw_eq(data, start, end, b"gs") { return "gs" }
+        if kw_eq(data, start, end, b"Do") { return "Do" }
+        if kw_eq(data, start, end, b"BI") { return "BI" }
+        if kw_eq(data, start, end, b"ID") { return "ID" }
+        if kw_eq(data, start, end, b"EI") { return "EI" }
+        if kw_eq(data, start, end, b"f*") { return "f*" }
+        if kw_eq(data, start, end, b"B*") { return "B*" }
+        if kw_eq(data, start, end, b"b*") { return "b*" }
+        if kw_eq(data, start, end, b"W*") { return "W*" }
+        if kw_eq(data, start, end, b"cs") { return "cs" }
+        if kw_eq(data, start, end, b"CS") { return "CS" }
+        if kw_eq(data, start, end, b"sc") { return "sc" }
+        if kw_eq(data, start, end, b"SC") { return "SC" }
+        if kw_eq(data, start, end, b"sh") { return "sh" }
+        if kw_eq(data, start, end, b"d0") { return "d0" }
+        if kw_eq(data, start, end, b"d1") { return "d1" }
+        if kw_eq(data, start, end, b"BD") { return "BD" }
+        if kw_eq(data, start, end, b"BX") { return "BX" }
+        if kw_eq(data, start, end, b"EX") { return "EX" }
+        if kw_eq(data, start, end, b"DP") { return "DP" }
+        if kw_eq(data, start, end, b"MP") { return "MP" }
+    }
+    if n == 3u64 {
+        if kw_eq(data, start, end, b"BDC") { return "BDC" }
+        if kw_eq(data, start, end, b"BMC") { return "BMC" }
+        if kw_eq(data, start, end, b"EMC") { return "EMC" }
+        if kw_eq(data, start, end, b"scn") { return "scn" }
+        if kw_eq(data, start, end, b"SCN") { return "SCN" }
+    }
+    std.text.from_utf8_lossy(data[start..end])
 }
 
 priv fn parse_keyword(data: [u8], start: u64) -> (str, u64) {
@@ -152,32 +301,7 @@ priv fn parse_keyword(data: [u8], start: u64) -> (str, u64) {
         if is_pdf_ws(b) || is_pdf_delim(b) { break }
         i += 1
     }
-    (std.text.from_utf8_lossy(data[start..i]), i)
-}
-
-priv fn skip_dict(data: [u8], start: u64) -> u64 {
-    // start points at '<<'
-    let i = start + 2
-    let depth: u64 = 1
-    while i < data.len() && depth > 0 {
-        let b = data[i]
-        if b == '<' && i + 1 < data.len() && data[i + 1] == '<' {
-            depth += 1
-            i += 2
-        } else if b == '>' && i + 1 < data.len() && data[i + 1] == '>' {
-            depth -= 1
-            i += 2
-        } else if b == '(' {
-            let (_, ni) = parse_literal_string(data, i)
-            i = ni
-        } else if b == '<' {
-            let (_, ni) = parse_hex_string(data, i)
-            i = ni
-        } else {
-            i += 1
-        }
-    }
-    i
+    (intern_keyword(data, start, i), i)
 }
 
 priv fn skip_inline_image(data: [u8], start: u64) -> u64 {
@@ -2315,7 +2439,6 @@ priv fn show_array(
     let sub_start_width_ts: f32 = 0.0
     let total_width_ts: f32 = 0.0
     let sub_run_painted = false
-    let backward_jump = false
     let pen_high_water = PenHighWater.new()
     let deferred_word_gaps: Option<(str, WordGapCandidate)> = .None
     let last_string_index: Option<u64> = .None
@@ -2334,9 +2457,6 @@ priv fn show_array(
                 let n_val = n.to_f32()
                 let displacement = -n_val / 1000.0 * st.current_font_size
                 let judged = pen_high_water.judge_offset(n_val, total_width_ts, total_width_ts + displacement, st.current_font_size)
-                if n_val > space_threshold && current_text.len() > 0 && total_width_ts + displacement < sub_start_width_ts {
-                    backward_jump = true
-                }
                 if !is_invisible && judged < -split_gap && current_text.len() > 0 {
                     sub_items.push((current_text.clone(), sub_start_width_ts, total_width_ts, current_estimate_ts, current_symbol_rewrite))
                     current_text.clear()
@@ -2363,8 +2483,6 @@ priv fn show_array(
                         }
                     }
                 }
-                let element_glyphs = shown_glyph_count(raw.clone(), font_opt)
-                let element_start_width_ts = total_width_ts
                 let element_estimate_ts = estimated_string_advance_ts(raw.clone(), font_opt, st.current_font_size * type3_scale, st.char_spacing, st.word_spacing)
                 if font_opt is .Some(fi) {
                     total_width_ts += string_width_ts(fi, raw.clone(), st.current_font_size, st.char_spacing, st.word_spacing)

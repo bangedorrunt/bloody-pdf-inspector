@@ -190,6 +190,15 @@ pub fn page_font_entries(mut d: PdfDoc, page: pdf.PageInfo) -> Vec<(str, pdf.Obj
 
 /// Build the font table for a page from its /Resources /Font dictionary.
 pub fn build_page_fonts(mut d: PdfDoc, page: pdf.PageInfo) -> Vec<FontInfo> {
+    let cache: Vec<(pdf.ObjId, FontInfo)> = []
+    build_page_fonts_cached(mut d, page, mut cache)
+}
+
+/// Build the font table for a page, reusing parsed fonts from `cache` and
+/// recording newly parsed ones. The cache is keyed by font object id; a
+/// cached FontInfo carries the resource name it was first parsed under, so
+/// the returned entry is renamed to this page's resource name.
+pub fn build_page_fonts_cached(mut d: PdfDoc, page: pdf.PageInfo, mut cache: Vec<(pdf.ObjId, FontInfo)>) -> Vec<FontInfo> {
     let out: Vec<FontInfo> = []
     let entries = page_font_entries(mut d, page)
     for i in 0..entries.len() {
@@ -197,7 +206,19 @@ pub fn build_page_fonts(mut d: PdfDoc, page: pdf.PageInfo) -> Vec<FontInfo> {
         let val = entries[i].1
         let fid = pdf.resolve_obj(d.data, mut d.doc, val) ?? val
         if pdf.arena_get(d.doc.arena, fid) is .Dict { .. } {
-            out.push(parse_font(mut d, name, fid))
+            let hit: Option<u64> = .None
+            for k in 0..cache.len() {
+                if cache[k].0 == fid { hit = .Some(k); break }
+            }
+            if hit is .Some(k) {
+                let fi = cache[k].1.clone()
+                fi.resource_name = name
+                out.push(fi)
+            } else {
+                let fi = parse_font(mut d, name, fid)
+                cache.push((fid, fi.clone()))
+                out.push(fi)
+            }
         }
     }
     out
