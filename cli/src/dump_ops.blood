@@ -1,0 +1,417 @@
+namespace pdf_inspector
+
+// Content-stream operator dump matching lopdf's `Operation` Debug output
+// (reference/pdf-inspector/src/bin/dump_ops.rs).
+
+pub enum DumpOperand {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Real(f32),
+    Name(str),
+    LitStr(Vec<u8>),
+    HexStr(Vec<u8>),
+    Array(Vec<DumpOperand>),
+    Dict(Vec<(str, DumpOperand)>),
+}
+
+pub struct DumpOp {
+    pub operator: str
+    pub operands: Vec<DumpOperand>,
+}
+
+priv fn dump_is_ws(b: u8) -> bool {
+    b == 0u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8 || b == 32u8
+}
+
+priv fn dump_is_delim(b: u8) -> bool {
+    b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']' || b == '{' || b == '}'
+        || b == '/' || b == '%'
+}
+
+priv fn dump_hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+priv fn dump_skip_ws(data: [u8], pos: u64) -> u64 {
+    let p = pos
+    while p < data.len() {
+        let b = data[p]
+        if dump_is_ws(b) {
+            p += 1
+        } else if b == '%' {
+            while p < data.len() && data[p] != '\n' && data[p] != '\r' { p += 1 }
+            if p < data.len() {
+                if data[p] == '\r' && p + 1 < data.len() && data[p + 1] == '\n' {
+                    p += 2
+                } else {
+                    p += 1
+                }
+            }
+        } else {
+            break
+        }
+    }
+    p
+}
+
+priv fn dump_parse_literal_string(data: [u8], start: u64) -> (Vec<u8>, u64) {
+    let out: Vec<u8> = []
+    let i = start + 1
+    let depth: u64 = 1
+    while i < data.len() {
+        let b = data[i]
+        if b == '\\' {
+            i += 1
+            if i >= data.len() { break }
+            let e = data[i]
+            if e >= '0' && e <= '7' {
+                let v: u32 = (e - '0').to_u32()
+                i += 1
+                let k: u64 = 0
+                while k < 2 && i < data.len() && data[i] >= '0' && data[i] <= '7' {
+                    v = v * 8u32 + (data[i] - '0').to_u32()
+                    i += 1
+                    k += 1
+                }
+                out.push((v & 0xFFu32).to_u8())
+            } else if e == '\r' {
+                i += 1
+                if i < data.len() && data[i] == '\n' { i += 1 }
+            } else if e == '\n' {
+                i += 1
+            } else {
+                i += 1
+                if e == 'n' { out.push(10u8) }
+                else if e == 'r' { out.push(13u8) }
+                else if e == 't' { out.push(9u8) }
+                else if e == 'b' { out.push(8u8) }
+                else if e == 'f' { out.push(12u8) }
+                else { out.push(e) }
+            }
+        } else if b == '(' {
+            depth += 1
+            out.push(b)
+            i += 1
+        } else if b == ')' {
+            depth -= 1
+            if depth == 0 { i += 1; break }
+            out.push(b)
+            i += 1
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    (out, i)
+}
+
+priv fn dump_parse_hex_string(data: [u8], start: u64) -> (Vec<u8>, u64) {
+    let out: Vec<u8> = []
+    let i = start + 1
+    let hi: Option<u8> = .None
+    while i < data.len() {
+        let b = data[i]
+        if b == '>' {
+            if hi is .Some(h) { out.push(h * 16u8) }
+            return (out, i + 1)
+        }
+        if dump_is_ws(b) { i += 1; continue }
+        let .Some(v) = dump_hex_value(b) else { i += 1; continue }
+        if hi is .Some(h) {
+            out.push(h * 16u8 + v)
+            hi = .None
+        } else {
+            hi = .Some(v)
+        }
+        i += 1
+    }
+    if hi is .Some(h) { out.push(h * 16u8) }
+    (out, i)
+}
+
+priv fn dump_parse_name(data: [u8], start: u64) -> (str, u64) {
+    let bytes: Vec<u8> = []
+    let i = start + 1
+    while i < data.len() {
+        let b = data[i]
+        if b == '#' && i + 2 < data.len() {
+            let h = dump_hex_value(data[i + 1])
+            let l = dump_hex_value(data[i + 2])
+            if h is .Some(hv) && l is .Some(lv) {
+                bytes.push(hv * 16u8 + lv)
+                i += 3
+                continue
+            }
+        }
+        if b == '#' || dump_is_ws(b) || dump_is_delim(b) { break }
+        bytes.push(b)
+        i += 1
+    }
+    (std.text.from_utf8_lossy(bytes), i)
+}
+
+priv fn dump_parse_number(data: [u8], start: u64) -> Option<(DumpOperand, u64)> {
+    let i = start
+    if i < data.len() && (data[i] == '+' || data[i] == '-') { i += 1 }
+    let int_start = i
+    while i < data.len() && data[i] >= '0' && data[i] <= '9' { i += 1 }
+    let int_digits = i - int_start
+    let is_real = i < data.len() && data[i] == '.'
+    if is_real {
+        i += 1
+        while i < data.len() && data[i] >= '0' && data[i] <= '9' { i += 1 }
+    }
+    if int_digits == 0 && !is_real { return .None }
+    if is_real && int_digits == 0 && i == int_start + 1 { return .None }
+    let s = std.text.from_utf8_lossy(data[start..i])
+    if is_real {
+        let v = std.num.parse_f32(s) catch { std.Malformed { .. } => return .None }
+        return .Some((.Real(v), i))
+    }
+    let v = std.num.parse_i64(s) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    .Some((.Int(v), i))
+}
+
+priv fn dump_parse_array(data: [u8], start: u64) -> (Vec<DumpOperand>, u64) {
+    let items: Vec<DumpOperand> = []
+    let i = start + 1
+    while i < data.len() {
+        let q = dump_skip_ws(data, i)
+        if q >= data.len() { i = q; break }
+        if data[q] == ']' { return (items, q + 1) }
+        let .Some((op, ni)) = dump_parse_operand(data, q) else { i = q + 1; continue }
+        items.push(op)
+        i = ni
+    }
+    (items, i)
+}
+
+priv fn dump_parse_dict(data: [u8], start: u64) -> (Vec<(str, DumpOperand)>, u64) {
+    let entries: Vec<(str, DumpOperand)> = []
+    let i = start + 2
+    while i < data.len() {
+        let p = dump_skip_ws(data, i)
+        if p >= data.len() { i = p; break }
+        if data[p] == '>' && p + 1 < data.len() && data[p + 1] == '>' { return (entries, p + 2) }
+        if data[p] != '/' { i = p + 1; continue }
+        let (key, ni) = dump_parse_name(data, p)
+        let q = dump_skip_ws(data, ni)
+        if q >= data.len() { i = q; break }
+        if data[q] == '>' && q + 1 < data.len() && data[q + 1] == '>' { return (entries, q + 2) }
+        let .Some((val, ni2)) = dump_parse_operand(data, q) else { i = q + 1; continue }
+        entries.push((key, val))
+        i = ni2
+    }
+    (entries, i)
+}
+
+priv fn dump_parse_operand(data: [u8], pos: u64) -> Option<(DumpOperand, u64)> {
+    let p = dump_skip_ws(data, pos)
+    if p >= data.len() { return .None }
+    let b = data[p]
+    if b == '(' {
+        let (bytes, ni) = dump_parse_literal_string(data, p)
+        return .Some((.LitStr(bytes), ni))
+    }
+    if b == '<' {
+        if p + 1 < data.len() && data[p + 1] == '<' {
+            let (entries, ni) = dump_parse_dict(data, p)
+            return .Some((.Dict(entries), ni))
+        }
+        let (bytes, ni) = dump_parse_hex_string(data, p)
+        return .Some((.HexStr(bytes), ni))
+    }
+    if b == '/' {
+        let (name, ni) = dump_parse_name(data, p)
+        return .Some((.Name(name), ni))
+    }
+    if b == '[' {
+        let (items, ni) = dump_parse_array(data, p)
+        return .Some((.Array(items), ni))
+    }
+    if b == 't' && p + 4 <= data.len() && data[p + 1] == 'r' && data[p + 2] == 'u' && data[p + 3] == 'e' {
+        return .Some((.Bool(true), p + 4))
+    }
+    if b == 'f' && p + 5 <= data.len() && data[p + 1] == 'a' && data[p + 2] == 'l' && data[p + 3] == 's' && data[p + 4] == 'e' {
+        return .Some((.Bool(false), p + 5))
+    }
+    if b == 'n' && p + 4 <= data.len() && data[p + 1] == 'u' && data[p + 2] == 'l' && data[p + 3] == 'l' {
+        return .Some((.Null, p + 4))
+    }
+    if (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' {
+        return dump_parse_number(data, p)
+    }
+    .None
+}
+
+priv fn dump_is_operator_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '*' || b == '\'' || b == '"'
+}
+
+priv fn dump_skip_inline_image(data: [u8], start: u64) -> u64 {
+    let i = start
+    while i + 2 <= data.len() {
+        if data[i] == 'I' && data[i + 1] == 'D' && (i == 0 || dump_is_ws(data[i - 1])) {
+            i += 2
+            break
+        }
+        i += 1
+    }
+    while i + 2 <= data.len() {
+        if data[i] == 'E' && data[i + 1] == 'I' && dump_is_ws(data[i - 1])
+            && (i + 2 >= data.len() || dump_is_ws(data[i + 2]) || dump_is_delim(data[i + 2]))
+        {
+            return i + 2
+        }
+        i += 1
+    }
+    data.len()
+}
+
+/// Decode each page content stream separately, matching lopdf's
+/// `get_page_contents` + per-stream `Content::decode`.
+pub fn page_content_streams(mut d: PdfDoc, page: pdf.PageInfo) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let pid = pdf.get_obj(d.data, mut d.doc, page.obj_num) catch { e => { let _ = pdf.format_pdf_error(e); return out } }
+    let .Some(cid) = dict_get(mut d, pid, "Contents") else { return out }
+    let rid = pdf.resolve_obj(d.data, mut d.doc, cid) ?? cid
+    match pdf.arena_get(d.doc.arena, rid) {
+        .Stream { .. } => {
+            if stream_bytes(mut d, rid) is .Ok(bytes) { out.push(bytes) }
+        },
+        .Array { .. } => {
+            if obj_array_items(mut d, rid) is .Some(items) {
+                for i in 0..items.len() {
+                    let sid = pdf.resolve_obj(d.data, mut d.doc, items[i]) ?? items[i]
+                    if pdf.arena_get(d.doc.arena, sid) is .Stream { .. } {
+                        if stream_bytes(mut d, sid) is .Ok(bytes) { out.push(bytes) }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn parse_dump_ops(data: [u8]) -> Vec<DumpOp> {
+    let ops: Vec<DumpOp> = []
+    let operands: Vec<DumpOperand> = []
+    let i: u64 = 0
+    while i < data.len() {
+        let p = dump_skip_ws(data, i)
+        if p >= data.len() { break }
+        let b = data[p]
+        if b == ']' || b == '>' || b == ')' || b == '}' {
+            break
+        }
+        if b == '(' || b == '<' || b == '/' || b == '[' || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' {
+            let .Some((op, ni)) = dump_parse_operand(data, p) else { break }
+            operands.push(op)
+            i = ni
+            continue
+        }
+        if b == 't' && p + 4 <= data.len() && data[p + 1] == 'r' && data[p + 2] == 'u' && data[p + 3] == 'e' {
+            operands.push(.Bool(true))
+            i = p + 4
+            continue
+        }
+        if b == 'f' && p + 5 <= data.len() && data[p + 1] == 'a' && data[p + 2] == 'l' && data[p + 3] == 's' && data[p + 4] == 'e' {
+            operands.push(.Bool(false))
+            i = p + 5
+            continue
+        }
+        if b == 'n' && p + 4 <= data.len() && data[p + 1] == 'u' && data[p + 2] == 'l' && data[p + 3] == 'l' {
+            operands.push(.Null)
+            i = p + 4
+            continue
+        }
+        if !dump_is_operator_char(b) {
+            break
+        }
+        let start = p
+        let q = p
+        while q < data.len() && dump_is_operator_char(data[q]) { q += 1 }
+        let kw = std.text.from_utf8_lossy(data[start..q])
+        i = q
+        if kw == "BI" {
+            i = dump_skip_inline_image(data, i)
+            ops.push(DumpOp { operator: "BI", operands: [] })
+            operands.clear()
+            continue
+        }
+        ops.push(DumpOp { operator: kw, operands: std.mem.replace<Vec<DumpOperand>>(mut operands, []) })
+    }
+    ops
+}
+
+priv fn dump_hex_bytes(bytes: Vec<u8>) -> str {
+    let s = ""
+    let hex = "0123456789abcdef"
+    for i in 0..bytes.len() {
+        let b = bytes[i].to_u64()
+        let hi = (b >> 4u64) & 15u64
+        let lo = b & 15u64
+        s.push(hex[hi..(hi + 1u64)])
+        s.push(hex[lo..(lo + 1u64)])
+    }
+    s
+}
+
+pub fn format_dump_operand(op: DumpOperand) -> str {
+    match op {
+        .Null => "Null",
+        .Bool(v) => if v { "true" } else { "false" },
+        .Int(v) => "${v}",
+        .Real(v) => format_rust_f32(v),
+        .Name(n) => "/${n}",
+        .LitStr(bytes) => {
+            let s = "("
+            s.push(std.text.from_utf8_lossy(bytes))
+            s.push(")")
+            s
+        },
+        .HexStr(bytes) => {
+            let s = "<"
+            s.push(dump_hex_bytes(bytes))
+            s.push(">")
+            s
+        },
+        .Array(items) => {
+            let s = "["
+            for i in 0..items.len() {
+                if i > 0 { s.push(" ") }
+                s.push(format_dump_operand(items[i]))
+            }
+            s.push("]")
+            s
+        },
+        .Dict(entries) => {
+            let s = "<<"
+            for i in 0..entries.len() {
+                s.push("/")
+                s.push(entries[i].0)
+                s.push(" ")
+                s.push(format_dump_operand(entries[i].1))
+            }
+            s.push(">>")
+            s
+        },
+    }
+}
+
+pub fn format_dump_op(op: DumpOp) -> str {
+    let s = "Operation { operator: \""
+    s.push(op.operator)
+    s.push("\", operands: [")
+    for i in 0..op.operands.len() {
+        if i > 0 { s.push(", ") }
+        s.push(format_dump_operand(op.operands[i]))
+    }
+    s.push("] }")
+    s
+}
