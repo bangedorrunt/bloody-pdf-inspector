@@ -136,3 +136,94 @@ test "api: shinagawa_identity_h decodes Japan1 predefined CMap" {
         }
     }
 }
+
+test "snapshot: 2013-app2" {
+    provide { std.sys.SystemFs } {
+        let ok = try { snapshot_matches("2013-app2")? } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        assert ok
+    }
+}
+
+test "snapshot: glyph_names_in_embedded_fonts" {
+    provide { std.sys.SystemFs } {
+        let ok = try { snapshot_matches("glyph_names_in_embedded_fonts")? } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        assert ok
+    }
+}
+
+test "snapshot: nexo-price-en" {
+    provide { std.sys.SystemFs } {
+        let ok = try { snapshot_matches("nexo-price-en")? } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        assert ok
+    }
+}
+
+test "snapshot: p1244-1996" {
+    provide { std.sys.SystemFs } {
+        let ok = try { snapshot_matches("p1244-1996")? } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        assert ok
+    }
+}
+
+test "snapshot: real-estate-pricing" {
+    provide { std.sys.SystemFs } {
+        let ok = try { snapshot_matches("real-estate-pricing")? } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        assert ok
+    }
+}
+
+test "snapshot: rtl_arabic_presentation_forms" {
+    provide { std.sys.SystemFs } {
+        let ok = try { snapshot_matches("rtl_arabic_presentation_forms")? } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        assert ok
+    }
+}
+
+test "snapshot: rtl_hebrew_glyph_by_glyph" {
+    provide { std.sys.SystemFs } {
+        let ok = try { snapshot_matches("rtl_hebrew_glyph_by_glyph")? } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        assert ok
+    }
+}
+
+test "snapshot: rtl_hebrew_visual_words" {
+    provide { std.sys.SystemFs } {
+        let ok = try { snapshot_matches("rtl_hebrew_visual_words")? } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        assert ok
+    }
+}
+
+test "snapshot: rtl_hebrew_visual_words_in_reading_order" {
+    provide { std.sys.SystemFs } {
+        let ok = try { snapshot_matches("rtl_hebrew_visual_words_in_reading_order")? } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        assert ok
+    }
+}
+
+test "snapshot: rtl_mixed_direction" {
+    provide { std.sys.SystemFs } {
+        let ok = try { snapshot_matches("rtl_mixed_direction")? } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        assert ok
+    }
+}
+
+test "snapshot: shannon-entropy-p1-2" {
+    provide { std.sys.SystemFs } {
+        let ok = try { snapshot_matches("shannon-entropy-p1-2")? } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        assert ok
+    }
+}
+
+test "snapshot: td9264" {
+    provide { std.sys.SystemFs } {
+        let ok = try { snapshot_matches("td9264")? } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        assert ok
+    }
+}
+
+test "snapshot: thermo-freon12" {
+    provide { std.sys.SystemFs } {
+        let ok = try { snapshot_matches("thermo-freon12")? } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        assert ok
+    }
+}
