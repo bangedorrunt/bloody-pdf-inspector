@@ -494,6 +494,88 @@ pub fn estimate_page_count_from_bytes(buffer: [u8]) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
+// Plain text extraction API (reference extractor::extract_text)
+// ---------------------------------------------------------------------------
+
+priv fn extract_text_collect(mut text: str, f: FontInfo, operands: Vec<Operand>) {
+    for i in 0..operands.len() {
+        match operands[i] {
+            .Str(bytes) => {
+                let (s, _stats) = decode_operand_bytes(f, bytes)
+                text.push(s)
+            },
+            .Array(arr) => {
+                extract_text_collect(mut text, f, arr)
+                text.push(" ")
+            },
+            .Num(n) => {
+                if n < -100.0 { text.push(" ") }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn extract_text_from_doc(mut d: PdfDoc) -> Result<str, PdfError> {
+    let out = ""
+    for pi in 0..d.pages.len() {
+        let page = d.pages[pi]
+        let fonts = build_page_fonts(mut d, page)
+        let content = page_content_bytes(mut d, page)
+        let ops = tokenize(content)
+        let current_font = ""
+        let current_text = ""
+        for oi in 0..ops.len() {
+            let op = ops[oi]
+            let operator = op.operator.clone()
+            if operator == "Tf" {
+                if op.operands.len() > 0 {
+                    match op.operands[0] {
+                        .Name(n) => { current_font = n.clone() },
+                        _ => {},
+                    }
+                }
+                if current_text.len() > 0 {
+                    out.push(current_text)
+                    current_text = ""
+                }
+            } else if operator == "Tj" || operator == "TJ" {
+                let f = find_font(fonts, current_font) ?? FontInfo.default()
+                extract_text_collect(mut current_text, f, op.operands)
+            } else if operator == "'" {
+                if !current_text.ends_with("\n") { current_text.push("\n") }
+                let f = find_font(fonts, current_font) ?? FontInfo.default()
+                extract_text_collect(mut current_text, f, op.operands)
+            } else if operator == "\"" {
+                if !current_text.ends_with("\n") { current_text.push("\n") }
+                if op.operands.len() > 2 {
+                    let f = find_font(fonts, current_font) ?? FontInfo.default()
+                    let one: Vec<Operand> = [op.operands[2].clone()]
+                    extract_text_collect(mut current_text, f, one)
+                }
+            } else if operator == "T*" || operator == "ET" {
+                if !current_text.ends_with("\n") { current_text.push("\n") }
+            }
+        }
+        if current_text.len() > 0 { out.push(current_text) }
+    }
+    .Ok(out)
+}
+
+/// Extract text from PDF memory buffer as plain text.
+pub fn extract_text_mem(buffer: [u8]) -> Result<str, PdfError> {
+    validate_pdf_bytes(buffer)?
+    let d = load_pdf_mem(buffer)?
+    extract_text_from_doc(mut d)
+}
+
+/// Extract text from a PDF file as plain text.
+pub fn extract_text(path: str) -> Result<str, PdfError> needs { std.sys.Fs } {
+    let bytes = read_file_bytes(path)?
+    extract_text_mem(bytes)
+}
+
+// ---------------------------------------------------------------------------
 // Positioned text extraction API
 // ---------------------------------------------------------------------------
 

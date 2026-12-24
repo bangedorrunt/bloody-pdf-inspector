@@ -44,3 +44,26 @@ test "process_pdf_mem: mixed fixture classifies image-based with both pages flag
         assert r.pages_needing_ocr[1] == 2u32
     }
 }
+
+test "extract_text_mem and extract_text return plain text for a fixture" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/base_encoding_without_differences.pdf")?
+        let text = extract_text_mem(data.clone())?
+        assert text.len() > 0u64
+        assert text.contains("Año")
+        let from_path = extract_text("fixtures/base_encoding_without_differences.pdf")?
+        assert from_path == text
+    }
+}
+
+test "to_markdown_from_items_with_rects_and_page_count matches the lines wrapper" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/forecast_table_chart.pdf")?
+        let d = load_pdf_mem(data)?
+        let ex = extract_document(mut d, .None)
+        let opts = MarkdownOptions.default()
+        let a = to_markdown_from_items_with_rects(ex.items.clone(), opts.clone(), ex.rects.clone())
+        let b = to_markdown_from_items_with_rects_and_page_count(ex.items, opts, ex.rects, 1u32)
+        assert a == b
+    }
+}
