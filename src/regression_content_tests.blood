@@ -1,0 +1,357 @@
+namespace pdf_inspector
+
+// ---------------------------------------------------------------------------
+// Synthetic PDF helpers for content-stream regression tests
+// ---------------------------------------------------------------------------
+
+priv fn rc_pad10(n: u64) -> str {
+    let s = ""
+    std.text.push_u64_pad_start(mut s, n, 10, std.text.Char(48))
+    s
+}
+
+priv fn rc_assemble(objects: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let offsets: Vec<u64> = []
+    for i in 0..objects.len() {
+        offsets.push(out.len())
+        out.push_u64(i + 1)
+        out.push_str(" 0 obj\n")
+        out.push_str(objects[i])
+        out.push_str("\nendobj\n")
+    }
+    let xref = out.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(objects.len() + 1)
+    out.push_str("\n0000000000 65535 f \n")
+    for i in 0..offsets.len() {
+        out.push_str(rc_pad10(offsets[i]))
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(objects.len() + 1)
+    out.push_str(" /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
+}
+
+priv fn rc_build_pdf(content: str, fonts: Vec<(str, str, str)>) -> Vec<u8> {
+    let objects: Vec<str> = []
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objects.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    let font_dict = ""
+    for i in 0..fonts.len() {
+        let (tag, _subtype, _base) = fonts[i]
+        if i > 0u64 { font_dict.push(" ") }
+        font_dict.push("/${tag} ${4u64 + i} 0 R")
+    }
+    let content_id = 4u64 + fonts.len()
+    objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << ${font_dict} >> >> /Contents ${content_id} 0 R >>")
+    for i in 0..fonts.len() {
+        let (_tag, subtype, base) = fonts[i]
+        objects.push("<< /Type /Font /Subtype /${subtype} /BaseFont /${base} >>")
+    }
+    objects.push("<< /Length ${content.len()} >>\nstream\n${content}\nendstream")
+    rc_assemble(objects)
+}
+
+priv fn rc_extract_items(content: str, fonts: Vec<(str, str, str)>) -> Vec<TextItem> {
+    let pdf = rc_build_pdf(content, fonts)
+    let loaded = load_pdf_mem(pdf)
+    match loaded {
+        .Ok(d) => {
+            let doc = d
+            let ex = extract_page(mut doc, doc.pages[0], 1u32, false)
+            ex.items
+        },
+        .Err(_) => [],
+    }
+}
+
+priv fn rc_extract_simple(content: str) -> Vec<TextItem> {
+    rc_extract_items(content, [("F1", "Type1", "Helvetica")])
+}
+
+// ---------------------------------------------------------------------------
+// Painted bold (reference extractor/content_stream.rs)
+// ---------------------------------------------------------------------------
+
+test "regression painted bold: survives text objects and graphics state" {
+    let items = rc_extract_simple("0.3 w 2 Tr BT /F1 12 Tf 72 700 Td (Lead) Tj ET\nBT /F1 12 Tf 72 680 Td (Still bold) Tj ET\nq 0 Tr BT /F1 12 Tf 72 660 Td (Plain) Tj ET Q\nBT /F1 12 Tf 72 640 Td (Restored) Tj ET\n0 Tr BT /F1 12 Tf 72 620 Td (Body) Tj ET")
+    assert items.len() == 5u64
+    assert items[0].text == "Lead" && items[0].is_bold
+    assert items[1].text == "Still bold" && items[1].is_bold
+    assert items[2].text == "Plain" && !items[2].is_bold
+    assert items[3].text == "Restored" && items[3].is_bold
+    assert items[4].text == "Body" && !items[4].is_bold
+}
+
+test "regression painted bold: covers supported page show operators" {
+    for show in ["(Styled) Tj", "[(Sty) (led)] TJ", "(Styled) '"] {
+        let content = "0.3 w 2 Tr BT /F1 12 Tf 72 700 Td ${show} ET"
+        let items = rc_extract_simple(content)
+        assert items.len() == 1u64
+        assert items[0].text == "Styled"
+        assert items[0].is_bold
+    }
+}
+
+test "regression painted bold: reaches an actual text span" {
+    let items = rc_extract_simple("0.3 w 2 Tr BT /F1 12 Tf 72 700 Td /Span << /ActualText (Real) >> BDC (Fake) Tj EMC ET")
+    assert items.len() == 1u64
+    assert items[0].text == "Real"
+    assert items[0].is_bold
+    assert items[0].bold_source is .Some(.Painted)
+
+    let plain = rc_extract_simple("BT /F1 12 Tf 72 700 Td /Span << /ActualText (Real) >> BDC (Fake) Tj EMC ET")
+    assert plain.len() == 1u64
+    assert !plain[0].is_bold
+    assert plain[0].bold_source is .None
+
+    let fonts: Vec<(str, str, str)> = [("F1", "Type1", "Helvetica"), ("F2", "Type1", "Wingdings")]
+    let symbols = rc_extract_items("0.3 w 2 Tr BT /F2 12 Tf 72 700 Td /Span << /ActualText (Real) >> BDC (n) Tj EMC ET", fonts.clone())
+    assert symbols.len() == 1u64
+    assert !symbols[0].is_bold
+    let switched = rc_extract_items("0.3 w 2 Tr BT /F1 12 Tf 72 700 Td /Span << /ActualText (Real) >> BDC (Fake) Tj /F2 12 Tf EMC ET", fonts)
+    assert switched.len() == 1u64
+    assert switched[0].is_bold
+    assert switched[0].bold_source is .Some(.Painted)
+}
+
+test "regression painted bold: restores paint and preserves explicit font styles" {
+    let items = rc_extract_simple("0.3 w 2 Tr BT /F1 12 Tf 72 700 Td (Lead) Tj ET\nq 1 0 0 RG BT /F1 12 Tf 72 680 Td (Outline) Tj ET Q\nBT /F1 12 Tf 72 660 Td (Restored) Tj ET")
+    assert items.len() == 3u64
+    assert items[0].is_bold
+    assert !items[1].is_bold
+    assert items[2].is_bold
+
+    let cases = [
+        ("Type1", "Helvetica-BoldOblique", true, true),
+        ("Type3", "Helvetica", false, false),
+        ("Unknown", "Helvetica", false, false),
+        ("Type1", "Wingdings", false, false),
+    ]
+    for i in 0..cases.len() {
+        let (subtype, name, expected_bold, expected_italic) = cases[i]
+        let got = rc_extract_items("0.3 w 2 Tr BT /F1 12 Tf 72 700 Td (A) Tj ET", [("F1", subtype.clone(), name.clone())])
+        assert got.len() == 1u64
+        assert got[0].is_bold == expected_bold
+        assert got[0].is_italic == expected_italic
+    }
+}
+
+test "regression painted bold: stroke-only clip and hairline text do not gain bold" {
+    let setups = [
+        "0 Tr", "1 Tr", "3 Tr", "4 Tr", "5 Tr", "7 Tr",
+        "0 w 2 Tr", "0.001 w 2 Tr", "1 0 0 RG 2 Tr",
+        "[1 2] 0 d 2 Tr", "/Unknown gs 2 Tr",
+    ]
+    for i in 0..setups.len() {
+        let content = "${setups[i]} BT /F1 12 Tf 72 700 Td (Body) Tj ET"
+        let items = rc_extract_simple(content)
+        for k in 0..items.len() { assert !items[k].is_bold }
+    }
+    let weighted = rc_extract_simple("0.3 w 6 Tr BT /F1 12 Tf 72 700 Td (Weighted) Tj ET")
+    assert weighted.len() == 1u64
+    assert weighted[0].is_bold
+}
+
+test "regression painted bold: preserves word boundary and plain text" {
+    let items = rc_extract_simple("BT /F1 12 Tf 72 700 Td 0.3 w 2 Tr (Lead) Tj 0 Tr ( body) Tj ET")
+    assert items.len() == 2u64
+    let line = TextLine { items, y: 700.0, page: 1u32, adaptive_threshold: 0.1 }
+    assert line_text(line.clone(), false, false, false) == "Lead body"
+    assert line_text(line, true, false, false) == "**Lead** body"
+}
+
+test "regression painted bold: preserves invisible layer extraction policy" {
+    let items = rc_extract_simple("0.3 w 3 Tr BT /F1 12 Tf 72 700 Td (First) Tj ET\nBT /F1 12 Tf 72 680 Td 3 Tr (Hidden) Tj ET\nBT /F1 12 Tf 72 660 Td (Layer body) Tj ET")
+    assert items.len() == 2u64
+    assert items[0].text == "First"
+    assert items[1].text == "Layer body"
+    for i in 0..items.len() { assert !items[i].is_bold }
+}
+
+priv fn rc_build_type3_pdf(ancestor_resources: bool) -> Vec<u8> {
+    let content = "0.3 w 2 Tr BT /F1 12 Tf 72 700 Td (A) Tj ET"
+    let objects: Vec<str> = []
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>")
+    if ancestor_resources {
+        objects.push("<< /Type /Pages /Kids [3 0 R] /Count 1 /Resources << /Font << /F1 4 0 R >> >> >>")
+        objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R >>")
+    } else {
+        objects.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+        objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >>")
+    }
+    objects.push("<< /Type /Font /Subtype /Type3 /FontMatrix [0.001 0 0 0.001 0 0] /FontBBox [0 0 600 700] /CharProcs << /A 5 0 R >> /Encoding << /Differences [65 /A] >> /FirstChar 65 /LastChar 65 /Widths [600] >>")
+    let glyph = "600 0 0 0 600 700 d1 0 0 600 700 re f"
+    objects.push("<< /Length ${glyph.len()} >>\nstream\n${glyph}\nendstream")
+    objects.push("<< /Length ${content.len()} >>\nstream\n${content}\nendstream")
+    rc_assemble(objects)
+}
+
+test "regression painted bold: unresolved ancestor type3 font does not gain bold" {
+    let pdf = rc_build_type3_pdf(true)
+    let loaded = load_pdf_mem(pdf)
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    let doc = d
+    let ex = extract_page(mut doc, doc.pages[0], 1u32, false)
+    assert ex.items.len() == 1u64
+    assert ex.items[0].text == "A"
+    assert !ex.items[0].is_bold
+}
+
+// ---------------------------------------------------------------------------
+// ActualText replacement characters (reference content_stream.rs)
+// ---------------------------------------------------------------------------
+
+test "regression actual text: replacement characters are ignored" {
+    let items = rc_extract_simple("BT /F1 10 Tf 72 700 Td (Jane Roe) Tj /Span <</ActualText <FEFF0009FFFDFFFDFFFD>>> BDC ( . . . ) Tj EMC (Chief) Tj ET")
+    let joined = ""
+    for i in 0..items.len() {
+        if i > 0u64 { joined.push("|") }
+        joined.push(items[i].text)
+    }
+    assert joined == "Jane Roe| . . . |Chief"
+    let fffd = std.text.from_scalar(0xFFFDu32)
+    for i in 0..items.len() { assert !items[i].text.contains(fffd) }
+}
+
+test "regression actual text: without replacement characters still replaces glyphs" {
+    let items = rc_extract_simple("BT /F1 10 Tf 72 700 Td /Span <</ActualText <FEFF00480069>>> BDC (Hx) Tj EMC ET")
+    assert items.len() == 1u64
+    assert items[0].text == "Hi"
+}
+
+// ---------------------------------------------------------------------------
+// ToUnicode 2-byte codespace with short entries (reference tounicode.rs)
+// ---------------------------------------------------------------------------
+
+priv fn rc_cmap_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+test "regression tounicode: parse bfchar 2-byte codespace" {
+    let text = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n1 begincodespacerange\n<0000><FFFF>\nendcodespacerange\n3 beginbfchar\n<0003> <0020>\n<0024> <0041>\n<0025> <0042>\nendbfchar\nendcmap\n"
+    let .Some(cmap) = parse_cmap(rc_cmap_bytes(text)) else { assert false; return }
+    assert cmap.code_byte_length == 2u8
+    assert cmap.lookup(0x0003u16) is .Some(" ")
+    assert cmap.lookup(0x0024u16) is .Some("A")
+    assert cmap.lookup(0x0025u16) is .Some("B")
+}
+
+test "regression tounicode: parse bfchar 1-byte entries under 2-byte codespace" {
+    let text = "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n3 beginbfchar\n<20> <0020>\n<41> <0041>\n<42> <0042>\nendbfchar\n"
+    let .Some(cmap) = parse_cmap(rc_cmap_bytes(text)) else { assert false; return }
+    assert cmap.code_byte_length == 1u8
+    assert cmap.lookup(0x0020u16) is .Some(" ")
+    assert cmap.lookup(0x0041u16) is .Some("A")
+}
+
+test "regression tounicode: decode cids 2-byte" {
+    let text = "1 begincodespacerange\n<0000><FFFF>\nendcodespacerange\n3 beginbfchar\n<0003> <0020>\n<0024> <0041>\n<0025> <0042>\nendbfchar\n"
+    let .Some(cmap) = parse_cmap(rc_cmap_bytes(text)) else { assert false; return }
+    let cids: Vec<u8> = [0x00u8, 0x24u8, 0x00u8, 0x25u8, 0x00u8, 0x03u8]
+    let (out, _stats) = cmap.decode(cids)
+    assert out == "AB "
+}
+
+test "regression tounicode: decode cids 1-byte without cjk garbage" {
+    let text = "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n5 beginbfchar\n<20> <0020>\n<42> <0042>\n<79> <0079>\n<50> <0050>\n<52> <0052>\nendbfchar\n"
+    let .Some(cmap) = parse_cmap(rc_cmap_bytes(text)) else { assert false; return }
+    assert cmap.code_byte_length == 1u8
+    let (out, _stats) = cmap.decode([0x42u8, 0x79u8])
+    assert out == "By"
+    assert !out.contains("䉹")
+    let (out2, _stats2) = cmap.decode([0x50u8, 0x52u8])
+    assert out2 == "PR"
+}
+
+// ---------------------------------------------------------------------------
+// LZW fixtures (exact decoded content)
+// ---------------------------------------------------------------------------
+
+test "regression lzw: kwkwk stream decodes exactly" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/synth/lzw_kwkwk.pdf")?
+        let d = load_pdf_mem(data)?
+        let content = page_content_bytes(mut d, d.pages[0])
+        let expected_text = ""
+        for _ in 0..600u64 { expected_text.push("AB") }
+        let expected = "BT /F1 12 Tf 72 700 Td (${expected_text}) Tj ET"
+        assert std.bytes.eq(content, std.bytes.of_str(expected))
+    }
+}
+
+test "regression lzw: clear-code stream decodes exactly" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/synth/lzw_clear.pdf")?
+        let d = load_pdf_mem(data)?
+        let content = page_content_bytes(mut d, d.pages[0])
+        let expected_text = ""
+        for _ in 0..80u64 { expected_text.push("abcdefghij") }
+        let expected = "BT /F1 12 Tf 72 700 Td (${expected_text}) Tj ET"
+        assert std.bytes.eq(content, std.bytes.of_str(expected))
+    }
+}
+
+test "regression lzw: table-full stream decodes exactly" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/synth/lzw_table_full.pdf")?
+        let d = load_pdf_mem(data)?
+        let content = page_content_bytes(mut d, d.pages[0])
+        let pattern = "AHOVCJQXELSZGNUBIPWDKRYFMT"
+        let expected_text = ""
+        while expected_text.len() < 4000u64 { expected_text.push(pattern) }
+        let trimmed = expected_text[0..4000u64].clone()
+        let expected = "BT /F1 12 Tf 72 700 Td (${trimmed}) Tj ET"
+        assert std.bytes.eq(content, std.bytes.of_str(expected))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Encryption / password API (reference lib.rs)
+// ---------------------------------------------------------------------------
+
+test "regression encryption: load_pdf_mem_with_password accepts the right password" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/encrypted-secret123.pdf")?
+        let ok = load_pdf_mem_with_password(data.clone(), .Some("secret123"))
+        assert ok is .Ok(_)
+        let .Ok(doc) = ok else { return }
+        assert doc.page_count == 8u32
+        let wrong = load_pdf_mem_with_password(data.clone(), .Some("wrong"))
+        assert wrong is .Err(.Encrypted)
+        let missing = load_pdf_mem_with_password(data, .None)
+        assert missing is .Err(.Encrypted)
+    }
+}
+
+test "regression encryption: process_pdf_mem_with_options uses the supplied password" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/encrypted-secret123.pdf")?
+        let r = process_pdf_mem_with_options(data.clone(), PdfOptions.new().password("secret123"))
+        assert r is .Ok(_)
+        let .Ok(res) = r else { return }
+        let md = res.markdown ?? ""
+        assert md.contains("Procurement of Criticals Spare Parts for Engine Maintenance on Mahe")
+        let wrong = process_pdf_mem_with_options(data, PdfOptions.new().password("wrong"))
+        assert wrong is .Err(.Encrypted)
+    }
+}
+
+test "regression encryption: extract_text_with_positions_pages_with_password decrypts" {
+    provide { std.sys.SystemFs } {
+        let r = extract_text_with_positions_pages_with_password("fixtures/encrypted-secret123.pdf", .None, .Some("secret123"))
+        assert r is .Ok(_)
+        let .Ok(items) = r else { return }
+        assert items.len() > 0u64
+        let wrong = extract_text_with_positions_pages_with_password("fixtures/encrypted-secret123.pdf", .None, .Some("wrong"))
+        assert wrong is .Err(.Encrypted)
+    }
+}
