@@ -143,7 +143,7 @@ priv fn is_short_alpha_fragment(text: str) -> bool {
     let n = count_cps(trimmed)
     if n < 1u64 || n > 4u64 { return false }
     for c in trimmed.chars() {
-        if !is_alphabetic_cp(c) { return false }
+        if !is_alphabetic_unicode(c) { return false }
     }
     true
 }
@@ -153,7 +153,7 @@ priv fn has_phrase_continuation_shape(text: str) -> bool {
     let n: u64 = 0
     for c in trimmed.chars() {
         if n >= 24u64 { break }
-        if c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 || c == 45u32 { return true }
+        if is_whitespace_unicode(c) || c == 45u32 { return true }
         n += 1
     }
     false
@@ -181,7 +181,7 @@ pub fn should_preserve_overlapping_stream_order(group: Vec<TextItem>) -> bool {
         if std.f32.abs(it.font_size - first.font_size) > first.font_size * 0.25 { return false }
         if it.font_size > max_font_size { max_font_size = it.font_size }
         for ch in it.text.chars() {
-            if ch == 32u32 || ch == 9u32 || ch == 10u32 || ch == 13u32 { continue }
+            if is_whitespace_unicode(ch) { continue }
             nonspace_chars += 1
             if ch == 42u32 || ch == 0x02C6u32 || ch == 94u32 || ch == 61u32 || ch == 43u32 || ch == 95u32
                 || ch == 91u32 || ch == 93u32 || ch == 123u32 || ch == 125u32 || ch == 124u32
@@ -224,7 +224,7 @@ pub fn should_preserve_overlapping_stream_order(group: Vec<TextItem>) -> bool {
                     break
                 }
             }
-            let starts_lowercase = first_text_char(next.text) is .Some(c) && c >= 97u32 && c <= 122u32
+            let starts_lowercase = first_text_char(next.text) is .Some(c) && is_lower_unicode(c)
             let phrase_continuation = has_phrase_continuation_shape(next.text)
             let has_near_bullet = false
             let bullet_index: i64 = -1
@@ -299,7 +299,7 @@ priv fn tracked_run_space_floor(group: Vec<TextItem>, start: u64) -> Option<(u64
     }
     if gaps.len() < 2u64 { return .None }
     let sorted = gaps.clone()
-    sorted.sort()
+    sorted.sort_by { a, b => pdf_inspector.math.f32_total_cmp(a, b) }
     let median = sorted[sorted.len() / 2u64]
     let spaceless_cjk = true
     let any_cjk = false
@@ -307,8 +307,8 @@ priv fn tracked_run_space_floor(group: Vec<TextItem>, start: u64) -> Option<(u64
     for i in start..=end {
         for c in group[i].text.trim().chars() {
             if is_spaceless_cjk(c) { any_cjk = true }
-            else if is_alphabetic_cp(c) { spaceless_cjk = false }
-            if is_alphabetic_cp(c) && !(c >= 65u32 && c <= 90u32) && !is_cjk_char(c) { all_caps = false }
+            else if is_alphanumeric_unicode(c) { spaceless_cjk = false }
+            if !(is_upper_unicode(c) || is_cjk_char(c) || !is_alphabetic_unicode(c)) { all_caps = false }
         }
     }
     spaceless_cjk = spaceless_cjk && any_cjk
@@ -342,10 +342,10 @@ priv fn is_small_caps_continuation(text_so_far: str, first: TextItem, next: Text
     if !(gap >= -first.font_size * 0.2 && gap <= first.font_size * 0.15) { return false }
     let saw_letter = false
     for ch in next.text.chars() {
-        if is_alphabetic_cp(ch) {
+        if is_alphabetic_unicode(ch) {
             saw_letter = true
-            if !(ch >= 65u32 && ch <= 90u32) { return false }
-        } else if ch >= 48u32 && ch <= 57u32 {
+            if !is_upper_unicode(ch) { return false }
+        } else if is_numeric_unicode(ch) {
             return false
         }
     }
@@ -353,15 +353,15 @@ priv fn is_small_caps_continuation(text_so_far: str, first: TextItem, next: Text
     let trimmed = text_so_far.trim_end()
     let last: u32 = 0u32
     for c in trimmed.chars() { last = char_u32(c) }
-    if last >= 48u32 && last <= 57u32 {
+    if is_numeric_unicode(last) {
         let suffix = next.text.trim()
         return suffix == "TH" || suffix == "ST" || suffix == "ND" || suffix == "RD"
     }
     let last_alpha: u32 = 0u32
     for c in trimmed.chars() {
-        if is_alphabetic_cp(c) { last_alpha = char_u32(c) }
+        if is_alphabetic_unicode(c) { last_alpha = char_u32(c) }
     }
-    last_alpha >= 65u32 && last_alpha <= 90u32
+    is_upper_unicode(last_alpha)
 }
 
 priv fn is_number_separator(c: u32) -> bool {
@@ -372,7 +372,7 @@ priv fn numeric_fragment(text: str) -> bool {
     let t = text.trim()
     let has_num = false
     for c in t.chars() {
-        if c >= 48u32 && c <= 57u32 || (c >= 0x0660u32 && c <= 0x0669u32) || (c >= 0x06F0u32 && c <= 0x06F9u32) {
+        if is_numeric_unicode(c) {
             has_num = true
         } else if !is_number_separator(c) {
             return false
@@ -399,7 +399,7 @@ pub fn inside_number(a: str, b: str) -> bool {
 pub fn glyph_run_word_gap_floor(gaps: Vec<f32>) -> Option<f32> {
     if gaps.len() < 3u64 { return .None }
     let sorted = gaps.clone()
-    sorted.sort()
+    sorted.sort_by { a, b => pdf_inspector.math.f32_total_cmp(a, b) }
     let total: f32 = 0.0
     for i in 0..sorted.len() { total += sorted[i] }
     let n = sorted.len().to_f32()
@@ -427,7 +427,7 @@ pub fn glyph_run_word_gap_floor(gaps: Vec<f32>) -> Option<f32> {
     if have_best && best_high - best_low >= 0.12 && best_high >= 0.2 {
         return .Some((best_low + best_high) / 2.0)
     }
-    if upper_quartile <= 0.13 { return .Some(1.0e9) }
+    if upper_quartile <= 0.13 { return .Some(std.f32.INFINITY) }
     .None
 }
 
@@ -446,8 +446,227 @@ priv fn merge_sort_by_x(items: Vec<TextItem>) -> Vec<TextItem> {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Detached spacing accents (reference extractor/mod.rs)
+// ---------------------------------------------------------------------------
+
+/// The end of a run a detached accent is matched against: the glyph that
+/// begins the run or the glyph that closes it.
+@derive(Copy, Eq, Show)
+pub enum RunEnd {
+    First,
+    Last,
+}
+
+/// The combining mark a spacing accent stands for, or `None` for any other
+/// character.
+pub fn combining_mark_of_spacing_accent(c: u32) -> Option<u32> {
+    spacing_accent_mark(c)
+}
+
+/// The combining mark of a fragment that is one spacing accent and nothing
+/// else.
+pub fn lone_spacing_accent(item: TextItem) -> Option<u32> {
+    let first: Option<u32> = .None
+    let count: u64 = 0
+    for c in item.text.chars() {
+        count += 1
+        if count == 1u64 { first = .Some(char_u32(c)) } else { return .None }
+    }
+    if count != 1u64 { return .None }
+    let .Some(c) = first else { return .None }
+    combining_mark_of_spacing_accent(c)
+}
+
+/// The glyph at `end` of `text`: its character, the byte offset and length it
+/// takes in the text, and the number of whitespace characters between it and
+/// that end of the run. `None` for a run of nothing but whitespace.
+pub fn end_glyph(text: str, end: RunEnd) -> Option<(u32, u64, u64, u64)> {
+    if end is .First {
+        let offset: u64 = 0
+        let skipped: u64 = 0
+        for c in text.chars() {
+            let cp = char_u32(c)
+            let len = ex_char_utf8_len(cp)
+            if is_whitespace_unicode(cp) {
+                skipped += 1
+                offset += len
+                continue
+            }
+            return .Some((cp, offset, len, skipped))
+        }
+        return .None
+    }
+    let found: Option<(u32, u64, u64, u64)> = .None
+    let offset: u64 = 0
+    let skipped: u64 = 0
+    for c in text.chars() {
+        let cp = char_u32(c)
+        let len = ex_char_utf8_len(cp)
+        if is_whitespace_unicode(cp) {
+            skipped += 1
+        } else {
+            found = .Some((cp, offset, len, 0))
+            skipped = 0
+        }
+        offset += len
+    }
+    match found {
+        .Some((c, o, l, _)) => .Some((c, o, l, skipped)),
+        .None => .None,
+    }
+}
+
+priv fn level_accent_run(item: TextItem) -> bool {
+    if !(item.item_type is .Text) { return false }
+    if item.rotation != 0.0 { return false }
+    if !item.advance_known { return false }
+    if !(item.width > 0.0) { return false }
+    for c in item.text.chars() {
+        if is_rtl_char(c) { return false }
+    }
+    true
+}
+
+/// How much of a detached accent lies over the glyph at `end` of `run`, in
+/// points along the baseline; `None` when it does not stand over that glyph.
+pub fn accent_overlap(accent: TextItem, run: TextItem, end: RunEnd) -> Option<f32> {
+    if run.page != accent.page
+        || !level_accent_run(run)
+        || !level_accent_run(accent)
+        || run.font_size <= 0.0
+        || std.f32.abs(accent.y - run.y) > run.font_size * 0.3
+    {
+        return .None
+    }
+    let .Some((_, _, _, skipped)) = end_glyph(run.text, end) else { return .None }
+    let em = run.font_size
+    let chars = count_cps(run.text)
+    let spaces: u64 = 0
+    for c in run.text.chars() {
+        if is_whitespace_unicode(c) { spaces += 1 }
+    }
+    let space_advance = if run.fixed_pitch is .Some(true) {
+        run.width / chars.to_f32()
+    } else {
+        em * 0.28
+    }
+    let ink = run.width - space_advance * spaces.to_f32()
+    if ink <= 0.0 { return .None }
+    let advance = ink / (chars - spaces).to_f32()
+    let window = std.f32.max(advance, em * 0.6)
+    let left: f32 = 0.0
+    let right: f32 = 0.0
+    if end is .First {
+        left = run.x + space_advance * skipped.to_f32()
+        right = left + window
+    } else {
+        right = run.x + run.width - space_advance * skipped.to_f32()
+        left = right - window
+    }
+    let centre = accent.x + accent.width / 2.0
+    let play = accent.width * 0.25
+    if centre < left - play || centre > right + play { return .None }
+    .Some(std.f32.max(0.0, std.f32.min(accent.x + accent.width, right) - std.f32.max(accent.x, left)))
+}
+
+priv fn replaced_at(replaced_text: Vec<bool>, index: u64) -> bool {
+    if index < replaced_text.len() { replaced_text[index] } else { false }
+}
+
+priv fn accent_candidate(
+    items: Vec<TextItem>,
+    replaced_text: Vec<bool>,
+    accent_idx: u64,
+    neighbour_idx: u64,
+    end: RunEnd,
+    mark: u32,
+) -> Option<(u64, u64, u64, u32, f32)> {
+    if replaced_at(replaced_text, neighbour_idx) { return .None }
+    if lone_spacing_accent(items[neighbour_idx]) is .Some(_) { return .None }
+    let .Some(overlap) = accent_overlap(items[accent_idx], items[neighbour_idx], end) else { return .None }
+    let .Some((glyph, offset, len, _)) = end_glyph(items[neighbour_idx].text, end) else { return .None }
+    let base = if glyph == 0x0131u32 { 105u32 } else if glyph == 0x0237u32 { 106u32 } else { glyph }
+    let .Some(composed) = compose_spacing_accent(base, mark) else { return .None }
+    .Some((neighbour_idx, offset, len, composed, overlap))
+}
+
+/// Compose a spacing accent shown as a text object of its own with the letter
+/// it is painted over. `clips` runs parallel to `items`; the entries of
+/// dropped fragments go with them. `replaced_text` marks runs whose text is
+/// an ActualText replacement: such a run neither gives nor takes an accent.
+pub fn compose_detached_spacing_accents(
+    items: Vec<TextItem>,
+    clips: Vec<Option<ClipRect>>,
+    replaced_text: Vec<bool>,
+) -> (Vec<TextItem>, Vec<Option<ClipRect>>) {
+    let dropped: Vec<bool> = Vec.filled(items.len(), false)
+    let texts: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0..items.len() { texts.push(items[i].text.clone()) }
+    let any_dropped = false
+    for i in 0..items.len() {
+        if replaced_at(replaced_text, i) { continue }
+        let .Some(mark) = lone_spacing_accent(items[i]) else { continue }
+        let best: Option<(u64, u64, u64, u32, f32)> = .None
+        if i > 0u64 {
+            if accent_candidate(items, replaced_text, i, i - 1u64, .Last, mark) is .Some(cand) {
+                best = .Some(cand)
+            }
+        }
+        if i + 1u64 < items.len() {
+            if accent_candidate(items, replaced_text, i, i + 1u64, .First, mark) is .Some(cand) {
+                if best is .None {
+                    best = .Some(cand)
+                } else if best is .Some(b) && cand.4 > b.4 {
+                    best = .Some(cand)
+                }
+            }
+        }
+        if best is .Some(cand) {
+            let (index, offset, len, composed, _) = cand
+            let idx = index
+            let old = texts[idx].clone()
+            let out = ""
+            out.push(old[0..offset])
+            std.text.push_scalar(mut out, composed)
+            out.push(old[offset + len..])
+            texts[idx] = out
+            dropped[i] = true
+            any_dropped = true
+        }
+    }
+    if !any_dropped { return (items.clone(), clips.clone()) }
+    let kept_items: Vec<TextItem> = []
+    for i in 0..items.len() {
+        if dropped[i] { continue }
+        let it = items[i].clone()
+        it.text = texts[i].clone()
+        kept_items.push(it)
+    }
+    let kept_clips: Vec<Option<ClipRect>> = []
+    for i in 0..clips.len() {
+        if i < dropped.len() && dropped[i] { continue }
+        kept_clips.push(clips[i])
+    }
+    (kept_items, kept_clips)
+}
+
+pub fn merge_text_items(items: Vec<TextItem>) -> Vec<TextItem> {
+    merge_text_items_with_clips(items, [], false)
+}
+
 pub fn merge_text_items_with_clips(items: Vec<TextItem>, clips: Vec<Option<ClipRect>>, visual_rtl: bool) -> Vec<TextItem> {
+    merge_text_items_with_clips_replaced(items, clips, visual_rtl, [])
+}
+
+pub fn merge_text_items_with_clips_replaced(
+    items: Vec<TextItem>,
+    clips: Vec<Option<ClipRect>>,
+    visual_rtl: bool,
+    replaced_text: Vec<bool>,
+) -> Vec<TextItem> {
     if items.len() == 0 { return items.clone() }
+    let (items, clips) = compose_detached_spacing_accents(items, clips, replaced_text)
     let line_groups = group_fragments_into_lines(items)
     // page direction
     let page_rtl: Vec<(u32, bool)> = []
@@ -607,7 +826,7 @@ pub fn merge_text_items_with_clips(items: Vec<TextItem>, clips: Vec<Option<ClipR
                 for c in next_text.trim_start().chars() { next_first = char_u32(c); have_next_first = true; break }
                 let threshold: f32 = if have_next_first && (next_first == 46u32 || next_first == 44u32 || next_first == 59u32 || next_first == 41u32 || next_first == 93u32 || next_first == 125u32) {
                     first.font_size * 0.25
-                } else if prev_last >= 97u32 && prev_last <= 122u32 && have_next_first && next_first >= 97u32 && next_first <= 122u32 {
+                } else if is_lower_unicode(prev_last) && have_next_first && is_lower_unicode(next_first) {
                     first.font_size * 0.13
                 } else if is_rtl_char(prev_last) && have_next_first && is_rtl_char(next_first) {
                     first.font_size * 0.13
@@ -721,7 +940,7 @@ priv fn towards_gap(display_gaps: Vec<f32>, at: u64, other: u64) -> Option<f32> 
 priv fn all_digits(s: str) -> bool {
     if s.len() == 0 { return false }
     for c in s.chars() {
-        if !((c >= 48u32 && c <= 57u32) || (c >= 0x0660u32 && c <= 0x0669u32) || (c >= 0x06F0u32 && c <= 0x06F9u32)) { return false }
+        if !is_numeric_unicode(c) { return false }
     }
     true
 }
@@ -729,10 +948,10 @@ priv fn all_digits(s: str) -> bool {
 priv fn ends_with_ws(s: str) -> bool {
     let last: u32 = 0u32
     for c in s.chars() { last = char_u32(c) }
-    last == 32u32 || last == 9u32 || last == 10u32 || last == 13u32
+    is_whitespace_unicode(last)
 }
 
 priv fn starts_with_ws(s: str) -> bool {
-    for c in s.chars() { return c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 }
+    for c in s.chars() { return is_whitespace_unicode(c) }
     false
 }

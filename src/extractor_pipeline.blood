@@ -1,0 +1,709 @@
+namespace pdf_inspector
+
+// Document-level positioned-text pipeline, ported from
+// reference/pdf-inspector/src/extractor/mod.rs (extract_positioned_text_impl
+// and the public position APIs), display_frame.rs, page_box.rs and
+// geometry.rs.
+
+/// Coordinate frame of the geometry a positioned-text extraction returns.
+@derive(Copy, Eq, Show)
+pub enum CoordinateFrame {
+    /// Raw PDF user space, as written in the content stream.
+    UserSpace,
+    /// The visible page box with its lower-left corner as the origin.
+    VisiblePageBox,
+}
+
+/// What a document-level extraction returns: the text, rectangles and lines
+/// of the extracted pages, their join thresholds, the pages with gid-encoded
+/// fonts, their frame rotations, per-font CMap coverage and the visible page
+/// box of each extracted page.
+pub struct DocumentExtraction {
+    pub items: Vec<TextItem>
+    pub rects: Vec<PdfRect>
+    pub lines: Vec<PdfLine>
+    pub page_thresholds: Map<u32, f32>
+    pub gid_encoded_pages: Vec<u32>
+    pub page_rotations: Map<u32, PageRotation>
+    pub cmap_coverage: Vec<(str, CidDecodeStats)>
+    pub page_boxes: Map<u32, pdf_inspector.math.PageBox>
+}
+
+pub fn letter_page_box() -> pdf_inspector.math.PageBox {
+    pdf_inspector.math.PageBox { x0: 0.0, y0: 0.0, x1: 612.0, y1: 792.0 }
+}
+
+/// Weight class from which `bold_from_weight` reads `is_bold` unless told
+/// otherwise: SemiBold and heavier.
+pub const DEFAULT_BOLD_WEIGHT_THRESHOLD: u16 = 600u16
+
+/// Every item whose weight class is `threshold` or more is bold, on the
+/// weight class's account unless the font's name or flags already said so.
+pub fn apply_bold_from_weight(mut items: Vec<TextItem>, threshold: u16) {
+    for i in 0..items.len() {
+        if items[i].font_weight is .Some(weight) {
+            if weight >= threshold {
+                items[i].is_bold = true
+                items[i].bold_source = bold_source_first(items[i].bold_source, .Some(.WeightClass))
+            }
+        }
+    }
+}
+
+/// Whether any font on the page uses raw glyph ID names (gidNNNNN) whose
+/// codes the font's own Differences, embedded program or ToUnicode CMap
+/// cannot decode.
+pub fn page_has_gid_fonts(mut d: PdfDoc, page: pdf.PageInfo) -> bool {
+    let entries = page_font_entries(mut d, page)
+    if entries.len() == 0 { return false }
+    let fonts = build_page_fonts(mut d, page)
+    let fffd = std.text.from_scalar(0xFFFDu32)
+    for i in 0..entries.len() {
+        let name = entries[i].0.clone()
+        let fid = pdf.resolve_obj(d.data, mut d.doc, entries[i].1) ?? entries[i].1
+        if dict_get_name(mut d, fid, "Subtype") is .Some(st) && st == "Type3" { continue }
+        let .Some(enc_val) = dict_get(mut d, fid, "Encoding") else { continue }
+        let enc_id = pdf.resolve_obj(d.data, mut d.doc, enc_val) ?? enc_val
+        if !(pdf.arena_get(d.doc.arena, enc_id) is .Dict { .. }) { continue }
+        let .Some(diff) = dict_get_array(mut d, enc_id, "Differences") else { continue }
+        let gid_codes: Vec<u8> = []
+        let code: i64 = 0
+        for k in 0..diff.len() {
+            let rid = pdf.resolve_obj(d.data, mut d.doc, diff[k]) ?? diff[k]
+            match pdf.arena_get(d.doc.arena, rid) {
+                .Int(n) => { code = n },
+                .Name(sp) => {
+                    let gname = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+                    if code >= 0 && code <= 255 && numbered_glyph_name(gname) is .Some(_) {
+                        gid_codes.push(code.to_u8())
+                    }
+                    code += 1
+                },
+                _ => {},
+            }
+        }
+        if gid_codes.len() == 0 { continue }
+        let font = FontInfo.default()
+        for j in 0..fonts.len() {
+            if fonts[j].resource_name == name {
+                font = fonts[j].clone()
+                break
+            }
+        }
+        let unresolved: Vec<u8> = []
+        for k in 0..gid_codes.len() {
+            let c = gid_codes[k]
+            if font.differences.lookup(c) is .Some(_) || font.sequences.lookup(c) is .Some(_) { continue }
+            unresolved.push(c)
+        }
+        if unresolved.len() == 0 { continue }
+        let any_mapped = false
+        if font.to_unicode is .Some(cmap) {
+            for k in 0..unresolved.len() {
+                if cmap.lookup(unresolved[k].to_u16()) is .Some(s) {
+                    if s.len() > 0 && !s.contains(fffd) {
+                        any_mapped = true
+                        break
+                    }
+                }
+            }
+        }
+        if !any_mapped { return true }
+    }
+    false
+}
+
+/// Whether selected items contain an ambiguous contextual page-edge number
+/// that needs document-wide folio evidence to resolve.
+pub fn needs_document_page_number_context(items: Vec<TextItem>, document_page_count: u64) -> bool {
+    let candidate_values: Vec<Option<u32>> = []
+    for i in 0..items.len() { candidate_values.push(layout_page_number_value(items[i])) }
+    let (contextual, explicit_folio) = layout_page_number_context_masks(items, candidate_values.clone(), document_page_count)
+    for i in 0..candidate_values.len() {
+        if candidate_values[i] is .Some(_) && contextual[i] && !explicit_folio[i] { return true }
+    }
+    false
+}
+
+/// Offset that moves raw user-space geometry into the visible-box frame.
+pub fn page_box_shift(box: pdf_inspector.math.PageBox, rotation: PageRotation) -> (f32, f32) {
+    rotation.rotate_point(0.0 - box.x0, 0.0 - box.y0)
+}
+
+/// Shift one page's items, rects and lines into the visible-box frame.
+pub fn translate_page_geometry(
+    mut items: Vec<TextItem>,
+    mut rects: Vec<PdfRect>,
+    mut lines: Vec<PdfLine>,
+    box: pdf_inspector.math.PageBox,
+    rotation: PageRotation,
+) {
+    let (dx, dy) = page_box_shift(box, rotation)
+    if dx == 0.0 && dy == 0.0 { return }
+    for i in 0..items.len() {
+        items[i].x += dx
+        items[i].y += dy
+    }
+    for i in 0..rects.len() {
+        rects[i].x += dx
+        rects[i].y += dy
+    }
+    for i in 0..lines.len() {
+        lines[i].x1 += dx
+        lines[i].y1 += dy
+        lines[i].x2 += dx
+        lines[i].y2 += dy
+    }
+}
+
+/// Shift items alone into the visible-box frame.
+pub fn translate_items_geometry(mut items: Vec<TextItem>, box: pdf_inspector.math.PageBox, rotation: PageRotation) {
+    let (dx, dy) = page_box_shift(box, rotation)
+    if dx == 0.0 && dy == 0.0 { return }
+    for i in 0..items.len() {
+        items[i].x += dx
+        items[i].y += dy
+    }
+}
+
+/// Clockwise turn a renderer applies to the sheet, in degrees.
+pub fn page_rotate_degrees(rotate: u8) -> f32 {
+    if rotate == 1u8 { return 90.0 }
+    if rotate == 2u8 { return 180.0 }
+    if rotate == 3u8 { return 270.0 }
+    0.0
+}
+
+/// Turn a sheet-frame box (lower-left origin, y up) into the display frame.
+pub fn sheet_box_to_display(
+    rotate: u8,
+    sheet: pdf_inspector.math.PageBox,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+) -> (f32, f32, f32, f32) {
+    let x0 = std.f32.min(x, x + width)
+    let x1 = std.f32.max(x, x + width)
+    let y0 = std.f32.min(y, y + height)
+    let y1 = std.f32.max(y, y + height)
+    let w = x1 - x0
+    let h = y1 - y0
+    let sheet_w = sheet.x1 - sheet.x0
+    let sheet_h = sheet.y1 - sheet.y0
+    if rotate == 1u8 { return (y0, sheet_w - x1, h, w) }
+    if rotate == 2u8 { return (sheet_w - x1, sheet_h - y1, w, h) }
+    if rotate == 3u8 { return (sheet_h - y1, x0, h, w) }
+    (x0, y0, w, h)
+}
+
+/// Move one item from the sheet frame into the display frame of a page
+/// rendered with `rotate`.
+pub fn item_to_display_frame(
+    move item: TextItem,
+    turn: PageRotation,
+    rotate: u8,
+    sheet: pdf_inspector.math.PageBox,
+) -> TextItem {
+    if turn is .Upright && rotate == 0u8 { return item }
+    let (ux, uy, uw, uh) = turn.unrotate_box(item.x, item.y, item.width, item.height)
+    let (x, y, w, h) = sheet_box_to_display(rotate, sheet, ux, uy, uw, uh)
+    item.x = x
+    item.y = y
+    item.width = w
+    item.height = h
+    if item.item_type is .Text {
+        item.rotation = normalize_degrees(item.rotation - turn.baseline_rebase_degrees() - page_rotate_degrees(rotate))
+    }
+    item
+}
+
+/// Move one page's items from the sheet frame into the display frame.
+pub fn items_to_display_frame(
+    mut items: Vec<TextItem>,
+    turn: PageRotation,
+    rotate: u8,
+    sheet: pdf_inspector.math.PageBox,
+) {
+    if turn is .Upright && rotate == 0u8 { return }
+    for i in 0..items.len() {
+        items[i] = item_to_display_frame(items[i].clone(), turn, rotate, sheet)
+    }
+}
+
+/// Move a whole document's items into the display frame.
+pub fn document_items_to_display_frame(
+    mut d: PdfDoc,
+    mut items: Vec<TextItem>,
+    page_rotations: Map<u32, PageRotation>,
+) {
+    let frames: Map<u32, (PageRotation, u8, pdf_inspector.math.PageBox)> = Map.new()
+    for i in 0..items.len() {
+        let page = items[i].page
+        if frames.lookup(page) is .None {
+            let turn = page_rotations.lookup(page) ?? .Upright
+            let rotate: u8 = 0u8
+            let sheet = letter_page_box()
+            let page_count = d.pages.len().to_u32()
+            if page >= 1u32 && page <= page_count {
+                let pi = (page - 1u32).to_u64()
+                let pid_opt: Option<pdf.ObjId> = try { .Some(pdf.get_obj(d.data, mut d.doc, d.pages[pi].obj_num)?) } catch { e => { let _ = pdf.format_pdf_error(e); .None } }
+                if pid_opt is .Some(pid) {
+                    rotate = pdf_inspector.math.page_rotate_quarters(mut d, pid)
+                    if pdf_inspector.math.visible_page_box(mut d, pid) is .Some(b) { sheet = b }
+                }
+            }
+            frames.insert(page, (turn, rotate, sheet))
+        }
+        let (turn, rotate, sheet) = frames.lookup(page) ?? (.Upright, 0u8, letter_page_box())
+        items[i] = item_to_display_frame(items[i].clone(), turn, rotate, sheet)
+    }
+}
+
+priv fn item_outside_box(it: TextItem, bx0: f32, by0: f32, bx1: f32, by1: f32, tol: f32) -> bool {
+    let cx = it.x + it.width / 2.0
+    !(cx >= bx0 - tol && cx <= bx1 + tol && it.y >= by0 - tol && it.y <= by1 + tol)
+}
+
+priv fn box_overlaps(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    bx0: f32,
+    by0: f32,
+    bx1: f32,
+    by1: f32,
+    tol: f32,
+) -> bool {
+    let x0 = if w < 0.0 { x + w } else { x }
+    let x1 = if w < 0.0 { x } else { x + w }
+    let y0 = if h < 0.0 { y + h } else { y }
+    let y1 = if h < 0.0 { y } else { y + h }
+    x0 < bx1 + tol && x1 > bx0 - tol && y0 < by1 + tol && y1 > by0 - tol
+}
+
+/// Extract positioned text, rectangles and line segments from a loaded
+/// document, with every content-stream switch given.
+pub fn extract_positioned_text_impl(
+    mut d: PdfDoc,
+    page_filter: Option<Vec<u32>>,
+    include_invisible: bool,
+    bold_from_weight: bool,
+    bold_weight_threshold: u16,
+    cmap_coverage_enabled: bool,
+    frame: CoordinateFrame,
+) -> DocumentExtraction {
+    let all_items: Vec<TextItem> = []
+    let all_rects: Vec<PdfRect> = []
+    let all_lines: Vec<PdfLine> = []
+    let page_thresholds: Map<u32, f32> = Map.new()
+    let gid_encoded_pages: Vec<u32> = []
+    let cmap_coverage: Vec<(str, CidDecodeStats)> = []
+    let page_rotations: Map<u32, PageRotation> = Map.new()
+    let page_boxes: Map<u32, pdf_inspector.math.PageBox> = Map.new()
+    let page_count = d.pages.len()
+    for pi in 0..page_count {
+        let page_num = (pi + 1u64).to_u32()
+        if page_filter is .Some(f) {
+            let wanted = false
+            for k in 0..f.len() {
+                if f[k] == page_num {
+                    wanted = true
+                    break
+                }
+            }
+            if !wanted { continue }
+        }
+        let page = d.pages[pi]
+        let ex = extract_page(mut d, page, page_num, include_invisible)
+        let coords_rotated = ex.rotation
+        let visual_rtl = ex.visual_rtl
+        let raw_items = ex.items
+        let page_clips = ex.clips
+        let rects = ex.rects
+        let lines = ex.lines
+        let page_cmap_stats = ex.cmap_stats
+        if bold_from_weight {
+            let threshold = std.num.clamp<u16>(bold_weight_threshold, 100u16, 900u16)
+            apply_bold_from_weight(mut raw_items, threshold)
+        }
+        if coords_rotated != .Upright { page_rotations.insert(page_num, coords_rotated) }
+        let merged_page = if coords_rotated is .Upright {
+            merge_text_items_with_clips(raw_items, page_clips, visual_rtl)
+        } else {
+            merge_text_items_with_clips(raw_items, [], visual_rtl)
+        }
+        let items = merge_scripts(merged_page)
+
+        let page_id_opt: Option<pdf.ObjId> = try { .Some(pdf.get_obj(d.data, mut d.doc, page.obj_num)?) } catch { e => { let _ = pdf.format_pdf_error(e); .None } }
+        let page_box: Option<pdf_inspector.math.PageBox> = if page_id_opt is .Some(pid) {
+            pdf_inspector.math.visible_page_box(mut d, pid)
+        } else { .None }
+        let clipped_box: Option<(f32, f32, f32, f32)> = .None
+        if page_box is .Some(b) {
+            let (rx, ry, rw, rh) = coords_rotated.rotate_box(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0)
+            let bx0 = rx
+            let by0 = ry
+            let bx1 = rx + rw
+            let by1 = ry + rh
+            let TOL: f32 = 6.0
+            let off_indices: Vec<u64> = []
+            for i in 0..items.len() {
+                if item_outside_box(items[i], bx0, by0, bx1, by1, TOL) { off_indices.push(i) }
+            }
+            let total_chars: u64 = 0
+            let wordy_chars: u64 = 0
+            for k in 0..off_indices.len() {
+                let n = count_cps(items[off_indices[k]].text.trim())
+                total_chars += n
+                if n >= 4u64 { wordy_chars += n }
+            }
+            let straddles = false
+            for k in 0..off_indices.len() {
+                let o = items[off_indices[k]]
+                for i in 0..items.len() {
+                    let it = items[i]
+                    if !item_outside_box(it, bx0, by0, bx1, by1, TOL)
+                        && std.f32.abs(it.y - o.y) <= 2.0
+                        && std.f32.abs(o.x - (it.x + it.width)) <= 10.0
+                    {
+                        straddles = true
+                        break
+                    }
+                }
+                if straddles { break }
+            }
+            let coherent = off_indices.len() >= 10u64
+                && wordy_chars * 2u64 >= std.num.max<u64>(total_chars, 1u64)
+                && !straddles
+            if bx1 - bx0 >= 72.0 && by1 - by0 >= 72.0 && coherent {
+                let before = items.len()
+                let kept_items: Vec<TextItem> = []
+                for i in 0..items.len() {
+                    if !item_outside_box(items[i], bx0, by0, bx1, by1, TOL) { kept_items.push(items[i].clone()) }
+                }
+                items = kept_items
+                if items.len() < before {
+                    let kept_rects: Vec<PdfRect> = []
+                    for i in 0..rects.len() {
+                        let r = rects[i]
+                        if box_overlaps(r.x, r.y, r.width, r.height, bx0, by0, bx1, by1, TOL) { kept_rects.push(r) }
+                    }
+                    rects = kept_rects
+                    clipped_box = .Some((bx0, by0, bx1, by1))
+                    let kept_lines: Vec<PdfLine> = []
+                    for i in 0..lines.len() {
+                        let l = lines[i]
+                        let lx = std.f32.min(l.x1, l.x2)
+                        let ly = std.f32.min(l.y1, l.y2)
+                        let lw = std.f32.abs(l.x2 - l.x1)
+                        let lh = std.f32.abs(l.y2 - l.y1)
+                        if box_overlaps(lx, ly, lw, lh, bx0, by0, bx1, by1, TOL) { kept_lines.push(l) }
+                    }
+                    lines = kept_lines
+                }
+            }
+        }
+        if page_has_gid_fonts(mut d, page) { gid_encoded_pages.push(page_num) }
+        if cmap_coverage_enabled {
+            for k in 0..page_cmap_stats.len() {
+                let font = page_cmap_stats[k].0.clone()
+                let st = page_cmap_stats[k].1
+                let merged = false
+                for j in 0..cmap_coverage.len() {
+                    if cmap_coverage[j].0 == font {
+                        let cur = cmap_coverage[j].1
+                        cmap_coverage[j].1 = CidDecodeStats {
+                            codes: cur.codes + st.codes,
+                            interpolated: cur.interpolated + st.interpolated,
+                            unmapped: cur.unmapped + st.unmapped,
+                        }
+                        merged = true
+                        break
+                    }
+                }
+                if !merged { cmap_coverage.push((font, st)) }
+            }
+        }
+        let threshold = fix_letterspaced_items(mut items)
+        if threshold > 0.10 { page_thresholds.insert(page_num, threshold) }
+        suppress_table_underlines(mut items, rects, lines, page_num)
+        let frame_box = page_box ?? letter_page_box()
+        if frame is .VisiblePageBox {
+            translate_page_geometry(mut items, mut rects, mut lines, frame_box, coords_rotated)
+        }
+        page_boxes.insert(page_num, frame_box)
+        for k in 0..items.len() { all_items.push(items[k].clone()) }
+        for k in 0..rects.len() { all_rects.push(rects[k]) }
+        for k in 0..lines.len() { all_lines.push(lines[k]) }
+
+        let links = extract_page_links_for_page(mut d, page, page_num)
+        for k in 0..links.len() {
+            let (nx, ny, nw, nh) = coords_rotated.rotate_box(links[k].x, links[k].y, links[k].width, links[k].height)
+            links[k].x = nx
+            links[k].y = ny
+            links[k].width = nw
+            links[k].height = nh
+        }
+        if clipped_box is .Some(b) {
+            let (bx0, by0, bx1, by1) = b
+            let kept_links: Vec<TextItem> = []
+            for k in 0..links.len() {
+                let it = links[k]
+                let cx = it.x + it.width / 2.0
+                let cy = it.y + it.height / 2.0
+                if cx >= bx0 - 6.0 && cx <= bx1 + 6.0 && cy >= by0 - 6.0 && cy <= by1 + 6.0 {
+                    kept_links.push(it.clone())
+                }
+            }
+            links = kept_links
+        }
+        if frame is .VisiblePageBox {
+            translate_items_geometry(mut links, frame_box, coords_rotated)
+        }
+        for k in 0..links.len() { all_items.push(links[k].clone()) }
+    }
+    let form_items = extract_document_form_fields(mut d, page_filter)
+    for k in 0..form_items.len() {
+        let fi = form_items[k]
+        let rot = page_rotations.lookup(fi.page) ?? .Upright
+        let (nx, ny, nw, nh) = rot.rotate_box(fi.x, fi.y, fi.width, fi.height)
+        let rotated = fi.clone()
+        rotated.x = nx
+        rotated.y = ny
+        rotated.width = nw
+        rotated.height = nh
+        if frame is .VisiblePageBox {
+            let fb = page_boxes.lookup(fi.page) ?? letter_page_box()
+            let (dx, dy) = rot.rotate_point(0.0 - fb.x0, 0.0 - fb.y0)
+            rotated.x += dx
+            rotated.y += dy
+        }
+        all_items.push(rotated)
+    }
+    DocumentExtraction {
+        items: all_items,
+        rects: all_rects,
+        lines: all_lines,
+        page_thresholds,
+        gid_encoded_pages,
+        page_rotations,
+        cmap_coverage,
+        page_boxes,
+    }
+}
+
+/// Extract positioned text, rectangles and line segments from a pre-loaded
+/// document in raw user space.
+pub fn extract_positioned_text_from_doc(mut d: PdfDoc, page_filter: Option<Vec<u32>>) -> DocumentExtraction {
+    extract_positioned_text_impl(mut d, page_filter, false, false, DEFAULT_BOLD_WEIGHT_THRESHOLD, false, .UserSpace)
+}
+
+/// Positioned-text extraction shifted into the visible-page-box frame.
+pub fn extract_positioned_text_from_doc_in_page_box(
+    mut d: PdfDoc,
+    page_filter: Option<Vec<u32>>,
+    options: PositionOptions,
+) -> DocumentExtraction {
+    let threshold = std.num.clamp<u16>(options.bold_weight_threshold, 100u16, 900u16)
+    extract_positioned_text_impl(mut d, page_filter, false, options.bold_from_weight, threshold, false, .VisiblePageBox)
+}
+
+/// Extract selected pages and gather document-wide folio evidence only when a
+/// selected page contains an ambiguous contextual page-edge number.
+pub fn extract_positioned_text_with_folio_context(mut d: PdfDoc, page_filter: Option<Vec<u32>>) -> DocumentExtraction {
+    extract_positioned_text_with_folio_context_impl(mut d, page_filter, false)
+}
+
+/// Invisible-text variant of `extract_positioned_text_with_folio_context`.
+pub fn extract_positioned_text_include_invisible_with_folio_context(
+    mut d: PdfDoc,
+    page_filter: Option<Vec<u32>>,
+) -> DocumentExtraction {
+    extract_positioned_text_with_folio_context_impl(mut d, page_filter, true)
+}
+
+priv fn extract_positioned_text_with_folio_context_impl(
+    mut d: PdfDoc,
+    page_filter: Option<Vec<u32>>,
+    include_invisible: bool,
+) -> DocumentExtraction {
+    let .Some(required_pages) = page_filter else {
+        return extract_positioned_text_impl(mut d, .None, include_invisible, false, DEFAULT_BOLD_WEIGHT_THRESHOLD, true, .UserSpace)
+    }
+    let selected = extract_positioned_text_impl(
+        mut d,
+        .Some(required_pages.clone()),
+        include_invisible,
+        false,
+        DEFAULT_BOLD_WEIGHT_THRESHOLD,
+        true,
+        .UserSpace,
+    )
+    let page_count = d.pages.len()
+    if !needs_document_page_number_context(selected.items.clone(), page_count) {
+        return selected
+    }
+    let context_pages: Vec<u32> = []
+    for pi in 0..d.pages.len() {
+        let p = (pi + 1u64).to_u32()
+        let is_required = false
+        for k in 0..required_pages.len() {
+            if required_pages[k] == p {
+                is_required = true
+                break
+            }
+        }
+        if !is_required { context_pages.push(p) }
+    }
+    let context = extract_positioned_text_impl(
+        mut d,
+        .Some(context_pages),
+        include_invisible,
+        false,
+        DEFAULT_BOLD_WEIGHT_THRESHOLD,
+        false,
+        .UserSpace,
+    )
+    for i in 0..context.items.len() { selected.items.push(context.items[i].clone()) }
+    for i in 0..context.rects.len() { selected.rects.push(context.rects[i]) }
+    for i in 0..context.lines.len() { selected.lines.push(context.lines[i]) }
+    for k in context.page_thresholds.keys_view().to_vec() {
+        if context.page_thresholds.lookup(k) is .Some(v) { selected.page_thresholds.insert(k, v) }
+    }
+    for i in 0..context.gid_encoded_pages.len() { selected.gid_encoded_pages.push(context.gid_encoded_pages[i]) }
+    for k in context.page_rotations.keys_view().to_vec() {
+        if context.page_rotations.lookup(k) is .Some(v) { selected.page_rotations.insert(k, v) }
+    }
+    selected
+}
+
+/// Extract all pages for document-wide analysis.
+pub fn extract_positioned_text_for_document_analysis(mut d: PdfDoc, required_pages: Vec<u32>) -> DocumentExtraction {
+    let _ = required_pages
+    extract_positioned_text_impl(mut d, .None, false, false, DEFAULT_BOLD_WEIGHT_THRESHOLD, false, .UserSpace)
+}
+
+/// Extract text with positions from a memory buffer in the given frame.
+pub fn extract_text_with_positions_mem_in_frame(
+    buffer: [u8],
+    page_filter: Option<Vec<u32>>,
+    frame: pdf_inspector.math.PositionFrame,
+) -> Result<Vec<TextItem>, PdfError> {
+    extract_text_with_positions_mem_with_options(buffer, page_filter, PositionOptions.new().frame(frame))
+}
+
+/// Extract text with positions from a memory buffer with every option given.
+pub fn extract_text_with_positions_mem_with_options(
+    buffer: [u8],
+    page_filter: Option<Vec<u32>>,
+    options: PositionOptions,
+) -> Result<Vec<TextItem>, PdfError> {
+    let (items, _page_rotations) = extract_text_with_positions_and_rotations_mem_with_options(buffer, page_filter, options)?
+    .Ok(items)
+}
+
+/// Extract text with positions and the frame rotation of every turned page.
+pub fn extract_text_with_positions_and_rotations_mem(
+    buffer: [u8],
+) -> Result<(Vec<TextItem>, Map<u32, PageRotation>), PdfError> {
+    extract_text_with_positions_and_rotations_mem_in_frame(buffer, .None, .Sheet)
+}
+
+/// `extract_text_with_positions_and_rotations_mem` limited to pages and in
+/// the given frame.
+pub fn extract_text_with_positions_and_rotations_mem_in_frame(
+    buffer: [u8],
+    page_filter: Option<Vec<u32>>,
+    frame: pdf_inspector.math.PositionFrame,
+) -> Result<(Vec<TextItem>, Map<u32, PageRotation>), PdfError> {
+    extract_text_with_positions_and_rotations_mem_with_options(buffer, page_filter, PositionOptions.new().frame(frame))
+}
+
+/// `extract_text_with_positions_and_rotations_mem_in_frame` with every option
+/// given.
+pub fn extract_text_with_positions_and_rotations_mem_with_options(
+    buffer: [u8],
+    page_filter: Option<Vec<u32>>,
+    options: PositionOptions,
+) -> Result<(Vec<TextItem>, Map<u32, PageRotation>), PdfError> {
+    validate_pdf_bytes(buffer)?
+    let loaded: Result<PdfDoc, PdfError> = load_pdf_mem(buffer)
+    match loaded {
+        .Err(e) => .Err(e),
+        .Ok(doc) => {
+            let ex = extract_positioned_text_from_doc_in_page_box(mut doc, page_filter, options)
+            let rotations = ex.page_rotations
+            let items = ex.items
+            if options.frame is .Display {
+                document_items_to_display_frame(mut doc, mut items, rotations)
+            }
+            .Ok((items, rotations))
+        },
+    }
+}
+
+/// Extract text with positions from a file with password and frame.
+pub fn extract_text_with_positions_pages_with_password_frame(
+    path: str,
+    page_filter: Option<Vec<u32>>,
+    password: Option<str>,
+    frame: pdf_inspector.math.PositionFrame,
+) -> Result<Vec<TextItem>, PdfError> needs { std.sys.Fs } {
+    let bytes = pipeline_read_file_bytes(path)?
+    let loaded: Result<PdfDoc, PdfError> = load_pdf_mem_with_password(bytes, password)
+    match loaded {
+        .Err(e) => .Err(e),
+        .Ok(doc) => {
+            let options = PositionOptions.new().frame(frame)
+            let ex = extract_positioned_text_from_doc_in_page_box(mut doc, page_filter, options)
+            let rotations = ex.page_rotations
+            let items = ex.items
+            if options.frame is .Display {
+                document_items_to_display_frame(mut doc, mut items, rotations)
+            }
+            .Ok(items)
+        },
+    }
+}
+
+priv fn pipeline_read_file_bytes(path: str) -> Result<Vec<u8>, PdfError> needs { std.sys.Fs } {
+    let res: Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(path)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(b) => .Ok(b),
+        .Err(_) => .Err(.Io { message: "failed to read file" }),
+    }
+}
+
+/// Extract text from a PDF file as a plain string.
+pub fn extract_text(path: str) -> Result<str, PdfError> needs { std.sys.Fs } {
+    let bytes = pipeline_read_file_bytes(path)?
+    extract_text_mem(bytes)
+}
+
+/// Extract text from a PDF memory buffer as a plain string.
+pub fn extract_text_mem(buffer: [u8]) -> Result<str, PdfError> {
+    validate_pdf_bytes(buffer)?
+    let loaded: Result<PdfDoc, PdfError> = load_pdf_mem(buffer)
+    match loaded {
+        .Err(e) => .Err(e),
+        .Ok(doc) => extract_text_from_doc(mut doc),
+    }
+}
+
+/// Extract text from a loaded document as a plain string.
+pub fn extract_text_from_doc(mut d: PdfDoc) -> Result<str, PdfError> {
+    let ex = extract_positioned_text_from_doc(mut d, .None)
+    let out = ""
+    let last_page: u32 = 0u32
+    for i in 0..ex.items.len() {
+        if !(ex.items[i].item_type is .Text) { continue }
+        if ex.items[i].page != last_page {
+            if out.len() > 0 { out.push("\n") }
+            last_page = ex.items[i].page
+        }
+        out.push(ex.items[i].text)
+    }
+    .Ok(out)
+}

@@ -1,0 +1,413 @@
+namespace pdf_inspector
+
+// Superscript / subscript detection, ported from
+// reference/pdf-inspector/src/extractor/scripts.rs (merge_subscript_items).
+
+const SCRIPT_MAX_RATIO: f32 = 0.75
+const SCRIPT_MIN_RATIO: f32 = 0.4
+const SCRIPT_RUN_SIZE_STEP: f32 = 0.2
+const SCRIPT_MIN_SHIFT: f32 = 0.1
+const SCRIPT_MAX_RAISE: f32 = 0.6
+const SCRIPT_MAX_DROP: f32 = 0.45
+const SCRIPT_ATTACH_OVERLAP: f32 = 0.5
+const SCRIPT_ATTACH_GAP: f32 = 0.25
+const SCRIPT_CHAIN_GAP: f32 = 0.35
+const SCRIPT_RUN_BASELINE_TOL: f32 = 0.75
+const SCRIPT_MAX_RUN_CHARS: u64 = 12
+const SCRIPT_MAX_GLYPH_CHARS: u64 = 8
+const SCRIPT_MAX_GLYPH_LETTERS: u64 = 4
+const SCRIPT_MAX_FUSED_DIGITS: u64 = 4
+
+pub struct ScriptRun {
+    pub glyphs: Vec<u64>
+    pub anchor: u64
+    pub anchor_on_left: bool
+}
+
+priv fn is_script_participant(item: TextItem) -> bool {
+    (item.item_type is .Text || item.item_type is .Link { .. }) && item.font_size > 0.0 && item.text.trim().len() > 0
+}
+
+priv fn is_script_marker_symbol(c: u32) -> bool {
+    c == 42u32 || c == 0x2020u32 || c == 0x2021u32 || c == 0xA7u32 || c == 0xB6u32 || c == 0x2016u32
+        || c == 35u32 || c == 0x2217u32 || c == 0x204Eu32 || c == 0x22C6u32 || c == 0xAEu32
+        || c == 0x2122u32 || c == 0xA9u32 || c == 44u32 || c == 59u32 || c == 58u32 || c == 46u32
+        || c == 40u32 || c == 41u32 || c == 91u32 || c == 93u32 || c == 123u32 || c == 125u32
+        || c == 43u32 || c == 45u32 || c == 0x2212u32 || c == 0x2013u32 || c == 47u32 || c == 39u32
+        || c == 0x2032u32 || c == 0x2033u32
+}
+
+priv fn is_script_glyph_text(text: str) -> bool {
+    if text.trim().len() != text.len() { return false }
+    let chars: u64 = 0
+    let letters: u64 = 0
+    for c in text.chars() {
+        chars += 1
+        if is_whitespace_unicode(c) { return false }
+        if is_alphabetic_unicode(c) {
+            letters += 1
+        } else if !(is_numeric_unicode(c) || is_script_marker_symbol(c)) {
+            return false
+        }
+    }
+    chars > 0 && chars <= SCRIPT_MAX_GLYPH_CHARS && letters <= SCRIPT_MAX_GLYPH_LETTERS
+}
+
+priv fn script_item_right(item: TextItem) -> f32 {
+    item.x + effective_width(item)
+}
+
+/// Whether `body` anchors a glyph run spanning `first..=last` (x order) at
+/// `run_fs`. Returns the attachment gap (clamped at 0) and whether the body
+/// sits to the left of the run.
+priv fn script_anchor_gap(first: TextItem, last: TextItem, run_fs: f32, body: TextItem) -> Option<(f32, bool)> {
+    let ratio = run_fs / body.font_size
+    if ratio < SCRIPT_MIN_RATIO || ratio > SCRIPT_MAX_RATIO { return .None }
+    let dy = first.y - body.y
+    if std.f32.abs(dy) < body.font_size * SCRIPT_MIN_SHIFT
+        || dy > body.font_size * SCRIPT_MAX_RAISE
+        || dy < -body.font_size * SCRIPT_MAX_DROP
+    {
+        return .None
+    }
+    let body_center = (body.x + script_item_right(body)) / 2.0
+    let run_center = (first.x + script_item_right(last)) / 2.0
+    if body_center <= run_center {
+        let gap = first.x - script_item_right(body)
+        let edge_ok = last_char_non_ws(body.text)
+        if gap >= -body.font_size * SCRIPT_ATTACH_OVERLAP && gap <= body.font_size * SCRIPT_ATTACH_GAP && edge_ok {
+            return .Some((std.f32.max(0.0, gap), true))
+        }
+        .None
+    } else {
+        let gap = body.x - script_item_right(last)
+        let edge_ok = first_char_non_ws(body.text)
+        if gap >= -body.font_size * SCRIPT_ATTACH_OVERLAP && gap <= body.font_size * SCRIPT_ATTACH_GAP && edge_ok {
+            return .Some((std.f32.max(0.0, gap), false))
+        }
+        .None
+    }
+}
+
+priv fn last_char_non_ws(text: str) -> bool {
+    let last: u32 = 0u32
+    let any = false
+    for c in text.chars() { last = char_u32(c); any = true }
+    any && !is_whitespace_unicode(last)
+}
+
+priv fn first_char_non_ws(text: str) -> bool {
+    for c in text.chars() { return !is_whitespace_unicode(char_u32(c)) }
+    false
+}
+
+priv fn chain_contains(chain: Vec<u64>, index: u64) -> bool {
+    for k in 0..chain.len() {
+        if chain[k] == index { return true }
+    }
+    false
+}
+
+priv fn text_has_alnum(text: str) -> bool {
+    for c in text.chars() {
+        if is_alphanumeric_unicode(char_u32(c)) { return true }
+    }
+    false
+}
+
+priv fn detect_script_runs(items: Vec<TextItem>) -> Vec<ScriptRun> {
+    let by_page: Map<u32, Vec<u64>> = Map.new()
+    for idx in 0..items.len() {
+        if is_script_participant(items[idx]) {
+            let page = items[idx].page
+            let cur = by_page.lookup(page) ?? []
+            cur.push(idx)
+            by_page.insert(page, cur)
+        }
+    }
+    let pages: Vec<u32> = []
+    for page in by_page.keys_view() { pages.push(page) }
+    pages.sort()
+
+    let runs: Vec<ScriptRun> = []
+    for pi in 0..pages.len() {
+        let page = pages[pi]
+        let by_y = by_page.lookup(page) ?? []
+        // Stable sort by y ascending.
+        for a in 1..by_y.len() {
+            let key = by_y[a]
+            let ky = items[key].y
+            let b = a
+            while b > 0 && pdf_inspector.math.f32_total_cmp(items[by_y[b - 1u64]].y, ky) is .Greater {
+                by_y[b] = by_y[b - 1u64]
+                b -= 1
+            }
+            by_y[b] = key
+        }
+        let max_fs: f32 = 0.0
+        for k in 0..by_y.len() {
+            let fs = items[by_y[k]].font_size
+            if fs > max_fs { max_fs = fs }
+        }
+        let window = max_fs * std.f32.max(SCRIPT_MAX_RAISE, SCRIPT_MAX_DROP)
+
+        let glyphs: Vec<u64> = []
+        for k in 0..by_y.len() {
+            let idx = by_y[k]
+            if is_script_glyph_text(items[idx].text) { glyphs.push(idx) }
+        }
+        // Stable sort by x then y.
+        for a in 1..glyphs.len() {
+            let key = glyphs[a]
+            let kx = items[key].x
+            let ky = items[key].y
+            let b = a
+            while b > 0 {
+                let prev = glyphs[b - 1u64]
+                let px = items[prev].x
+                let py = items[prev].y
+                let cx = pdf_inspector.math.f32_total_cmp(px, kx)
+                let after = if cx is .Greater { true }
+                    else if cx is .Less { false }
+                    else { pdf_inspector.math.f32_total_cmp(py, ky) is .Greater }
+                if !after { break }
+                glyphs[b] = prev
+                b -= 1
+            }
+            glyphs[b] = key
+        }
+        let chains: Vec<Vec<u64>> = []
+        for gi in 0..glyphs.len() {
+            let g = glyphs[gi]
+            let glyph = items[g]
+            let joined: Option<u64> = .None
+            let ci = chains.len()
+            while ci > 0 {
+                ci -= 1
+                let chain = chains[ci]
+                let last = items[chain[chain.len() - 1u64]]
+                let fs = std.f32.max(last.font_size, glyph.font_size)
+                let gap = glyph.x - script_item_right(last)
+                if std.f32.abs(last.y - glyph.y) <= SCRIPT_RUN_BASELINE_TOL
+                    && std.f32.abs(last.font_size - glyph.font_size) <= fs * SCRIPT_RUN_SIZE_STEP
+                    && gap <= fs * SCRIPT_CHAIN_GAP
+                    && gap >= -fs
+                {
+                    joined = .Some(ci)
+                    break
+                }
+            }
+            if joined is .Some(ci) {
+                chains[ci].push(g)
+            } else {
+                chains.push([g])
+            }
+        }
+
+        for ci in 0..chains.len() {
+            let chain = chains[ci].clone()
+            let chars: u64 = 0
+            for k in 0..chain.len() { chars += count_cps(items[chain[k]].text) }
+            if chars > SCRIPT_MAX_RUN_CHARS { continue }
+            let first = items[chain[0]]
+            let last = items[chain[chain.len() - 1u64]]
+            let letters_fs: f32 = 0.0
+            let largest_fs: f32 = 0.0
+            for k in 0..chain.len() {
+                let it = items[chain[k]]
+                if it.font_size > largest_fs { largest_fs = it.font_size }
+                if text_has_alnum(it.text) && it.font_size > letters_fs { letters_fs = it.font_size }
+            }
+            let run_fs = if letters_fs > 0.0 && largest_fs - letters_fs <= largest_fs * SCRIPT_RUN_SIZE_STEP {
+                letters_fs
+            } else {
+                largest_fs
+            }
+
+            // Nearest anchor wins; on a tie the preceding word does.
+            let lo: u64 = 0
+            while lo < by_y.len() && items[by_y[lo]].y < first.y - window { lo += 1 }
+            let best_gap: f32 = 0.0
+            let best_anchor: Option<u64> = .None
+            let best_left = false
+            let have_best = false
+            let bi = lo
+            while bi < by_y.len() {
+                let n = by_y[bi]
+                let body = items[n]
+                if body.y > first.y + window { break }
+                if chain_contains(chain, n) { bi += 1; continue }
+                if script_anchor_gap(first, last, run_fs, body) is .Some(pair) {
+                    let (gap, on_left) = pair
+                    let better = !have_best
+                        || gap < best_gap - 0.01
+                        || (std.f32.abs(gap - best_gap) <= 0.01 && on_left && !best_left)
+                    if better {
+                        have_best = true
+                        best_gap = gap
+                        best_anchor = .Some(n)
+                        best_left = on_left
+                    }
+                }
+                bi += 1
+            }
+            if best_anchor is .Some(anchor) {
+                runs.push(ScriptRun { glyphs: chain, anchor, anchor_on_left: best_left })
+            }
+        }
+    }
+    runs
+}
+
+/// The anchor edge a digit-only run may fuse onto.
+priv fn fusable_anchor_edge(anchor: TextItem, anchor_on_left: bool) -> bool {
+    if anchor_on_left {
+        let last: u32 = 0u32
+        let any = false
+        for c in anchor.text.chars() { last = char_u32(c); any = true }
+        if !any { return false }
+        is_alphabetic_unicode(last)
+            || last == 46u32 || last == 44u32 || last == 59u32 || last == 58u32 || last == 33u32
+            || last == 63u32 || last == 41u32 || last == 93u32 || last == 125u32 || last == 34u32
+            || last == 39u32 || last == 0x201Du32 || last == 0x2019u32
+    } else {
+        for c in anchor.text.chars() { return is_alphabetic_unicode(char_u32(c)) }
+        false
+    }
+}
+
+/// Map ASCII digits to their Unicode superscript (`raised`) or subscript forms.
+priv fn map_script_digits(text: str, raised: bool) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c >= 48u32 && c <= 57u32 {
+            let d = c - 48u32
+            let sup: [u32; 10] = [0x2070u32, 0x00B9u32, 0x00B2u32, 0x00B3u32, 0x2074u32, 0x2075u32, 0x2076u32, 0x2077u32, 0x2078u32, 0x2079u32]
+            let cp = if raised { sup[d.to_u64()] } else { 0x2080u32 + d }
+            std.text.push_scalar(mut out, cp)
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn apply_script_runs(items: Vec<TextItem>, runs: Vec<ScriptRun>) -> Vec<TextItem> {
+    let run_of_glyph: Map<u64, u64> = Map.new()
+    for ri in 0..runs.len() {
+        let run = runs[ri]
+        for k in 0..run.glyphs.len() {
+            run_of_glyph.insert(run.glyphs[k], ri)
+        }
+    }
+    let body_anchor_y: Vec<f32> = Vec.with_capacity<f32>(runs.len())
+    for ri in 0..runs.len() {
+        let run = runs[ri]
+        let idx = run.anchor
+        for _ in 0..8u64 {
+            if run_of_glyph.lookup(idx) is .Some(ri2) {
+                idx = runs[ri2].anchor
+            } else {
+                break
+            }
+        }
+        body_anchor_y.push(items[idx].y)
+    }
+
+    let remove: Vec<bool> = Vec.filled(items.len(), false)
+    let out_items = items.clone()
+    for ri in 0..runs.len() {
+        let run = runs[ri]
+        let anchor = items[run.anchor]
+        let digits: u64 = 0
+        for k in 0..run.glyphs.len() { digits += count_cps(items[run.glyphs[k]].text) }
+        let digit_only = true
+        for k in 0..run.glyphs.len() {
+            for c in items[run.glyphs[k]].text.chars() {
+                if !(c >= 48u32 && c <= 57u32) { digit_only = false; break }
+            }
+            if !digit_only { break }
+        }
+        let marks_ok = true
+        for k in 0..run.glyphs.len() {
+            let glyph = items[run.glyphs[k]]
+            if !(anchor.is_strikeout == glyph.is_strikeout
+                && (anchor.is_underline == glyph.is_underline
+                    || (anchor.is_underline && !glyph.is_underline)))
+            {
+                marks_ok = false
+                break
+            }
+        }
+        let fuse = digit_only
+            && digits <= SCRIPT_MAX_FUSED_DIGITS
+            && marks_ok
+            && fusable_anchor_edge(anchor, run.anchor_on_left)
+            && run_of_glyph.lookup(run.anchor) is .None
+
+        let legacy_symbol_rewrite = false
+        for k in 0..run.glyphs.len() {
+            if items[run.glyphs[k]].legacy_symbol_rewrite { legacy_symbol_rewrite = true; break }
+        }
+        if fuse {
+            let raised = items[run.glyphs[0]].y > anchor.y + anchor.font_size * 0.1
+            let mapped = ""
+            for k in 0..run.glyphs.len() {
+                mapped.push(map_script_digits(items[run.glyphs[k]].text, raised))
+            }
+            let run_left = items[run.glyphs[0]].x
+            let run_right = script_item_right(items[run.glyphs[run.glyphs.len() - 1u64]])
+            let anchor_right = script_item_right(anchor)
+            out_items[run.anchor].legacy_symbol_rewrite = out_items[run.anchor].legacy_symbol_rewrite || legacy_symbol_rewrite
+            if run.anchor_on_left {
+                out_items[run.anchor].text.push(mapped)
+                out_items[run.anchor].width = std.f32.max(anchor_right, run_right) - anchor.x
+            } else {
+                let new_text = mapped.clone()
+                new_text.push(anchor.text)
+                out_items[run.anchor].text = new_text
+                let left = std.f32.min(anchor.x, run_left)
+                out_items[run.anchor].width = std.f32.max(anchor_right, run_right) - left
+                out_items[run.anchor].x = left
+            }
+            for k in 0..run.glyphs.len() { remove[run.glyphs[k]] = true }
+        } else {
+            let anchor_y = body_anchor_y[ri]
+            let run_right = script_item_right(items[run.glyphs[run.glyphs.len() - 1u64]])
+            let text = ""
+            for k in 0..run.glyphs.len() { text.push(items[run.glyphs[k]].text) }
+            let head = run.glyphs[0]
+            out_items[head].text = text
+            out_items[head].legacy_symbol_rewrite = legacy_symbol_rewrite
+            out_items[head].width = run_right - out_items[head].x
+            out_items[head].baseline_shift = out_items[head].y - anchor_y
+            for k in 1..run.glyphs.len() { remove[run.glyphs[k]] = true }
+        }
+    }
+    let result: Vec<TextItem> = []
+    for i in 0..out_items.len() {
+        if !remove[i] { result.push(out_items[i].clone()) }
+    }
+    result
+}
+
+/// Merge subscript/superscript glyph runs into their parent items, or flag
+/// them with a baseline offset when they cannot be fused.
+pub fn merge_scripts(items: Vec<TextItem>) -> Vec<TextItem> {
+    if items.len() < 2 { return items.clone() }
+    let line_groups = group_fragments_into_lines(items)
+    let ordered: Vec<TextItem> = []
+    for gi in 0..line_groups.len() {
+        let fl = line_groups[gi]
+        let group: Vec<TextItem> = Vec.with_capacity<TextItem>(fl.fragments.len())
+        for k in 0..fl.fragments.len() { group.push(items[fl.fragments[k]].clone()) }
+        let sorted = merge_sort_by_x(group)
+        for k in 0..sorted.len() { ordered.push(sorted[k].clone()) }
+    }
+    let runs = detect_script_runs(ordered.clone())
+    apply_script_runs(ordered, runs)
+}
+
+pub fn merge_subscript_items(items: Vec<TextItem>) -> Vec<TextItem> {
+    merge_scripts(items)
+}

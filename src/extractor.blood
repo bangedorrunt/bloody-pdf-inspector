@@ -4,6 +4,78 @@ pub const LINE_BASELINE_TOLERANCE_EM: f32 = 0.6
 pub const LINE_BASELINE_TOLERANCE_MAX_PT: f32 = 5.0
 pub const LINE_BASELINE_LEGACY_EM: f32 = 8.333333
 
+// Unicode character predicates matching Rust's char methods used by the
+// reference extractor (`is_alphabetic`, `is_uppercase`, `is_lowercase`,
+// `is_numeric`, `is_whitespace`, `is_alphanumeric`).
+pub fn is_alphabetic_unicode(c: u32) -> bool {
+    std.text.is_alphabetic(std.text.Char(c))
+}
+
+pub fn is_upper_unicode(c: u32) -> bool {
+    if c >= 65u32 && c <= 90u32 { return true }
+    let ch = std.text.Char(c)
+    std.text.is_alphabetic(ch) && std.text.upper_char(ch) == c && std.text.lower_char(ch) != c
+}
+
+pub fn is_lower_unicode(c: u32) -> bool {
+    if c >= 97u32 && c <= 122u32 { return true }
+    let ch = std.text.Char(c)
+    std.text.is_alphabetic(ch) && std.text.lower_char(ch) == c && std.text.upper_char(ch) != c
+}
+
+pub fn is_numeric_unicode(c: u32) -> bool {
+    let ch = std.text.Char(c)
+    std.text.is_alphanumeric(ch) && !std.text.is_alphabetic(ch)
+}
+
+pub fn is_whitespace_unicode(c: u32) -> bool {
+    std.text.is_whitespace(std.text.Char(c))
+}
+
+pub fn is_alphanumeric_unicode(c: u32) -> bool {
+    std.text.is_alphanumeric(std.text.Char(c))
+}
+
+pub fn ex_char_utf8_len(c: u32) -> u64 {
+    if c < 0x80u32 { 1u64 }
+    else if c < 0x800u32 { 2u64 }
+    else if c < 0x10000u32 { 3u64 }
+    else { 4u64 }
+}
+
+/// First `max_chars` characters of `text`, for trace logging.
+pub fn trace_text_preview(text: str, max_chars: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n >= max_chars { break }
+        std.text.push_scalar(mut out, c)
+        n += 1
+    }
+    out
+}
+
+/// Map a (u, v) point in unit-square coordinates through the 6-element CTM
+/// to page space. CTM format is `[a, b, c, d, e, f]` per `multiply_matrices`.
+pub fn apply_ctm_point(ctm: [f32; 6], u: f32, v: f32) -> (f32, f32) {
+    (u * ctm[0] + v * ctm[2] + ctm[4], u * ctm[1] + v * ctm[3] + ctm[5])
+}
+
+/// Page-space axis-aligned bounding box of an Image XObject invoked under
+/// `ctm`: transforms all four unit-square corners and returns the upright
+/// bounding box `(x, y, width, height)`.
+pub fn image_bbox_from_ctm(ctm: [f32; 6]) -> (f32, f32, f32, f32) {
+    let c0 = apply_ctm_point(ctm, 0.0, 0.0)
+    let c1 = apply_ctm_point(ctm, 1.0, 0.0)
+    let c2 = apply_ctm_point(ctm, 1.0, 1.0)
+    let c3 = apply_ctm_point(ctm, 0.0, 1.0)
+    let x_min = std.f32.min(std.f32.min(c0.0, c1.0), std.f32.min(c2.0, c3.0))
+    let x_max = std.f32.max(std.f32.max(c0.0, c1.0), std.f32.max(c2.0, c3.0))
+    let y_min = std.f32.min(std.f32.min(c0.1, c1.1), std.f32.min(c2.1, c3.1))
+    let y_max = std.f32.max(std.f32.max(c0.1, c1.1), std.f32.max(c2.1, c3.1))
+    (x_min, y_min, x_max - x_min, y_max - y_min)
+}
+
 pub struct DocExtraction {
     pub items: Vec<TextItem>
     pub rects: Vec<PdfRect>
@@ -40,7 +112,7 @@ pub fn should_join_items(prev: TextItem, curr: TextItem, single_char_threshold: 
         }
     }
     if prev_last is .Some(p) && curr_first is .Some(c) {
-        if p == 58u32 && is_alnum_cp(c) { return false }
+        if p == 58u32 && is_alphanumeric_unicode(c) { return false }
     }
     if prev.width > 0.0 && prev.advance_known && is_upright(prev) && is_upright(curr) {
         let gap: f32 = if prev.x <= curr.x {
@@ -84,8 +156,8 @@ pub fn should_join_items(prev: TextItem, curr: TextItem, single_char_threshold: 
             return gap < font_size * single_char_threshold
         }
         if prev_chars >= 2 && curr_chars >= 2 {
-            let prev_lower = prev_last is .Some(p) && is_lower_cp(p)
-            let curr_lower = curr_first is .Some(c) && is_lower_cp(c)
+            let prev_lower = prev_last is .Some(p) && is_lower_unicode(p)
+            let curr_lower = curr_first is .Some(c) && is_lower_unicode(c)
             if prev_lower && curr_lower { return gap < font_size * 0.18 }
         }
         return gap < font_size * 0.15
@@ -99,10 +171,10 @@ pub fn should_join_items(prev: TextItem, curr: TextItem, single_char_threshold: 
     let is_cjk = (prev_last is .Some(p) && is_cjk_cp(p)) || (curr_first is .Some(c) && is_cjk_cp(c))
     if is_cjk { return gap < char_width * 0.8 }
     if prev_last is .Some(p) && curr_first is .Some(c) {
-        if is_alpha_cp(p) && is_alpha_cp(c) {
-            let same_case = (is_upper_cp(p) && is_upper_cp(c)) || (is_lower_cp(p) && is_lower_cp(c))
+        if is_alphabetic_unicode(p) && is_alphabetic_unicode(c) {
+            let same_case = (is_upper_unicode(p) && is_upper_unicode(c)) || (is_lower_unicode(p) && is_lower_unicode(c))
             if same_case { return gap < char_width * 0.8 }
-            if is_lower_cp(p) && is_upper_cp(c) { return false }
+            if is_lower_unicode(p) && is_upper_unicode(c) { return false }
             return gap < char_width * 0.3
         }
     }
@@ -354,301 +426,12 @@ pub struct FragLine {
 
 /// Group items into lines by page and baseline, then sort each line by x.
 pub fn group_into_lines(items: Vec<TextItem>) -> Vec<TextLine> {
-    let frags: Vec<FragLine> = []
-    for idx in 0..items.len() {
-        let item = items[idx]
-        let iy = item_line_y(item)
-        let em = line_em(item)
-        let found: Option<u64> = .None
-        for li in 0..frags.len() {
-            let fl = frags[li]
-            if fl.page == item.page && std.f32.abs(iy - fl.y) < LINE_BASELINE_TOLERANCE_MAX_PT {
-                let ok = false
-                for bi in 0..fl.baselines.len() {
-                    let (ly, lem) = fl.baselines[bi]
-                    if std.f32.abs(iy - ly) < baseline_tolerance(em, lem) { ok = true; break }
-                }
-                if ok { found = .Some(li); break }
-            }
-        }
-        if found is .Some(li) {
-            let known: Option<u64> = .None
-            for bi in 0..frags[li].baselines.len() {
-                if std.f32.abs(frags[li].baselines[bi].0 - iy) < 0.05 { known = .Some(bi); break }
-            }
-            if known is .Some(bi) {
-                let b = frags[li].baselines[bi]
-                frags[li].baselines[bi] = (b.0, std.f32.max(b.1, em))
-            } else if frags[li].baselines.len() < 200 {
-                frags[li].baselines.push((iy, em))
-            }
-            frags[li].fragments.push(idx)
-        } else {
-            let fl = FragLine { page: item.page, y: iy, baselines: [(iy, em)], fragments: [idx] }
-            frags.push(fl)
-        }
-    }
-    let out: Vec<TextLine> = []
-    for fi in 0..frags.len() {
-        let fl = frags[fi]
-        let line_items: Vec<TextItem> = Vec.with_capacity(fl.fragments.len())
-        for k in 0..fl.fragments.len() {
-            line_items.push(items[fl.fragments[k]].clone())
-        }
-        let page_rtl = is_rtl_text(page_text_for(items, fl.page))
-        let sorted_items = sort_line_items(line_items, page_rtl)
-        out.push(TextLine { items: sorted_items, y: fl.y, page: fl.page, adaptive_threshold: 0.10 })
-    }
-    // Sort lines by page asc, y desc, first x asc.
-    let m = out.len()
-    for a in 1..m {
-        let key = out[a].clone()
-        let b = a
-        while b > 0 && line_before(key, out[b - 1]) {
-            out[b] = out[b - 1].clone()
-            b -= 1
-        }
-        out[b] = key
-    }
-    out
-}
-
-priv fn page_text_for(items: Vec<TextItem>, page: u32) -> str {
-    let out = ""
-    for i in 0..items.len() {
-        if items[i].page == page { out.push(items[i].text) }
-    }
-    out
-}
-
-priv fn line_before(a: TextLine, b: TextLine) -> bool {
-    if a.page != b.page { return a.page < b.page }
-    if a.y != b.y { return a.y > b.y }
-    let ax = if a.items.len() > 0 { a.items[0].x } else { 0.0 }
-    let bx = if b.items.len() > 0 { b.items[0].x } else { 0.0 }
-    ax < bx
+    group_into_lines_with_thresholds_and_regions(items, Map.new(), [], Map.new(), Map.new())
 }
 
 // ---------------------------------------------------------------------------
 // Super/subscript merging
 // ---------------------------------------------------------------------------
-
-priv fn is_script_marker_symbol(c: u32) -> bool {
-    c == 42u32 || c == 0x2020u32 || c == 0x2021u32 || c == 0xA7u32 || c == 0xB6u32 || c == 0x2016u32
-        || c == 35u32 || c == 0x2217u32 || c == 0x204Eu32 || c == 0x22C6u32 || c == 0xAEu32
-        || c == 0x2122u32 || c == 0xA9u32 || c == 44u32 || c == 59u32 || c == 58u32 || c == 46u32
-        || c == 40u32 || c == 41u32 || c == 91u32 || c == 93u32 || c == 123u32 || c == 125u32
-        || c == 43u32 || c == 45u32 || c == 0x2212u32 || c == 0x2013u32 || c == 47u32 || c == 39u32
-        || c == 0x2032u32 || c == 0x2033u32
-}
-
-priv fn is_script_glyph_text(text: str) -> bool {
-    let trimmed = text.trim()
-    if trimmed.len() != text.len() { return false }
-    let chars: u64 = 0
-    let letters: u64 = 0
-    for c in text.chars() {
-        chars += 1
-        if c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 { return false }
-        if is_alpha_cp(c) { letters += 1 }
-        else if !((c >= 48u32 && c <= 57u32) || is_script_marker_symbol(c)) { return false }
-    }
-    chars > 0 && chars <= 8 && letters <= 4
-}
-
-priv fn is_script_participant(item: TextItem) -> bool {
-    (item.item_type is .Text || item.item_type is .Link { .. }) && item.font_size > 0.0 && item.text.trim().len() > 0
-}
-
-priv fn item_right(item: TextItem) -> f32 { item.x + item.width }
-
-priv fn fusable_anchor_edge(anchor: TextItem, anchor_on_left: bool) -> bool {
-    if anchor_on_left {
-        let last: std.text.Char = 32u32
-        for c in anchor.text.chars() { last = c }
-        is_alpha_cp(last) || last == 46u32 || last == 44u32 || last == 59u32 || last == 58u32 || last == 33u32 || last == 63u32 || last == 41u32 || last == 93u32 || last == 125u32 || last == 34u32 || last == 39u32 || last == 0x201Du32 || last == 0x2019u32
-    } else {
-        let first: std.text.Char = 32u32
-        for c in anchor.text.chars() { first = c; break }
-        is_alpha_cp(first)
-    }
-}
-
-priv fn map_script_digits(text: str, raised: bool) -> str {
-    let out = ""
-    for c in text.chars() {
-        if c >= 48u32 && c <= 57u32 {
-            let d = c - 48u32
-            let sup: [u32; 10] = [0x2070u32, 0x00B9u32, 0x00B2u32, 0x00B3u32, 0x2074u32, 0x2075u32, 0x2076u32, 0x2077u32, 0x2078u32, 0x2079u32]
-            let cp = if raised { sup[d.to_u64()] } else { 0x2080u32 + d }
-            std.text.push_scalar(mut out, cp)
-        } else {
-            std.text.push_char(mut out, c)
-        }
-    }
-    out
-}
-
-pub fn merge_scripts(items: Vec<TextItem>) -> Vec<TextItem> {
-    if items.len() < 2 { return items.clone() }
-    // Group into lines in stream order, x-sorted within each line.
-    let line_groups = group_fragments_into_lines(items.clone())
-    let ordered: Vec<TextItem> = []
-    for gi in 0..line_groups.len() {
-        let fl = line_groups[gi]
-        let group: Vec<TextItem> = []
-        for k in 0..fl.fragments.len() { group.push(items[fl.fragments[k]].clone()) }
-        let sorted = sort_along_x_keeping_marks(group)
-        for k in 0..sorted.len() { ordered.push(sorted[k].clone()) }
-    }
-
-    // Build chains of glyph-shaped items.
-    let chains: Vec<Vec<u64>> = []
-    for gi in 0..ordered.len() {
-        let glyph = ordered[gi]
-        if !is_script_participant(glyph) || !is_script_glyph_text(glyph.text) { continue }
-        let joined: Option<u64> = .None
-        let ci = chains.len()
-        while ci > 0 {
-            ci -= 1
-            let chain = chains[ci]
-            let last = ordered[chain[chain.len() - 1]]
-            let fs = std.f32.max(last.font_size, glyph.font_size)
-            let gap = glyph.x - item_right(last)
-            if std.f32.abs(last.y - glyph.y) <= 0.75
-                && std.f32.abs(last.font_size - glyph.font_size) <= fs * 0.2
-                && gap <= fs * 0.35 && gap >= -fs
-            {
-                joined = .Some(ci)
-                break
-            }
-        }
-        if joined is .Some(ci) {
-            chains[ci].push(gi)
-        } else {
-            chains.push([gi])
-        }
-    }
-
-    let remove: Vec<bool> = []
-    for i in 0..ordered.len() { remove.push(false) }
-    let out_items = ordered.clone()
-
-    for ci in 0..chains.len() {
-        let chain = chains[ci]
-        let total_chars: u64 = 0
-        for k in 0..chain.len() { total_chars += count_cps(ordered[chain[k]].text) }
-        if total_chars > 12 { continue }
-        let first = ordered[chain[0]]
-        let last = ordered[chain[chain.len() - 1]]
-        let letters_fs: f32 = 0.0
-        let largest_fs: f32 = 0.0
-        for k in 0..chain.len() {
-            let it = ordered[chain[k]]
-            if it.font_size > largest_fs { largest_fs = it.font_size }
-            let alnum = false
-            for c in it.text.chars() { if is_alpha_cp(c) || (c >= 48u32 && c <= 57u32) { alnum = true; break } }
-            if alnum && it.font_size > letters_fs { letters_fs = it.font_size }
-        }
-        let run_fs = if letters_fs > 0.0 && largest_fs - letters_fs <= largest_fs * 0.2 { letters_fs } else { largest_fs }
-        // Find anchor.
-        let best_gap: f32 = 0.0
-        let best_anchor: Option<u64> = .None
-        let best_left = false
-        let have_best = false
-        for bi in 0..ordered.len() {
-            let body = ordered[bi]
-            if body.page != first.page { continue }
-            if !is_script_participant(body) { continue }
-            let in_chain = false
-            for k in 0..chain.len() { if chain[k] == bi { in_chain = true; break } }
-            if in_chain { continue }
-            let ratio = run_fs / body.font_size
-            if ratio < 0.4 || ratio > 0.75 { continue }
-            let dy = first.y - body.y
-            if std.f32.abs(dy) < body.font_size * 0.1 || dy > body.font_size * 0.6 || dy < -body.font_size * 0.45 { continue }
-            let body_center = (body.x + item_right(body)) / 2.0
-            let run_center = (first.x + item_right(last)) / 2.0
-            let on_left = false
-            let gap: f32 = 0.0
-            let edge_ok = false
-            if body_center <= run_center {
-                on_left = true
-                gap = first.x - item_right(body)
-                let lastc: std.text.Char = 32u32
-                for c in body.text.chars() { lastc = c }
-                edge_ok = lastc != 32u32 && lastc != 9u32 && lastc != 10u32 && lastc != 13u32
-            } else {
-                on_left = false
-                gap = body.x - item_right(last)
-                let firstc: std.text.Char = 32u32
-                for c in body.text.chars() { firstc = c; break }
-                edge_ok = firstc != 32u32 && firstc != 9u32 && firstc != 10u32 && firstc != 13u32
-            }
-            if !edge_ok { continue }
-            if gap < -body.font_size * 0.5 || gap > body.font_size * 0.25 { continue }
-            let clamped = std.f32.max(0.0, gap)
-            let better = !have_best || clamped < best_gap - 0.01 || (std.f32.abs(clamped - best_gap) <= 0.01 && on_left && !best_left)
-            if better {
-                have_best = true
-                best_gap = clamped
-                best_anchor = .Some(bi)
-                best_left = on_left
-            }
-        }
-        let .Some(anchor_idx) = best_anchor else { continue }
-        let anchor = ordered[anchor_idx]
-        if remove[anchor_idx] { continue }
-        let digit_only = true
-        let digits: u64 = 0
-        for k in 0..chain.len() {
-            let it = ordered[chain[k]]
-            for c in it.text.chars() {
-                if c >= 48u32 && c <= 57u32 { digits += 1 } else { digit_only = false }
-            }
-        }
-        let fuse = digit_only && digits <= 4 && fusable_anchor_edge(anchor, best_left)
-        if fuse {
-            let raised = first.y > anchor.y + anchor.font_size * 0.1
-            let mapped = ""
-            for k in 0..chain.len() {
-                let it = ordered[chain[k]]
-                mapped.push(map_script_digits(it.text, raised))
-            }
-            let run_right = item_right(last)
-            let anchor_right = item_right(anchor)
-            if best_left {
-                out_items[anchor_idx].text.push(mapped)
-                out_items[anchor_idx].width = std.f32.max(anchor_right, run_right) - anchor.x
-            } else {
-                let new_text = mapped.clone()
-                new_text.push(anchor.text)
-                out_items[anchor_idx].text = new_text
-                let left = std.f32.min(anchor.x, first.x)
-                out_items[anchor_idx].width = std.f32.max(anchor_right, run_right) - left
-                out_items[anchor_idx].x = left
-            }
-            for k in 0..chain.len() { remove[chain[k]] = true }
-        } else {
-            let head_idx = chain[0]
-            let run_right = item_right(last)
-            let text = ""
-            for k in 0..chain.len() {
-                let it = ordered[chain[k]]
-                text.push(it.text)
-            }
-            out_items[head_idx].text = text
-            out_items[head_idx].width = run_right - out_items[head_idx].x
-            out_items[head_idx].baseline_shift = out_items[head_idx].y - anchor.y
-            for k in 1..chain.len() { remove[chain[k]] = true }
-        }
-    }
-    let result: Vec<TextItem> = []
-    for i in 0..out_items.len() {
-        if !remove[i] { result.push(out_items[i].clone()) }
-    }
-    result
-}
 
 priv fn item_before(a: TextItem, b: TextItem) -> bool {
     if a.page != b.page { return a.page < b.page }
@@ -720,72 +503,16 @@ pub fn extract_document(mut d: PdfDoc, page_filter: Option<Vec<u32>>) -> DocExtr
 }
 
 pub fn extract_document_with_invisible(mut d: PdfDoc, page_filter: Option<Vec<u32>>, include_invisible: bool) -> DocExtraction {
-    let items: Vec<TextItem> = []
-    let rects: Vec<PdfRect> = []
-    let lines: Vec<PdfLine> = []
-    let cmap_stats: Vec<(str, CidDecodeStats)> = []
-    let page_rotations: Vec<(u32, PageRotation)> = []
-    for pi in 0..d.pages.len() {
-        let page_num = (pi + 1).to_u32()
-        if page_filter is .Some(f) {
-            let wanted = false
-            for k in 0..f.len() { if f[k] == page_num { wanted = true; break } }
-            if !wanted { continue }
-        }
-        let ex = extract_page(mut d, d.pages[pi], page_num, include_invisible)
-        let merged_page = merge_text_items_with_clips(ex.items, ex.clips, ex.visual_rtl)
-        let merged_page = merge_scripts(merged_page)
-        let _ = fix_letterspaced_items(mut merged_page)
-        suppress_table_underlines(mut merged_page, ex.rects, ex.lines, page_num)
-        for k in 0..merged_page.len() { items.push(merged_page[k].clone()) }
-        for k in 0..ex.rects.len() { rects.push(ex.rects[k]) }
-        for k in 0..ex.lines.len() { lines.push(ex.lines[k]) }
-        page_rotations.push((page_num, ex.rotation))
-        let page_links = extract_page_links_for_page(mut d, d.pages[pi], page_num)
-        for k in 0..page_links.len() {
-            let link = page_links[k]
-            let (nx, ny, nw, nh) = ex.rotation.rotate_box(link.x, link.y, link.width, link.height)
-            let rotated = link.clone()
-            rotated.x = nx
-            rotated.y = ny
-            rotated.width = nw
-            rotated.height = nh
-            items.push(rotated)
-        }
-        for k in 0..ex.cmap_stats.len() {
-            let font = ex.cmap_stats[k].0.clone()
-            let st = ex.cmap_stats[k].1
-            let merged = false
-            for j in 0..cmap_stats.len() {
-                if cmap_stats[j].0 == font {
-                    let cur = cmap_stats[j].1
-                    cmap_stats[j].1 = CidDecodeStats {
-                        codes: cur.codes + st.codes,
-                        interpolated: cur.interpolated + st.interpolated,
-                        unmapped: cur.unmapped + st.unmapped,
-                    }
-                    merged = true
-                    break
-                }
-            }
-            if !merged { cmap_stats.push((font, st)) }
-        }
-    }
-    let form_items = extract_document_form_fields(mut d, page_filter)
-    for k in 0..form_items.len() {
-        let fi = form_items[k]
-        let rot = for j in 0..page_rotations.len() {
-            if page_rotations[j].0 == fi.page { break page_rotations[j].1 }
-        } else { .Upright }
-        let (nx, ny, nw, nh) = rot.rotate_box(fi.x, fi.y, fi.width, fi.height)
-        let rotated = fi.clone()
-        rotated.x = nx
-        rotated.y = ny
-        rotated.width = nw
-        rotated.height = nh
-        items.push(rotated)
-    }
-    DocExtraction { items, rects, lines, cmap_stats }
+    let ex = extract_positioned_text_impl(
+        mut d,
+        page_filter,
+        include_invisible,
+        false,
+        DEFAULT_BOLD_WEIGHT_THRESHOLD,
+        true,
+        .UserSpace,
+    )
+    DocExtraction { items: ex.items, rects: ex.rects, lines: ex.lines, cmap_stats: ex.cmap_coverage }
 }
 
 /// Analyze item-level text quality for OCR routing.
