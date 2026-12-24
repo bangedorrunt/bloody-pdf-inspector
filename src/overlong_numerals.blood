@@ -1,0 +1,726 @@
+namespace pdf_inspector
+
+// Repair of Form XObjects whose `/BBox` holds numerals no parser can hold.
+//
+// Ported from reference/pdf-inspector/src/overlong_numerals.rs (pin fb599f2).
+//
+// One re-save pattern wraps a page's content in a Form XObject and writes
+// the form's `/BBox` as four integers of 308 digits — ±(DBL_MAX / 2)
+// written out in full, meaning "unbounded". A 64-bit integer parser cannot
+// hold them, so the whole object fails to parse and is dropped: the page's
+// `Do` then draws nothing and the page comes out empty. Readers that
+// overflow the numeral to zero clip the form to nothing instead, and the
+// page renders blank. Both read the file as meant once the numerals are a
+// box that clips nothing.
+//
+// The repair is byte-level and offset-preserving. For each object the
+// cross-reference table lists but the loaded document lacks, the object's
+// dictionary is read with comments and strings masked out, its keys taken
+// at the dictionary's own level (a pattern's box inside the form's
+// `/Resources` is not the form's); when it is a Form XObject
+// (`/Subtype /Form`), the numerals of its `/BBox` array that do not fit an
+// `i64` are replaced, in place and padded to their own length, by the
+// extent a zero-area box is widened to (see `form_bbox_repair`) — in the
+// dictionary itself, or in the array object a `/BBox n 0 R` refers to
+// (whether or not the form's own dictionary parsed). The document is then
+// loaded again from the rewritten bytes. Objects that parsed are never
+// touched, nor is anything outside those dictionaries and arrays: not
+// stream data, not strings, not comments, not the box of a pattern or a
+// shading.
+//
+// A form is a stream, so it is never an object-stream member itself; the
+// array object a `/BBox n 0 R` refers to can be one. Such an array is
+// repaired in the object stream's decoded bytes and read again through the
+// object-stream parser, and the recovered member bytes are returned for the
+// caller to integrate (see `recover_referenced_bboxes_in_object_streams`).
+//
+// Blood's `pdf` package lexer reads an overlong integer as a `.Real` span
+// instead of dropping the object, so `document_view_from_pdf` reports such
+// forms and arrays as loaded. `saturate_overlong_bbox_numerals` keeps the
+// reference rule — loaded objects are never touched — and tests that need
+// the reference's unloaded view construct `DocumentView` directly.
+
+/// Bytes read from one unloaded object at most — its dictionary opens it,
+/// its stream data may run on for megabytes — and bytes examined in all,
+/// across unloaded objects (whose spans end at the next object, so they do
+/// not overlap) and object streams decoded: the scan repairs a handful of
+/// boxes, it is not a second parser.
+pub const OV_MAX_OBJECT_SPAN: u64 = 64 * 1024
+pub const OV_MAX_BYTES_EXAMINED: u64 = 16 * 1024 * 1024
+
+/// Decompressed object-stream bytes examined per container, matching the
+/// reference's `MAX_STREAM_DECOMPRESSED_BYTES`.
+priv const OV_MAX_STREAM_DECOMPRESSED_BYTES: u64 = 8 * 1024 * 1024
+
+/// Where an unloaded form keeps its `/BBox`.
+@derive(Copy)
+pub enum BBoxValue {
+    /// The array is inline: its body, as a range into the object span.
+    Inline { start: u64, end: u64 },
+    /// The array is an indirect object with this number.
+    Reference { obj_num: u32 },
+}
+
+/// A snapshot of what a loaded `PdfDoc` holds, for the byte-level repairs
+/// that need the loaded object set and the cross-reference table.
+pub struct DocumentView {
+    /// Object numbers that loaded, sorted ascending.
+    pub loaded: Vec<u32>,
+    /// Loaded object numbers whose raw object is the name `/Form`, sorted
+    /// ascending.
+    pub form_names: Vec<u32>,
+    /// In-use and compressed cross-reference entries, sorted by object
+    /// number.
+    pub entries: Vec<XrefObjectEntry>,
+    /// Array object numbers named as `/BBox` by loaded Form XObjects but
+    /// missing from the document, sorted and deduplicated.
+    pub referenced_bboxes: Vec<u32>,
+}
+
+/// One array object recovered from an object stream's decoded bytes.
+pub struct RecoveredObject {
+    pub obj_num: u32,
+    /// The repaired member's bytes in the object stream's decoded content,
+    /// trimmed of trailing white space.
+    pub body: Vec<u8>,
+}
+
+/// Result of `recover_referenced_bboxes_in_object_streams`.
+pub struct ObjectStreamRecovery {
+    /// Count of overlong numerals rewritten in decoded object-stream bytes.
+    pub rewritten: u64,
+    /// Recovered array objects, sorted by object number (the last container
+    /// wins for duplicates).
+    pub recovered: Vec<RecoveredObject>,
+}
+
+// ---------------------------------------------------------------------------
+// Small sorted-vector and byte helpers
+// ---------------------------------------------------------------------------
+
+priv fn ov_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0C
+}
+
+priv fn ov_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn ov_count_digits(buf: [u8], from: u64, to: u64) -> u64 {
+    let p = from
+    while p < to && p < buf.len() && ov_is_digit(buf[p]) { p += 1 }
+    p - from
+}
+
+priv fn ov_count_ws(buf: [u8], from: u64, to: u64) -> u64 {
+    let p = from
+    while p < to && p < buf.len() && ov_is_ws(buf[p]) { p += 1 }
+    p - from
+}
+
+priv fn ov_starts_with_at(buf: [u8], pos: u64, needle: [u8]) -> bool {
+    if pos > buf.len() || needle.len() > buf.len() - pos { return false }
+    std.bytes.eq(buf[pos..(pos + needle.len())], needle)
+}
+
+priv fn ov_contains_u32(sorted: [u32], num: u32) -> bool {
+    let lo: u64 = 0
+    let hi = sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let v = sorted[mid]
+        if v == num { return true }
+        if v < num { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+priv fn ov_find_entry(entries: [XrefObjectEntry], num: u32) -> Option<XrefObjectEntry> {
+    let lo: u64 = 0
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let e = entries[mid]
+        if e.obj_num == num { return .Some(e) }
+        if e.obj_num < num { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+/// Whether `token` (optional sign plus digits) parses as an `i64` under the
+/// same rules as Rust's `str::parse::<i64>()`.
+priv fn ov_i64_fits(token: [u8]) -> bool {
+    if token.len() == 0 { return false }
+    let pos: u64 = 0
+    let neg = false
+    if token[0] == '-' {
+        neg = true
+        pos = 1
+    } else if token[0] == '+' {
+        pos = 1
+    }
+    if pos >= token.len() { return false }
+    let limit: u64 = if neg { 9_223_372_036_854_775_808u64 } else { 9_223_372_036_854_775_807u64 }
+    let acc: u64 = 0
+    while pos < token.len() {
+        let b = token[pos]
+        if !ov_is_digit(b) { return false }
+        let d = (b - '0').to_u64()
+        if acc > (limit - d) / 10u64 { return false }
+        acc = acc * 10u64 + d
+        pos += 1
+    }
+    true
+}
+
+/// Parse a decimal `u32` token the way Rust's `str::parse::<u32>()` does
+/// (optional leading `+`, digits only, no overflow).
+priv fn ov_parse_u32_token(tok: str) -> Option<u32> {
+    if tok.len() == 0 { return .None }
+    let pos: u64 = 0
+    if tok.byte(0) == '+' { pos = 1 }
+    if pos >= tok.len() { return .None }
+    let acc: u64 = 0
+    while pos < tok.len() {
+        let b = tok.byte(pos)
+        if !ov_is_digit(b) { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > 4_294_967_295u64 { return .None }
+        pos += 1
+    }
+    .Some(acc.to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// DocumentView
+// ---------------------------------------------------------------------------
+
+/// Whether a `/Subtype` reference to `obj_num` names a Form XObject: the
+/// loaded object is the name `/Form`, or the document lacks the object — a
+/// name the loader could not read says nothing against the form, and only a
+/// form carries a `/Subtype` beside a `/BBox`. A name that loaded and is
+/// not `/Form` decides against it.
+pub fn subtype_is_form(view: DocumentView, obj_num: u32) -> bool {
+    if ov_contains_u32(view.form_names, obj_num) {
+        true
+    } else if ov_contains_u32(view.loaded, obj_num) {
+        false
+    } else {
+        true
+    }
+}
+
+priv fn ov_loaded_is_form(mut d: PdfDoc, dict: pdf.ObjId, loaded: [u32], form_names: [u32]) -> bool {
+    let .Some(sid) = dict_get(mut d, dict, "Subtype") else { return false }
+    match pdf.arena_get(d.doc.arena, sid) {
+        .Name(sp) => {
+            pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp) == "Form"
+        },
+        .Ref { num, .. } => {
+            if ov_contains_u32(form_names, num) {
+                true
+            } else if ov_contains_u32(loaded, num) {
+                false
+            } else {
+                true
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Snapshot the loaded object set, the names `/Form`, the cross-reference
+/// entries, and the `/BBox` array objects loaded forms refer to but the
+/// document lacks.
+pub fn document_view_from_pdf(mut d: PdfDoc) -> DocumentView {
+    let entries = collect_xref_entries(d.data)
+    let loaded: Vec<u32> = []
+    let form_names: Vec<u32> = []
+    let stream_dicts: Vec<(u32, pdf.ObjId)> = []
+    for i in 0..entries.len() {
+        let num = entries[i].obj_num
+        let res: Result<pdf.ObjId, pdf.Error> = try { .Ok(pdf.get_obj(d.data, mut d.doc, num)?) } catch { e => .Err(e) }
+        let .Ok(id) = res else { continue }
+        loaded.push(num)
+        match pdf.arena_get(d.doc.arena, id) {
+            .Name(sp) => {
+                if pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp) == "Form" {
+                    form_names.push(num)
+                }
+            },
+            .Stream { dict, .. } => stream_dicts.push((num, dict)),
+            _ => {},
+        }
+    }
+    let referenced: Vec<u32> = []
+    for i in 0..stream_dicts.len() {
+        let (num, dict) = stream_dicts[i]
+        if !ov_loaded_is_form(mut d, dict, loaded, form_names) { continue }
+        let .Some(bid) = dict_get(mut d, dict, "BBox") else { continue }
+        if pdf.arena_get(d.doc.arena, bid) is .Ref { num: bnum, .. } {
+            if !ov_contains_u32(loaded, bnum) { referenced.push(bnum) }
+        }
+    }
+    referenced.sort()
+    referenced.dedup()
+    DocumentView {
+        loaded,
+        form_names,
+        entries,
+        referenced_bboxes: referenced,
+    }
+}
+
+/// The numbers of the array objects that loaded Form XObjects name as
+/// their `/BBox` (`/BBox n 0 R`) but the document lacks, each once.
+pub fn boxes_referenced_by_loaded_forms(mut d: PdfDoc) -> Vec<u32> {
+    let view = document_view_from_pdf(mut d)
+    view.referenced_bboxes
+}
+
+// ---------------------------------------------------------------------------
+// Byte-level scanners
+// ---------------------------------------------------------------------------
+
+/// The integer numerals in `array` (an array body taken from the masked
+/// bytes, so a comment's digits never count) that do not fit an `i64`, as
+/// `(start, length, negative)` — the same test the parser applies, so a
+/// numeral it would have read is left alone. A numeral is a token of its
+/// own: digits inside a name or run on by other regular characters are not
+/// one, nor is the object number of an indirect reference `n g R`.
+pub fn overlong_numerals(array: [u8]) -> Vec<(u64, u64, bool)> {
+    let found: Vec<(u64, u64, bool)> = []
+    let at: u64 = 0
+    while at < array.len() {
+        let b = array[at]
+        let opens_token = at == 0 || !is_pdf_regular(array[at - 1])
+        if opens_token && (b == '+' || b == '-' || ov_is_digit(b)) {
+            let token_start = at
+            let negative = b == '-'
+            if b == '+' || b == '-' { at += 1 }
+            let digits = ov_count_digits(array, at, array.len())
+            at += digits
+            let real = false
+            if at < array.len() && array[at] == '.' {
+                real = true
+                at += 1
+                at += ov_count_digits(array, at, array.len())
+            }
+            let token_len = at - token_start
+            let closes_token = !(at < array.len() && is_pdf_regular(array[at]))
+            if reference_end(array, at) is .Some(end) {
+                // `n g R`: an object number, not a coordinate.
+                at = end
+                continue
+            }
+            if !real && closes_token && digits > 0 && !ov_i64_fits(array[token_start..at]) {
+                found.push((token_start, token_len, negative))
+            }
+        } else {
+            at += 1
+        }
+    }
+    found
+}
+
+/// When the bytes of `array` from `after_number` on read ` g R` — the rest
+/// of an indirect reference whose object number just ended — the position
+/// past the `R`.
+pub fn reference_end(array: [u8], after_number: u64) -> Option<u64> {
+    if after_number > array.len() { return .None }
+    let pos = after_number
+    let space = ov_count_ws(array, pos, array.len())
+    if space == 0 { return .None }
+    pos += space
+    let generation = ov_count_digits(array, pos, array.len())
+    if generation == 0 { return .None }
+    pos += generation
+    pos += ov_count_ws(array, pos, array.len())
+    if pos < array.len() && array[pos] == 'R'
+        && !(pos + 1 < array.len() && is_pdf_regular(array[pos + 1]))
+    {
+        .Some(pos + 1)
+    } else {
+        .None
+    }
+}
+
+/// Whether the masked dictionary body `masked[ds..de]` names a Form
+/// XObject: a `/Subtype` key whose value is the name `/Form`, or a
+/// reference that resolves to it — or to nothing the document holds
+/// (`subtype_is_form`).
+pub fn names_form(masked: [u8], ds: u64, de: u64, view: DocumentView) -> bool {
+    if ds > de || de > masked.len() { return false }
+    let pos = ds
+    while pos < de {
+        let .Some(rel) = find_dict_key_in_body(masked[pos..de], b"/Subtype") else { return false }
+        let after = pos + rel + 8
+        if after > de { return false }
+        let value = after + ov_count_ws(masked, after, de)
+        if value + 5 <= de && ov_starts_with_at(masked, value, b"/Form")
+            && !(value + 5 < masked.len() && is_pdf_regular(masked[value + 5]))
+        {
+            return true
+        }
+        if pdf_reference_at(masked, value, de) is .Some((num, _gen)) {
+            if subtype_is_form(view, num) { return true }
+        }
+        pos = after
+    }
+    false
+}
+
+/// The `/BBox` value of a masked dictionary body `masked[ds..de]`: the
+/// inline array's body, or the number of the object it refers to.
+pub fn bbox_value(masked: [u8], ds: u64, de: u64) -> Option<BBoxValue> {
+    if ds > de || de > masked.len() { return .None }
+    let .Some(rel) = find_dict_key_in_body(masked[ds..de], b"/BBox") else { return .None }
+    let after = ds + rel + 5
+    if after > de { return .None }
+    let value = after + ov_count_ws(masked, after, de)
+    if value < masked.len() && masked[value] == '[' {
+        let .Some(array) = pdf_array_body(masked, value) else { return .None }
+        if array.1 <= de {
+            return .Some(.Inline { start: array.0, end: array.1 })
+        }
+        return .None
+    }
+    let .Some((num, _gen)) = pdf_reference_at(masked, value, de) else { return .None }
+    .Some(.Reference { obj_num: num })
+}
+
+/// The numeral of `len` bytes at `at` in `bytes` replaced by the extent a
+/// zero-area box is widened to, with its sign, padded with spaces to the
+/// same length so that no offset moves.
+priv fn ov_saturate(mut bytes: Vec<u8>, at: u64, len: u64, negative: bool) {
+    if at > bytes.len() || len > bytes.len() - at { return }
+    let rep: Vec<u8> = []
+    if negative { rep.push('-') }
+    let text = "$UNCLIPPED_FORM_BBOX_EXTENT"
+    for i in 0..text.len() { rep.push(text.byte(i)) }
+    let copy_len = std.num.min<u64>(rep.len(), len)
+    for k in 0..copy_len { bytes[at + k] = rep[k] }
+    for k in copy_len..len { bytes[at + k] = ' ' }
+}
+
+priv fn ov_span_of(buffer: [u8], offsets: [u64], start: u64) -> Option<(u64, u64)> {
+    if start >= buffer.len() { return .None }
+    // First offset strictly greater than start.
+    let lo: u64 = 0
+    let hi = offsets.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if offsets[mid] <= start { lo = mid + 1 } else { hi = mid }
+    }
+    let next = if lo < offsets.len() { offsets[lo] } else { buffer.len() }
+    let end = std.num.min<u64>(std.num.min<u64>(next, buffer.len()), start.saturating_add(OV_MAX_OBJECT_SPAN))
+    if end <= start { return .None }
+    .Some((start, end))
+}
+
+priv fn ov_object_at(buffer: [u8], span: (u64, u64), id: u32) -> Option<(Vec<u8>, u64)> {
+    let slice = buffer[span.0..span.1]
+    let .Some(header_len) = object_header_len(slice, id) else { return .None }
+    let masked = mask_pdf_noise(slice)
+    .Some((masked, header_len))
+}
+
+// ---------------------------------------------------------------------------
+// Byte-level saturation
+// ---------------------------------------------------------------------------
+
+/// The bytes rewritten so that the `/BBox` numerals of unloaded Form
+/// XObjects fit an `i64`, with the count of numerals rewritten, or `None`
+/// when no such numeral was found. `view` describes the document loaded
+/// from `buffer`; the offsets of its cross-reference table are read against
+/// `buffer`.
+pub fn saturate_overlong_bbox_numerals(buffer: [u8], view: DocumentView) -> Option<(Vec<u8>, u64)> {
+    let offsets: Vec<u64> = []
+    for i in 0..view.entries.len() {
+        let e = view.entries[i]
+        if e.compressed_container is .None { offsets.push(e.offset) }
+    }
+    offsets.sort()
+    offsets.dedup()
+    let out: Vec<u8> = []
+    let has_out = false
+    let rewritten: u64 = 0
+    let examined: u64 = 0
+    let referenced: Vec<u32> = []
+    for i in 0..view.referenced_bboxes.len() { referenced.push(view.referenced_bboxes[i]) }
+
+    // The forms first: their inline boxes are repaired here, their
+    // referenced boxes remembered. A form that parsed (its dictionary holds
+    // only `/BBox n 0 R`) may still point at an array object that did not.
+    for i in 0..view.entries.len() {
+        let entry = view.entries[i]
+        if entry.compressed_container is .Some(_) { continue }
+        if ov_contains_u32(view.loaded, entry.obj_num) { continue }
+        let .Some(span) = ov_span_of(buffer, offsets, entry.offset) else { continue }
+        examined += span.1 - span.0
+        if examined > OV_MAX_BYTES_EXAMINED { break }
+        let start = span.0
+        let .Some((masked, header_len)) = ov_object_at(buffer, span, entry.obj_num) else { continue }
+        let .Some((ds, de)) = pdf_dictionary_body(masked, header_len) else { continue }
+        if !names_form(masked, ds, de, view) { continue }
+        match bbox_value(masked, ds, de) {
+            .Some(.Inline { start: a_start, end: a_end }) => {
+                let nums = overlong_numerals(masked[a_start..a_end])
+                for ni in 0..nums.len() {
+                    let (ts, tl, neg) = nums[ni]
+                    if !has_out {
+                        out = buffer.to_vec()
+                        has_out = true
+                    }
+                    ov_saturate(mut out, start + a_start + ts, tl, neg)
+                    rewritten += 1
+                }
+            },
+            .Some(.Reference { obj_num }) => referenced.push(obj_num),
+            .None => {},
+        }
+    }
+
+    // Then the array objects those forms refer to, each once.
+    referenced.sort()
+    referenced.dedup()
+    for ri in 0..referenced.len() {
+        let number = referenced[ri]
+        if ov_contains_u32(view.loaded, number) { continue }
+        let .Some(entry) = ov_find_entry(view.entries, number) else { continue }
+        if entry.compressed_container is .Some(_) { continue }
+        let .Some(span) = ov_span_of(buffer, offsets, entry.offset) else { continue }
+        examined += span.1 - span.0
+        if examined > OV_MAX_BYTES_EXAMINED { break }
+        let start = span.0
+        let .Some((masked, header_len)) = ov_object_at(buffer, span, number) else { continue }
+        let .Some((a_start, a_end)) = pdf_array_body(masked, header_len) else { continue }
+        let nums = overlong_numerals(masked[a_start..a_end])
+        for ni in 0..nums.len() {
+            let (ts, tl, neg) = nums[ni]
+            if !has_out {
+                out = buffer.to_vec()
+                has_out = true
+            }
+            ov_saturate(mut out, start + a_start + ts, tl, neg)
+            rewritten += 1
+        }
+    }
+    if has_out { .Some((out, rewritten)) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Object-stream recovery
+// ---------------------------------------------------------------------------
+
+/// The members of an object stream whose decoded bytes are `content` and
+/// whose `/First` is `first`: each object number with the range of
+/// `content` holding it (from its offset to the next member's, at most
+/// `OV_MAX_OBJECT_SPAN` bytes).
+pub fn object_stream_members_with_first(first: u64, content: [u8]) -> Option<Map<u32, (u64, u64)>> {
+    if first > content.len() { return .None }
+    let header = content[0..first]
+    let header_str = std.text.from_utf8_slice(header) catch { std.Malformed { .. } => return .None }
+    // Every distinct object occupies at least one byte after `first`, so a
+    // well-formed header cannot list more members than the body has bytes.
+    let max_members = content.len() - first
+    let ids: Vec<u32> = []
+    let starts: Vec<u64> = []
+    let pair_count: u64 = 0
+    let tokens = std.text.split_whitespace(header_str)
+    let ti: u64 = 0
+    while ti < tokens.len() {
+        let id_tok = tokens[ti]
+        ti += 1
+        let .Some(id) = ov_parse_u32_token(id_tok) else { return .None }
+        if ti >= tokens.len() { break }
+        let offset_tok = tokens[ti]
+        ti += 1
+        let .Some(offset) = ov_parse_u32_token(offset_tok) else { return .None }
+        pair_count += 1
+        if pair_count > max_members { return .None }
+        let start = first + offset.to_u64()
+        if start < content.len() {
+            ids.push(id)
+            starts.push(start)
+        }
+    }
+    let n = ids.len()
+    let pairs: Vec<(u64, u64)> = []
+    for i in 0..n { pairs.push((starts[i], i)) }
+    pairs.sort_by { a, b =>
+        if a.0 < b.0 { .Less }
+        else if a.0 > b.0 { .Greater }
+        else if a.1 < b.1 { .Less }
+        else if a.1 > b.1 { .Greater }
+        else { .Equal }
+    }
+    let ends: Vec<u64> = []
+    for i in 0..n { ends.push(0) }
+    let next_start = content.len()
+    let prev_start = content.len()
+    for ri in 0..n {
+        let idx = pairs[n - 1 - ri].1
+        let start = starts[idx]
+        if start < prev_start {
+            next_start = prev_start
+            prev_start = start
+        }
+        let cap = start.saturating_add(OV_MAX_OBJECT_SPAN)
+        ends[idx] = std.num.min<u64>(next_start, cap)
+    }
+    let out: Map<u32, (u64, u64)> = Map.new()
+    for i in 0..n {
+        out.insert(ids[i], (starts[i], ends[i]))
+    }
+    .Some(out)
+}
+
+/// The members of an object stream whose dictionary is `dict_id` and whose
+/// decoded bytes are `content`.
+pub fn object_stream_members(mut d: PdfDoc, dict_id: pdf.ObjId, content: [u8]) -> Option<Map<u32, (u64, u64)>> {
+    let .Some(first) = ov_dict_first(mut d, dict_id) else { return .None }
+    object_stream_members_with_first(first, content)
+}
+
+priv fn ov_dict_first(mut d: PdfDoc, dict_id: pdf.ObjId) -> Option<u64> {
+    let .Some(fid) = dict_get(mut d, dict_id, "First") else { return .None }
+    match pdf.arena_get(d.doc.arena, fid) {
+        .Int(n) => if n >= 0 { .Some(n.to_u64()) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn ov_dict_has_type(mut d: PdfDoc, dict_id: pdf.ObjId, type_name: str) -> bool {
+    let .Some(tid) = dict_get(mut d, dict_id, "Type") else { return false }
+    match pdf.arena_get(d.doc.arena, tid) {
+        .Name(sp) => {
+            pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp) == type_name
+        },
+        _ => false,
+    }
+}
+
+priv fn ov_trim_end_ws(bytes: [u8]) -> Vec<u8> {
+    let end = bytes.len()
+    while end > 0 && ov_is_ws(bytes[end - 1]) { end -= 1 }
+    let out: Vec<u8> = Vec.with_capacity(end)
+    for i in 0..end { out.push(bytes[i]) }
+    out
+}
+
+/// The `/BBox` arrays that loaded forms refer to but the document lacks,
+/// looked for in its object streams: each is repaired in the object
+/// stream's decoded bytes as an inline box is in the file, the repaired
+/// member is validated with `pdf.parse_value`, and the members that now
+/// parse are returned. The file's bytes keep the compressed original, and
+/// the `pdf` package arena has no public object replacement, so `d` is not
+/// mutated; the caller integrates `recovered` (for example by appending the
+/// bodies as objects and an incremental xref section). Returns the count of
+/// numerals rewritten.
+pub fn recover_referenced_bboxes_in_object_streams(mut d: PdfDoc) -> ObjectStreamRecovery {
+    let view = document_view_from_pdf(mut d)
+    recover_referenced_bboxes_in_object_streams_for_view(mut d, view)
+}
+
+/// Like `recover_referenced_bboxes_in_object_streams`, with the document
+/// view supplied by the caller (used to model a loader that dropped an
+/// object Blood's lexer reads as `.Real`).
+pub fn recover_referenced_bboxes_in_object_streams_for_view(mut d: PdfDoc, view: DocumentView) -> ObjectStreamRecovery {
+    let missing: Vec<u32> = []
+    for i in 0..view.referenced_bboxes.len() { missing.push(view.referenced_bboxes[i]) }
+    missing.sort()
+    missing.dedup()
+    if missing.len() == 0 {
+        return ObjectStreamRecovery { rewritten: 0, recovered: [] }
+    }
+    // The object streams that may hold them: those the cross-reference
+    // table names, else every object stream that loaded.
+    let containers: Vec<u32> = []
+    for i in 0..missing.len() {
+        if ov_find_entry(view.entries, missing[i]) is .Some(e) {
+            if e.compressed_container is .Some(c) { containers.push(c) }
+        }
+    }
+    if containers.len() == 0 {
+        for i in 0..view.loaded.len() {
+            let num = view.loaded[i]
+            let res: Result<pdf.ObjId, pdf.Error> = try { .Ok(pdf.get_obj(d.data, mut d.doc, num)?) } catch { e => .Err(e) }
+            let .Ok(id) = res else { continue }
+            if pdf.arena_get(d.doc.arena, id) is .Stream { dict, .. } {
+                if ov_dict_has_type(mut d, dict, "ObjStm") { containers.push(num) }
+            }
+        }
+    }
+    containers.sort()
+    containers.dedup()
+    let rewritten: u64 = 0
+    let recovered_map: Map<u32, Vec<u8>> = Map.new()
+    let examined: u64 = 0
+    for ci in 0..containers.len() {
+        let container = containers[ci]
+        let res: Result<pdf.ObjId, pdf.Error> = try { .Ok(pdf.get_obj(d.data, mut d.doc, container)?) } catch { e => .Err(e) }
+        let .Ok(cid) = res else { continue }
+        let .Stream { dict, data_src, data_start, data_len } = pdf.arena_get(d.doc.arena, cid) else { continue }
+        if !(data_src is .Main) { continue }
+        if data_start > d.data.len() || data_len > d.data.len() - data_start { continue }
+        let raw = d.data[data_start..(data_start + data_len)]
+        let content_res = decode_stream_dict(mut d, dict, raw, OV_MAX_STREAM_DECOMPRESSED_BYTES)
+        let .Ok(content) = content_res else { continue }
+        examined += content.len()
+        if examined > OV_MAX_BYTES_EXAMINED { break }
+        let .Some(first) = ov_dict_first(mut d, dict) else { continue }
+        let .Some(members) = object_stream_members_with_first(first, content) else { continue }
+        let repaired = content.clone()
+        let count: u64 = 0
+        for mi in 0..missing.len() {
+            let number = missing[mi]
+            let .Some(span) = members.lookup(number) else { continue }
+            let masked = mask_pdf_noise(content[span.0..span.1])
+            let .Some(array) = pdf_array_body(masked, 0) else { continue }
+            let nums = overlong_numerals(masked[array.0..array.1])
+            for ni in 0..nums.len() {
+                let (ts, tl, neg) = nums[ni]
+                ov_saturate(mut repaired, span.0 + array.0 + ts, tl, neg)
+                count += 1
+            }
+        }
+        if count == 0 { continue }
+        // The decoded bytes stand in for the stream's own, so its filters
+        // must not be applied to them again. Validate every member parses
+        // as a PDF value, as the reference's ObjectStream::new does.
+        let valid = true
+        let keys = members.keys_view()
+        for ki in 0..keys.len() {
+            let .Some(span) = members.lookup(keys[ki]) else { valid = false; break }
+            let lex = pdf.Lexer.new(span.0, span.1)
+            let arena = pdf.ObjArena.new()
+            let pres: Result<pdf.ObjId, pdf.Error> = try {
+                .Ok(pdf.parse_value(d.data, repaired.view_of(), .ObjStm, mut lex, mut arena, 0)?)
+            } catch { e => .Err(e) }
+            if pres.is_err() {
+                valid = false
+                break
+            }
+        }
+        if !valid { continue }
+        for mi in 0..missing.len() {
+            let number = missing[mi]
+            let .Some(span) = members.lookup(number) else { continue }
+            let body = ov_trim_end_ws(repaired[span.0..span.1])
+            recovered_map.insert(number, body)
+        }
+        rewritten += count
+    }
+    let keys = recovered_map.keys_view()
+    let sorted: Vec<u32> = []
+    for i in 0..keys.len() { sorted.push(keys[i]) }
+    sorted.sort()
+    let recovered: Vec<RecoveredObject> = []
+    for i in 0..sorted.len() {
+        if recovered_map.lookup(sorted[i]) is .Some(body) {
+            recovered.push(RecoveredObject { obj_num: sorted[i], body })
+        }
+    }
+    ObjectStreamRecovery { rewritten, recovered }
+}
