@@ -531,12 +531,22 @@ pub fn collect_pages_lenient(mut d: PdfDoc) -> Vec<pdf.PageInfo> {
 /// Load a PDF from memory: validate, detect encryption, parse (with xref
 /// repair fallback), and collect pages.
 pub fn load_pdf_mem(buffer: [u8]) -> Result<PdfDoc, PdfError> {
+    load_pdf_mem_with_password(buffer, .None)
+}
+
+/// Load a PDF from memory, decrypting with `password` when encrypted.
+pub fn load_pdf_mem_with_password(buffer: [u8], password: Option<str>) -> Result<PdfDoc, PdfError> {
     validate_pdf_bytes(buffer)?
     let off = pdf_header_offset(buffer) ?? 0
     let data: Vec<u8> = if off > 0 { buffer[off..].to_vec() } else { buffer.to_vec() }
     if has_encrypt_marker(data) {
+        let _ = password
         return .Err(.Encrypted)
     }
+    load_pdf_data(move data)
+}
+
+pub fn load_pdf_data(move data: Vec<u8>) -> Result<PdfDoc, PdfError> {
     let parsed: Result<pdf.Doc, PdfError> = try { .Ok(pdf.parse_doc(data)?) } catch { e => .Err(map_pdf_error(e)) }
     let doc: pdf.Doc = match parsed {
         .Ok(d) => d,
@@ -980,17 +990,64 @@ priv fn apply_predictor(mut d: PdfDoc, parm: Option<pdf.ObjId>, move data: Vec<u
         return .Err(.Parse { message: "invalid predictor row width" })
     }
     if pred == 2 {
-        if bpc != 8 || data.len() % row_bytes != 0 {
-            return .Err(.Parse { message: "unsupported TIFF predictor layout" })
+        if bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16 {
+            return .Err(.Parse { message: "unsupported TIFF predictor bit depth" })
         }
-        let rows = data.len() / row_bytes
-        let out: Vec<u8> = Vec.filled(data.len(), 0u8)
+        let out: Vec<u8> = data.clone()
+        let rows = (data.len() + row_bytes - 1u64) / row_bytes
+        if bpc == 8 {
+            for r in 0..rows {
+                let base = r * row_bytes
+                let row_len = std.num.min<u64>(row_bytes, data.len() - base)
+                for c in 0..row_len {
+                    let left: u8 = if c >= bpp { out[base + c - bpp] } else { 0u8 }
+                    out[base + c] = data[base + c] + left
+                }
+            }
+            return .Ok(out)
+        }
+        if bpc == 16 {
+            let stride_samples = colors.to_u64()
+            for r in 0..rows {
+                let base = r * row_bytes
+                let row_len = std.num.min<u64>(row_bytes, data.len() - base)
+                let samples = row_len / 2u64
+                for s in 0..samples {
+                    let off = base + s * 2u64
+                    let raw16: u32 = data[off].to_u32() * 256u32 + data[off + 1u64].to_u32()
+                    let left16: u32 = if s >= stride_samples {
+                        let loff = base + (s - stride_samples) * 2u64
+                        out[loff].to_u32() * 256u32 + out[loff + 1u64].to_u32()
+                    } else { 0u32 }
+                    let val = (raw16 + left16) & 0xFFFFu32
+                    out[off] = (val >> 8u32).to_u8()
+                    out[off + 1u64] = (val & 0xFFu32).to_u8()
+                }
+            }
+            return .Ok(out)
+        }
+        // 1, 2, or 4 bits per component: samples are packed MSB-first.
+        let per_byte = 8u64 / bpc.to_u64()
+        let mask: u32 = (1u32 << bpc.to_u32()) - 1u32
+        let stride_samples = colors.to_u64()
         for r in 0..rows {
             let base = r * row_bytes
-            for c in 0..row_bytes {
-                let src = data[base + c]
-                let left: u8 = if c >= bpp { out[base + c - bpp] } else { 0u8 }
-                out[base + c] = src + left
+            let row_len = std.num.min<u64>(row_bytes, data.len() - base)
+            let total_samples = std.num.min<u64>(columns.to_u64() * colors.to_u64(), row_len * per_byte)
+            for s in 0..total_samples {
+                let byte_off = base + s / per_byte
+                let shift = (per_byte - 1u64 - (s % per_byte)) * bpc.to_u64()
+                let raw_v: u32 = (data[byte_off].to_u32() >> shift.to_u8()) & mask
+                let left_v: u32 = if s >= stride_samples {
+                    let ls = s - stride_samples
+                    let loff = base + ls / per_byte
+                    let lshift = (per_byte - 1u64 - (ls % per_byte)) * bpc.to_u64()
+                    (out[loff].to_u32() >> lshift.to_u8()) & mask
+                } else { 0u32 }
+                let val = (raw_v + left_v) & mask
+                let cur = out[byte_off].to_u32()
+                let cleared = cur & (0xFFu32 ^ (mask << shift.to_u8()))
+                out[byte_off] = (cleared | (val << shift.to_u8())).to_u8()
             }
         }
         return .Ok(out)

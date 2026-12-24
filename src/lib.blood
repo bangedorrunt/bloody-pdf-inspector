@@ -34,10 +34,21 @@ pub fn detect_pdf_mem(buffer: [u8]) -> Result<PdfProcessResult, PdfError> {
 }
 
 pub fn process_pdf_mem_with_options(buffer: [u8], options: PdfOptions) -> Result<PdfProcessResult, PdfError> {
-    let loaded: Result<PdfDoc, PdfError> = load_pdf_mem(buffer)
+    let loaded: Result<PdfDoc, PdfError> = load_pdf_mem_with_password(buffer, options.password)
     match loaded {
         .Err(e) => .Err(e),
         .Ok(doc) => process_document(mut doc, options),
+    }
+}
+
+/// Timed variant of [`process_pdf_mem_with_options`]: fills `processing_time_ms`.
+pub fn process_pdf_mem_with_options_timed(buffer: [u8], options: PdfOptions) -> Result<PdfProcessResult, PdfError> needs { std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let res = process_pdf_mem_with_options(buffer, options)
+    let elapsed = timer.elapsed_ms()
+    match res {
+        .Ok(r) => { r.processing_time_ms = elapsed; .Ok(r) },
+        .Err(e) => .Err(e),
     }
 }
 
@@ -116,24 +127,24 @@ priv fn read_file_bytes(path: str) -> Result<Vec<u8>, PdfError> needs { std.sys.
     }
 }
 
-pub fn process_pdf(path: str) -> Result<PdfProcessResult, PdfError> needs { std.sys.Fs } {
+pub fn process_pdf(path: str) -> Result<PdfProcessResult, PdfError> needs { std.sys.Fs, std.sys.Clock } {
     process_pdf_with_options(path, PdfOptions.new())
 }
 
-pub fn detect_pdf(path: str) -> Result<PdfProcessResult, PdfError> needs { std.sys.Fs } {
+pub fn detect_pdf(path: str) -> Result<PdfProcessResult, PdfError> needs { std.sys.Fs, std.sys.Clock } {
     process_pdf_with_options(path, PdfOptions.detect_only())
 }
 
-pub fn process_pdf_with_options(path: str, options: PdfOptions) -> Result<PdfProcessResult, PdfError> needs { std.sys.Fs } {
+pub fn process_pdf_with_options(path: str, options: PdfOptions) -> Result<PdfProcessResult, PdfError> needs { std.sys.Fs, std.sys.Clock } {
     let bytes = read_file_bytes(path)?
-    process_pdf_mem_with_options(bytes, options)
+    process_pdf_mem_with_options_timed(bytes, options)
 }
 
-pub fn process_pdf_with_config(path: str, config: DetectionConfig, markdown_options: MarkdownOptions) -> Result<PdfProcessResult, PdfError> needs { std.sys.Fs } {
+pub fn process_pdf_with_config(path: str, config: DetectionConfig, markdown_options: MarkdownOptions) -> Result<PdfProcessResult, PdfError> needs { std.sys.Fs, std.sys.Clock } {
     process_pdf_with_options(path, PdfOptions.new().detection(config.clone()).markdown(markdown_options))
 }
 
-pub fn process_pdf_with_config_pages(path: str, config: DetectionConfig, markdown_options: MarkdownOptions, page_filter: Option<Vec<u32>>) -> Result<PdfProcessResult, PdfError> needs { std.sys.Fs } {
+pub fn process_pdf_with_config_pages(path: str, config: DetectionConfig, markdown_options: MarkdownOptions, page_filter: Option<Vec<u32>>) -> Result<PdfProcessResult, PdfError> needs { std.sys.Fs, std.sys.Clock } {
     let opts = PdfOptions.new().detection(config.clone()).markdown(markdown_options)
     opts.page_filter = page_filter.clone()
     process_pdf_with_options(path, opts)
@@ -346,6 +357,96 @@ priv fn process_document(mut d: PdfDoc, options: PdfOptions) -> Result<PdfProces
 }
 
 // ---------------------------------------------------------------------------
+// Detection-only API (matches reference detector::detect_pdf_type*)
+// ---------------------------------------------------------------------------
+
+pub fn detect_pdf_type_mem_with_config(buffer: [u8], config: DetectionConfig) -> Result<PdfTypeResult, PdfError> {
+    let loaded: Result<PdfDoc, PdfError> = load_pdf_mem(buffer)
+    match loaded {
+        .Err(e) => .Err(e),
+        .Ok(doc) => .Ok(detect_from_document(mut doc, config)),
+    }
+}
+
+pub fn detect_pdf_type_mem(buffer: [u8]) -> Result<PdfTypeResult, PdfError> {
+    detect_pdf_type_mem_with_config(buffer, DetectionConfig.default())
+}
+
+pub fn detect_pdf_type_with_config(path: str, config: DetectionConfig) -> Result<PdfTypeResult, PdfError> needs { std.sys.Fs } {
+    let bytes = read_file_bytes(path)?
+    detect_pdf_type_mem_with_config(bytes, config)
+}
+
+pub fn detect_pdf_type(path: str) -> Result<PdfTypeResult, PdfError> needs { std.sys.Fs } {
+    detect_pdf_type_with_config(path, DetectionConfig.default())
+}
+
+/// Heuristic page-count hint for malformed PDFs: counts `/Type /Page` names
+/// (excluding `/Type /Pages`).
+pub fn estimate_page_count_from_bytes(buffer: [u8]) -> u32 {
+    let count: u32 = 0
+    let pos: u64 = 0
+    while pos + 5 <= buffer.len() {
+        if buffer[pos] == '/' && buffer[pos + 1] == 'T' && buffer[pos + 2] == 'y' && buffer[pos + 3] == 'p' && buffer[pos + 4] == 'e' {
+            let vp = pos + 5
+            while vp < buffer.len() && is_pdf_ws(buffer[vp]) { vp += 1 }
+            if vp < buffer.len() && buffer[vp] == '/' {
+                let ns = vp + 1
+                let ne = ns + 4
+                if ne <= buffer.len() && buffer[ns] == 'P' && buffer[ns + 1] == 'a' && buffer[ns + 2] == 'g' && buffer[ns + 3] == 'e' {
+                    if ne >= buffer.len() || is_pdf_ws(buffer[ne]) || is_pdf_delim(buffer[ne]) {
+                        count += 1
+                    }
+                }
+            }
+            pos += 5
+        } else {
+            pos += 1
+        }
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// Positioned text extraction API
+// ---------------------------------------------------------------------------
+
+pub fn extract_text_with_positions_mem_pages(buffer: [u8], page_filter: Option<Vec<u32>>) -> Result<Vec<TextItem>, PdfError> {
+    let loaded: Result<PdfDoc, PdfError> = load_pdf_mem(buffer)
+    match loaded {
+        .Err(e) => .Err(e),
+        .Ok(doc) => {
+            let ex = extract_document(mut doc, page_filter)
+            .Ok(ex.items)
+        },
+    }
+}
+
+pub fn extract_text_with_positions_mem(buffer: [u8]) -> Result<Vec<TextItem>, PdfError> {
+    extract_text_with_positions_mem_pages(buffer, .None)
+}
+
+pub fn extract_text_with_positions_pages_with_password(path: str, page_filter: Option<Vec<u32>>, password: Option<str>) -> Result<Vec<TextItem>, PdfError> needs { std.sys.Fs } {
+    let bytes = read_file_bytes(path)?
+    let loaded: Result<PdfDoc, PdfError> = load_pdf_mem_with_password(bytes, password)
+    match loaded {
+        .Err(e) => .Err(e),
+        .Ok(doc) => {
+            let ex = extract_document(mut doc, page_filter)
+            .Ok(ex.items)
+        },
+    }
+}
+
+pub fn extract_text_with_positions_pages(path: str, page_filter: Option<Vec<u32>>) -> Result<Vec<TextItem>, PdfError> needs { std.sys.Fs } {
+    extract_text_with_positions_pages_with_password(path, page_filter, .None)
+}
+
+pub fn extract_text_with_positions(path: str) -> Result<Vec<TextItem>, PdfError> needs { std.sys.Fs } {
+    extract_text_with_positions_pages_with_password(path, .None, .None)
+}
+
+// ---------------------------------------------------------------------------
 // Per-page markdown extraction
 // ---------------------------------------------------------------------------
 
@@ -371,19 +472,9 @@ pub fn extract_pages_markdown_mem(buffer: [u8], pages: Option<Vec<u32>>) -> Resu
             }
 
             let all_layout = compute_layout_complexity(all.items.clone(), all.rects.clone(), all.lines.clone())
-            let requested_pages: Vec<u32> = []
-            for ri in 0..requested.len() { requested_pages.push(requested[ri] + 1u32) }
-            let layout_tables: Vec<u32> = []
-            for i in 0..all_layout.pages_with_tables.len() {
-                let p = all_layout.pages_with_tables[i]
-                for k in 0..requested_pages.len() { if requested_pages[k] == p { layout_tables.push(p); break } }
-            }
-            let layout_columns: Vec<u32> = []
-            for i in 0..all_layout.pages_with_columns.len() {
-                let p = all_layout.pages_with_columns[i]
-                for k in 0..requested_pages.len() { if requested_pages[k] == p { layout_columns.push(p); break } }
-            }
-            let layout_complex = layout_tables.len() > 0u64 || layout_columns.len() > 0u64
+            let layout_tables = all_layout.pages_with_tables.clone()
+            let layout_columns = all_layout.pages_with_columns.clone()
+            let layout_complex = all_layout.is_complex
 
             let page_results: Vec<PageMarkdown> = []
             let pages_needing_ocr: Vec<u32> = []

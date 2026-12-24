@@ -730,17 +730,85 @@ pub fn read_document_info(mut d: PdfDoc) -> DocumentInfo {
     info
 }
 
+pub fn page_counts_as_text(a: PageAnalysis, config: DetectionConfig) -> bool {
+    let is_image_dominated = a.image_count > 10 && a.image_count > a.text_operator_count * 3
+    let effective_min_ops = if a.has_images || a.image_count > 0 { std.num.max<u32>(config.min_text_ops_per_page, 10) } else { config.min_text_ops_per_page }
+    a.text_operator_count >= effective_min_ops && !is_image_dominated && a.unique_text_chars >= 5
+        && !a.has_vector_text && !a.has_only_type3_fonts && !a.has_invisible_text_layer
+}
+
+pub fn page_counts_as_template(a: PageAnalysis) -> bool {
+    let alphanum_ok = a.unique_alphanum_chars < 10 && !(a.has_decodable_text_fonts && a.text_operator_count >= 10)
+    (a.has_template_image && a.image_count <= 1 && a.text_operator_count < 50 && alphanum_ok)
+        || a.has_invisible_text_layer
+}
+
+pub fn mixed_page_needs_ocr(a: PageAnalysis, config: DetectionConfig) -> bool {
+    let alphanum_low = a.unique_alphanum_chars < 10 && !(a.has_decodable_text_fonts && a.text_operator_count >= 10)
+    let looks_like_scan = a.image_count <= 1 && a.text_operator_count < 50 && alphanum_low
+    let sparse_text_over_scan = a.has_template_image && a.text_operator_count < std.num.max<u32>(config.min_text_ops_per_page, 10)
+    (a.has_template_image && looks_like_scan) || a.has_vector_text || a.has_invisible_text_layer
+        || sparse_text_over_scan || (a.text_operator_count < config.min_text_ops_per_page && a.has_images)
+}
+
+pub struct ClassificationCounts {
+    pub pages_sampled: u32
+    pub pages_with_text: u32
+    pub pages_with_images: u32
+    pub pages_with_template_images: u32
+    pub pages_with_vector_text: u32
+    pub total_text_ops: u32
+    pub newspaper_pages: u32
+}
+
+/// The single classification rule over sampled page counts.
+pub fn classify_counts(c: ClassificationCounts, config: DetectionConfig) -> (PdfType, f32, bool) {
+    let text_ratio: f32 = if c.pages_sampled > 0 { c.pages_with_text.to_f32() / c.pages_sampled.to_f32() } else { 0.0 }
+    let has_template_images = c.pages_with_template_images > 0
+    let template_ratio: f32 = if c.pages_sampled > 0 { c.pages_with_template_images.to_f32() / c.pages_sampled.to_f32() } else { 0.0 }
+    let ocr_recommended = false
+    let pdf_type = PdfType.TextBased
+    let confidence: f32 = 0.0
+    if has_template_images && c.pages_with_text > 0 {
+        ocr_recommended = true
+        pdf_type = .Mixed
+        confidence = 0.5 + (0.3 * (1.0 - template_ratio))
+    } else if text_ratio >= config.text_page_ratio_threshold {
+        ocr_recommended = false
+        pdf_type = .TextBased
+        confidence = text_ratio
+    } else if c.pages_with_text == 0 && (c.pages_with_images > 0 || c.pages_with_vector_text > 0) {
+        ocr_recommended = true
+        if c.total_text_ops == 0 && c.pages_with_vector_text == 0 {
+            pdf_type = .Scanned
+            confidence = 0.95
+        } else {
+            pdf_type = .ImageBased
+            confidence = 0.8
+        }
+    } else if c.pages_with_text > 0 && (c.pages_with_images > 0 || c.pages_with_vector_text > 0) {
+        ocr_recommended = true
+        pdf_type = .Mixed
+        confidence = 0.7
+    } else if c.total_text_ops == 0 {
+        ocr_recommended = true
+        pdf_type = .Scanned
+        confidence = 0.9
+    } else {
+        ocr_recommended = false
+        pdf_type = .TextBased
+        confidence = std.f32.max(text_ratio, 0.5)
+    }
+    if pdf_type is .TextBased && c.pages_sampled >= 3 {
+        if c.newspaper_pages.to_f32() / c.pages_sampled.to_f32() >= 0.5 { ocr_recommended = true }
+    }
+    (pdf_type, confidence, ocr_recommended)
+}
+
 pub fn count_text_pages(analyses: Vec<PageAnalysis>, config: DetectionConfig) -> u32 {
     let pages_with_text: u32 = 0
     for i in 0..analyses.len() {
-        let a = analyses[i]
-        let is_image_dominated = a.image_count > 10 && a.image_count > a.text_operator_count * 3
-        let effective_min_ops = if a.has_images || a.image_count > 0 { std.num.max<u32>(config.min_text_ops_per_page, 10) } else { config.min_text_ops_per_page }
-        if a.text_operator_count >= effective_min_ops && !is_image_dominated && a.unique_text_chars >= 5
-            && !a.has_vector_text && !a.has_only_type3_fonts && !a.has_invisible_text_layer
-        {
-            pages_with_text += 1
-        }
+        if page_counts_as_text(analyses[i], config) { pages_with_text += 1 }
     }
     pages_with_text
 }
@@ -755,86 +823,29 @@ pub fn classify_page_analyses(analyses: Vec<PageAnalysis>, config: DetectionConf
     let pages_with_template_images: u32 = 0
     let pages_with_vector_text: u32 = 0
     let total_text_ops: u32 = 0
+    let newspaper_pages: u32 = 0
     for i in 0..analyses.len() {
         let a = analyses[i]
-        let is_image_dominated = a.image_count > 10 && a.image_count > a.text_operator_count * 3
-        let effective_min_ops = if a.has_images || a.image_count > 0 { std.num.max<u32>(config.min_text_ops_per_page, 10) } else { config.min_text_ops_per_page }
-        if a.text_operator_count >= effective_min_ops && !is_image_dominated && a.unique_text_chars >= 5
-            && !a.has_vector_text && !a.has_only_type3_fonts && !a.has_invisible_text_layer
-        {
-            pages_with_text += 1
-        }
+        if page_counts_as_text(a, config) { pages_with_text += 1 }
         if a.has_images { pages_with_images += 1 }
-        let alphanum_ok = a.unique_alphanum_chars < 10 && !(a.has_decodable_text_fonts && a.text_operator_count >= 10)
-        if (a.has_template_image && a.image_count <= 1 && a.text_operator_count < 50 && alphanum_ok)
-            || a.has_invisible_text_layer
-        {
-            pages_with_template_images += 1
-        }
+        if page_counts_as_template(a) { pages_with_template_images += 1 }
         if a.has_vector_text { pages_with_vector_text += 1 }
         total_text_ops += a.text_operator_count
+        let ratio = if a.text_operator_count > 0 { a.font_change_count.to_f32() / a.text_operator_count.to_f32() } else { 1.0 }
+        if a.text_operator_count >= 1500 && a.font_change_count >= 50 && ratio < 0.15 { newspaper_pages += 1 }
     }
-    let text_ratio: f32 = if pages_sampled > 0 { pages_with_text.to_f32() / pages_sampled.to_f32() } else { 0.0 }
-    let has_template_images = pages_with_template_images > 0
-    let template_ratio: f32 = if pages_sampled > 0 { pages_with_template_images.to_f32() / pages_sampled.to_f32() } else { 0.0 }
-    let ocr_recommended = false
-    let pdf_type = PdfType.TextBased
-    let confidence: f32 = 0.0
-    if has_template_images && pages_with_text > 0 {
-        ocr_recommended = true
-        pdf_type = .Mixed
-        confidence = 0.5 + (0.3 * (1.0 - template_ratio))
-    } else if text_ratio >= config.text_page_ratio_threshold {
-        ocr_recommended = false
-        pdf_type = .TextBased
-        confidence = text_ratio
-    } else if pages_with_text == 0 && (pages_with_images > 0 || pages_with_vector_text > 0) {
-        ocr_recommended = true
-        if total_text_ops == 0 && pages_with_vector_text == 0 {
-            pdf_type = .Scanned
-            confidence = 0.95
-        } else {
-            pdf_type = .ImageBased
-            confidence = 0.8
-        }
-    } else if pages_with_text > 0 && (pages_with_images > 0 || pages_with_vector_text > 0) {
-        ocr_recommended = true
-        pdf_type = .Mixed
-        confidence = 0.7
-    } else if total_text_ops == 0 {
-        ocr_recommended = true
-        pdf_type = .Scanned
-        confidence = 0.9
-    } else {
-        ocr_recommended = false
-        pdf_type = .TextBased
-        confidence = std.f32.max(text_ratio, 0.5)
+    let counts = ClassificationCounts {
+        pages_sampled, pages_with_text, pages_with_images, pages_with_template_images,
+        pages_with_vector_text, total_text_ops, newspaper_pages,
     }
-    if pdf_type is .TextBased && pages_sampled >= 3 {
-        let newspaper_pages: u32 = 0
-        for i in 0..analyses.len() {
-            let a = analyses[i]
-            let ratio = if a.text_operator_count > 0 { a.font_change_count.to_f32() / a.text_operator_count.to_f32() } else { 1.0 }
-            if a.text_operator_count >= 1500 && a.font_change_count >= 50 && ratio < 0.15 { newspaper_pages += 1 }
-        }
-        if newspaper_pages.to_f32() / pages_sampled.to_f32() >= 0.5 { ocr_recommended = true }
-    }
+    let (pdf_type, confidence, ocr_recommended) = classify_counts(counts, config)
     let pages_needing_ocr: Vec<u32> = []
     match pdf_type {
         .TextBased => {},
         .Scanned | .ImageBased => { for i in 1..=total_pages { pages_needing_ocr.push(i) } },
         .Mixed => {
             for i in 0..analyses.len() {
-                let a = analyses[i]
-                let page_num = (i + 1).to_u32()
-                let alphanum_low = a.unique_alphanum_chars < 10 && !(a.has_decodable_text_fonts && a.text_operator_count >= 10)
-                let looks_like_scan = a.image_count <= 1 && a.text_operator_count < 50 && alphanum_low
-                let sparse_text_over_scan = a.has_template_image && a.text_operator_count < std.num.max<u32>(config.min_text_ops_per_page, 10)
-                if (a.has_template_image && looks_like_scan) || a.has_vector_text || a.has_invisible_text_layer
-                    || sparse_text_over_scan || (a.text_operator_count < config.min_text_ops_per_page && a.has_images)
-                {
-                    pages_needing_ocr.push(page_num)
-                }
+                if mixed_page_needs_ocr(analyses[i], config) { pages_needing_ocr.push((i + 1).to_u32()) }
             }
         },
     }
@@ -898,24 +909,14 @@ pub fn detect_from_document(mut d: PdfDoc, config: DetectionConfig) -> PdfTypeRe
         if page_num < 1 || page_num > total_pages { continue }
         let a = analyze_page(mut d, d.pages[(page_num - 1).to_u64()])
         pages_sampled += 1
-        let is_image_dominated = a.image_count > 10 && a.image_count > a.text_operator_count * 3
-        let effective_min_ops = if a.has_images || a.image_count > 0 { std.num.max<u32>(config.min_text_ops_per_page, 10) } else { config.min_text_ops_per_page }
-        if a.text_operator_count >= effective_min_ops && !is_image_dominated && a.unique_text_chars >= 5
-            && !a.has_vector_text && !a.has_only_type3_fonts && !a.has_invisible_text_layer
-        {
-            pages_with_text += 1
-        }
+        if page_counts_as_text(a, config) { pages_with_text += 1 }
         if a.has_images { pages_with_images += 1 }
-        let alphanum_ok = a.unique_alphanum_chars < 10 && !(a.has_decodable_text_fonts && a.text_operator_count >= 10)
-        if (a.has_template_image && a.image_count <= 1 && a.text_operator_count < 50 && alphanum_ok)
-            || a.has_invisible_text_layer
-        {
-            pages_with_template_images += 1
-        }
+        if page_counts_as_template(a) { pages_with_template_images += 1 }
         if a.has_vector_text { pages_with_vector_text += 1 }
         total_text_ops += a.text_operator_count
         cached_pages.push(page_num)
         cached_analysis.push(a)
+        let is_image_dominated = a.image_count > 10 && a.image_count > a.text_operator_count * 3
         if allow_early_exit && (a.text_operator_count < config.min_text_ops_per_page || is_image_dominated
             || a.unique_text_chars < 5 || a.has_invisible_text_layer) && (a.has_images || a.has_template_image)
         {
@@ -932,52 +933,17 @@ pub fn detect_from_document(mut d: PdfDoc, config: DetectionConfig) -> PdfTypeRe
             ocr_recommended: ocr_rec, pages_needing_ocr: pno, ocr_reasons_by_page: reasons,
         }
     }
-    let text_ratio: f32 = if pages_sampled > 0 { pages_with_text.to_f32() / pages_sampled.to_f32() } else { 0.0 }
-    let has_template_images = pages_with_template_images > 0
-    let template_ratio: f32 = if pages_sampled > 0 { pages_with_template_images.to_f32() / pages_sampled.to_f32() } else { 0.0 }
-    let ocr_recommended = false
-    let pdf_type = PdfType.TextBased
-    let confidence: f32 = 0.0
-    if has_template_images && pages_with_text > 0 {
-        ocr_recommended = true
-        pdf_type = .Mixed
-        confidence = 0.5 + (0.3 * (1.0 - template_ratio))
-    } else if text_ratio >= config.text_page_ratio_threshold {
-        ocr_recommended = false
-        pdf_type = .TextBased
-        confidence = text_ratio
-    } else if pages_with_text == 0 && (pages_with_images > 0 || pages_with_vector_text > 0) {
-        ocr_recommended = true
-        if total_text_ops == 0 && pages_with_vector_text == 0 {
-            pdf_type = .Scanned
-            confidence = 0.95
-        } else {
-            pdf_type = .ImageBased
-            confidence = 0.8
-        }
-    } else if pages_with_text > 0 && (pages_with_images > 0 || pages_with_vector_text > 0) {
-        ocr_recommended = true
-        pdf_type = .Mixed
-        confidence = 0.7
-    } else if total_text_ops == 0 {
-        ocr_recommended = true
-        pdf_type = .Scanned
-        confidence = 0.9
-    } else {
-        ocr_recommended = false
-        pdf_type = .TextBased
-        confidence = std.f32.max(text_ratio, 0.5)
+    let newspaper_pages: u32 = 0
+    for i in 0..cached_analysis.len() {
+        let a = cached_analysis[i]
+        let ratio = if a.text_operator_count > 0 { a.font_change_count.to_f32() / a.text_operator_count.to_f32() } else { 1.0 }
+        if a.text_operator_count >= 1500 && a.font_change_count >= 50 && ratio < 0.15 { newspaper_pages += 1 }
     }
-    // Newspaper layout detection.
-    if pdf_type is .TextBased && pages_sampled >= 3 {
-        let newspaper_pages: u32 = 0
-        for i in 0..cached_analysis.len() {
-            let a = cached_analysis[i]
-            let ratio = if a.text_operator_count > 0 { a.font_change_count.to_f32() / a.text_operator_count.to_f32() } else { 1.0 }
-            if a.text_operator_count >= 1500 && a.font_change_count >= 50 && ratio < 0.15 { newspaper_pages += 1 }
-        }
-        if newspaper_pages.to_f32() / pages_sampled.to_f32() >= 0.5 { ocr_recommended = true }
+    let counts = ClassificationCounts {
+        pages_sampled, pages_with_text, pages_with_images, pages_with_template_images,
+        pages_with_vector_text, total_text_ops, newspaper_pages,
     }
+    let (pdf_type, confidence, ocr_recommended) = classify_counts(counts, config)
     // Phase 2: pages needing OCR.
     let pages_needing_ocr: Vec<u32> = []
     match pdf_type {
@@ -986,14 +952,7 @@ pub fn detect_from_document(mut d: PdfDoc, config: DetectionConfig) -> PdfTypeRe
         .Mixed => {
             for page_num in 1..=total_pages {
                 let a = cached_analysis_for(mut d, cached_pages, cached_analysis, page_num)
-                let alphanum_low = a.unique_alphanum_chars < 10 && !(a.has_decodable_text_fonts && a.text_operator_count >= 10)
-                let looks_like_scan = a.image_count <= 1 && a.text_operator_count < 50 && alphanum_low
-                let sparse_text_over_scan = a.has_template_image && a.text_operator_count < std.num.max<u32>(config.min_text_ops_per_page, 10)
-                if (a.has_template_image && looks_like_scan) || a.has_vector_text || a.has_invisible_text_layer
-                    || sparse_text_over_scan || (a.text_operator_count < config.min_text_ops_per_page && a.has_images)
-                {
-                    pages_needing_ocr.push(page_num)
-                }
+                if mixed_page_needs_ocr(a, config) { pages_needing_ocr.push(page_num) }
             }
         },
     }
