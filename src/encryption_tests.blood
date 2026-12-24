@@ -1,0 +1,485 @@
+namespace pdf_inspector
+
+priv fn test_hex_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let hi: Option<u8> = .None
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' { continue }
+        let .Some(v) = hex_value(b) else { continue }
+        if hi is .Some(h) {
+            out.push(h * 16u8 + v.to_u8())
+            hi = .None
+        } else {
+            hi = .Some(v.to_u8())
+        }
+    }
+    if hi is .Some(h) { out.push(h * 16u8) }
+    out
+}
+
+priv fn test_hex_str(bytes: [u8]) -> str {
+    let out: str = ""
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let hi = b >> 4u8
+        let lo = b & 0x0Fu8
+        std.text.push_scalar(mut out, (if hi < 10u8 { 48u8 + hi } else { 87u8 + hi }).to_u32())
+        std.text.push_scalar(mut out, (if lo < 10u8 { 48u8 + lo } else { 87u8 + lo }).to_u32())
+    }
+    out
+}
+
+priv fn test_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+test "encryption crypto: RC4 known vectors" {
+    let c1 = rc4_apply(std.bytes.of_str("Key"), std.bytes.of_str("Plaintext"))
+    assert test_hex_str(c1) == "bbf316e8d940af0ad3"
+    let c2 = rc4_apply(std.bytes.of_str("Wiki"), std.bytes.of_str("pedia"))
+    assert test_hex_str(c2) == "1021bf0420"
+    let back = rc4_apply(std.bytes.of_str("Key"), c1)
+    assert test_bytes_eq(back, std.bytes.of_str("Plaintext"))
+}
+
+test "encryption crypto: AES-128 block FIPS-197 vector" {
+    let key = test_hex_bytes("000102030405060708090a0b0c0d0e0f")
+    let pt: [u8; 16] = [0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8]
+    let ct = aes_encrypt_block(key, pt)
+    assert test_hex_str(ct) == "69c4e0d86a7b0430d8cdb78070b4c55a"
+    let back = aes_decrypt_block(key, ct)
+    assert test_hex_str(back) == "00112233445566778899aabbccddeeff"
+}
+
+test "encryption crypto: AES-256 block FIPS-197 vector" {
+    let key = test_hex_bytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let pt: [u8; 16] = [0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8]
+    let ct = aes_encrypt_block(key, pt)
+    assert test_hex_str(ct) == "8ea2b7ca516745bfeafc49904b496089"
+    let back = aes_decrypt_block(key, ct)
+    assert test_hex_str(back) == "00112233445566778899aabbccddeeff"
+}
+
+test "encryption crypto: AES-128 CBC NIST vector and PKCS#7 roundtrip" {
+    let key = test_hex_bytes("2b7e151628aed2a6abf7158809cf4f3c")
+    let iv = test_hex_bytes("000102030405060708090a0b0c0d0e0f")
+    let pt = test_hex_bytes("6bc1bee22e409f96e93d7e117393172a")
+    let ct = aes_cbc_encrypt_nopad(key, iv, pt)
+    assert test_hex_str(ct) == "7649abac8119b246cee98e9b12e9197d"
+    let back = aes_cbc_decrypt_nopad(key, iv, ct)
+    assert test_bytes_eq(back, pt)
+    let lens: Vec<u64> = [0u64, 1u64, 15u64, 16u64, 17u64, 31u64, 32u64, 47u64]
+    for li in 0..lens.len() {
+        let n = lens[li]
+        let plain: Vec<u8> = []
+        for i in 0..n { plain.push((i * 7u64 + 3u64).to_u8()) }
+        let enc = aes_cbc_encrypt_pkcs7(key, iv, plain)
+        assert enc.len() % 16u64 == 0u64
+        let .Some(dec) = aes_cbc_decrypt_pkcs7(key, iv, enc) else { assert false; continue }
+        assert test_bytes_eq(dec, plain)
+        let pdf_enc = aes_pdf_encrypt(key, iv, plain)
+        let .Some(pdf_dec) = aes_pdf_decrypt(key, pdf_enc) else { assert false; continue }
+        assert test_bytes_eq(pdf_dec, plain)
+    }
+}
+
+test "encryption crypto: MD5 key derivation vectors" {
+    let o: Vec<u8> = []
+    for i in 0..32u64 { o.push(i.to_u8()) }
+    let id0: Vec<u8> = []
+    for i in 0..16u64 { id0.push(i.to_u8()) }
+    let pw = std.bytes.of_str("user")
+    let .Some(fk3) = compute_file_key_r4(pw, o, 0xFFFFFFFCu32, id0, 3i64, 128u64, true) else { assert false; return }
+    assert test_hex_str(fk3) == "49d163b4f44edeb001c29c49437ef913"
+    let .Some(fk2) = compute_file_key_r4(pw, o, 0xFFFFFFFCu32, id0, 2i64, 40u64, true) else { assert false; return }
+    assert test_hex_str(fk2) == "e5786869ea"
+    let .Some(fk4) = compute_file_key_r4(pw, o, 0xFFFFFFFCu32, id0, 4i64, 128u64, false) else { assert false; return }
+    assert fk4.len() == 16u64
+}
+
+test "encryption crypto: R6 Algorithm 2.B hash vectors" {
+    let salt: Vec<u8> = []
+    for i in 0..8u64 { salt.push(i.to_u8()) }
+    let empty: Vec<u8> = []
+    let h1 = r6_compute_hash(std.bytes.of_str("secret123"), salt, empty, 6i64)
+    assert test_hex_str(h1) == "9846c68baf2a81592a5c111af550dd69d1879db7211b5844648b02575db9b942"
+    let h2 = r6_compute_hash(std.bytes.of_str("user"), salt, empty, 6i64)
+    assert test_hex_str(h2) == "731758c09c8b0160a34721d18bdd24220abada0070aa3f05b8103fd5b8d05f17"
+    let u: Vec<u8> = []
+    for i in 0..48u64 { u.push(i.to_u8()) }
+    let h3 = r6_compute_hash(std.bytes.of_str("owner"), salt, u, 6i64)
+    assert test_hex_str(h3) == "f77bbaa82ba46eca0e3997ad8c91b9fa4a3f83750e13a950f901abef1f69b683"
+    let h5 = r6_compute_hash(std.bytes.of_str("user"), salt, empty, 5i64)
+    assert test_hex_str(h5) == "f90940351d2eddc7a5d9bf15695a020054f9854261486d8a51767ad0089e4c26"
+}
+
+test "encryption crypto: PDFDocEncoding password bytes" {
+    let b = encode_pdfdoc_password("user")
+    assert test_bytes_eq(b, std.bytes.of_str("user"))
+    let e = encode_pdfdoc_password("€")
+    assert e.len() == 1u64 && e[0] == 0xA0u8
+}
+
+test "encryption crypto: R6 Perms validation" {
+    let fk: Vec<u8> = []
+    for i in 0..32u64 { fk.push((i * 3u64 + 1u64).to_u8()) }
+    let perms_plain: [u8; 16] = [0xFCu8, 0xFBu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 'T', 'a', 'd', 'b', 0u8, 0u8, 0u8, 0u8]
+    let perms = aes_encrypt_block(fk, perms_plain)
+    assert validate_perms(fk, perms, 0xFFFFFBFCu32, true)
+    assert !validate_perms(fk, perms, 0xFFFFFBFCu32, false)
+    assert !validate_perms(fk, perms, 0xFFFFFBF8u32, true)
+}
+
+test "encryption: has_encrypt_trailer detects fixture and plain PDFs" {
+    provide { std.sys.SystemFs } {
+        let enc = std.sys.Fs.read("fixtures/encrypted-secret123.pdf")?
+        assert has_encrypt_trailer(enc)
+        let plain = std.sys.Fs.read("fixtures/base_encoding_without_differences.pdf")?
+        assert !has_encrypt_trailer(plain)
+    }
+}
+
+test "encryption: decrypt fixture with password and extract markdown" {
+    provide { std.sys.SystemFs } {
+        let data = std.sys.Fs.read("fixtures/encrypted-secret123.pdf")?
+        let dec = decrypt_pdf_bytes(data, .Some("secret123"))?
+        assert !has_encrypt_trailer(dec)
+        assert contains_bytes(dec, b"\nxref\n0 ")
+        assert contains_bytes(dec, b"trailer\n<<")
+        assert contains_bytes(dec, b"ea1c152542b0f8408894540c769ebc5c")
+        assert !contains_bytes(dec, b"/Type /XRef")
+        assert !contains_bytes(dec, b"/ObjStm")
+        assert !contains_bytes(dec, b"/Filter /Standard")
+        let doc = load_pdf_mem(dec)?
+        assert doc.page_count == 8u32
+        let r = process_pdf_mem_with_options(dec, PdfOptions.new())?
+        let md = r.markdown ?? ""
+        assert md.contains("Procurement of Criticals Spare Parts for Engine Maintenance on Mahe")
+        assert md.contains("Wartsila Eastern Africa Ltd")
+        assert md.contains("Euro97,922.30")
+    }
+}
+
+test "encryption: decrypt fixture wrong/missing password returns Encrypted" {
+    provide { std.sys.SystemFs } {
+        let data = std.sys.Fs.read("fixtures/encrypted-secret123.pdf")?
+        let r1 = decrypt_pdf_bytes(data, .Some("wrong"))
+        assert r1 is .Err(.Encrypted)
+        let r2 = decrypt_pdf_bytes(data, .None)
+        assert r2 is .Err(.Encrypted)
+    }
+}
+
+
+priv fn check_enc_fixture(path: str, user_pw: Option<str>, owner_pw: Option<str>) -> bool needs { std.sys.Fs } fails { std.sys.IoError, PdfError } {
+    let data = std.sys.Fs.read(path)?
+    assert has_encrypt_trailer(data)
+    let dec = decrypt_pdf_bytes(data, user_pw)?
+    assert !has_encrypt_trailer(dec)
+    assert contains_bytes(dec, b"metadata-secret")
+    assert contains_bytes(dec, b"000102030405060708090a0b0c0d0e0f")
+    assert contains_bytes(dec, b"\nxref\n0 ")
+    assert contains_bytes(dec, b"trailer\n<<")
+    assert !contains_bytes(dec, b"/Encrypt")
+    assert !contains_bytes(dec, b"/Filter /Standard")
+    let doc = load_pdf_mem(dec)?
+    assert doc.page_count == 1u32
+    let r = process_pdf_mem_with_options(dec, PdfOptions.new())?
+    let md = r.markdown ?? ""
+    assert md.contains("Encrypted fixture text")
+    assert r.title is .Some(t) && t == "Encrypted fixture title"
+    assert r.subject is .Some(s) && s == "hex-secret"
+    assert r.producer is .Some(p) && p == "gen_enc_fixtures.py"
+    if owner_pw is .Some(op) {
+        let dec2 = decrypt_pdf_bytes(data, .Some(op.clone()))?
+        assert contains_bytes(dec2, b"Encrypted fixture text")
+    }
+    true
+}
+
+test "encryption fixtures: RC4-40 (V1/R2)" {
+    provide { std.sys.SystemFs } {
+        assert check_enc_fixture("fixtures/enc/rc4_40.pdf", .Some("user"), .Some("owner"))?
+        let data = std.sys.Fs.read("fixtures/enc/rc4_40.pdf")?
+        assert decrypt_pdf_bytes(data, .Some("wrong")) is .Err(.Encrypted)
+        assert decrypt_pdf_bytes(data, .None) is .Err(.Encrypted)
+    }
+}
+
+test "encryption fixtures: RC4-128 (V2/R3)" {
+    provide { std.sys.SystemFs } {
+        assert check_enc_fixture("fixtures/enc/rc4_128.pdf", .Some("user"), .Some("owner"))?
+        let data = std.sys.Fs.read("fixtures/enc/rc4_128.pdf")?
+        assert decrypt_pdf_bytes(data, .Some("wrong")) is .Err(.Encrypted)
+    }
+}
+
+test "encryption fixtures: RC4-128 crypt filter (V4/R4 CFM V2)" {
+    provide { std.sys.SystemFs } {
+        assert check_enc_fixture("fixtures/enc/rc4_128_v4.pdf", .Some("user"), .Some("owner"))?
+    }
+}
+
+test "encryption fixtures: AES-128 (V4/R4 AESV2)" {
+    provide { std.sys.SystemFs } {
+        assert check_enc_fixture("fixtures/enc/aes_128.pdf", .Some("user"), .Some("owner"))?
+        let data = std.sys.Fs.read("fixtures/enc/aes_128.pdf")?
+        assert decrypt_pdf_bytes(data, .Some("wrong")) is .Err(.Encrypted)
+        assert decrypt_pdf_bytes(data, .None) is .Err(.Encrypted)
+    }
+}
+
+test "encryption fixtures: AES-128 with Identity string filter" {
+    provide { std.sys.SystemFs } {
+        assert check_enc_fixture("fixtures/enc/aes_128_identity_strings.pdf", .Some("user"), .Some("owner"))?
+    }
+}
+
+test "encryption fixtures: AES-128 with EncryptMetadata false" {
+    provide { std.sys.SystemFs } {
+        assert check_enc_fixture("fixtures/enc/aes_128_no_metadata.pdf", .Some("user"), .Some("owner"))?
+    }
+}
+
+test "encryption fixtures: AES-256 R5 (V5/R5 AESV3)" {
+    provide { std.sys.SystemFs } {
+        assert check_enc_fixture("fixtures/enc/aes_256_r5.pdf", .Some("user"), .Some("owner"))?
+        let data = std.sys.Fs.read("fixtures/enc/aes_256_r5.pdf")?
+        assert decrypt_pdf_bytes(data, .Some("wrong")) is .Err(.Encrypted)
+    }
+}
+
+test "encryption fixtures: AES-256 R6 (V5/R6 AESV3)" {
+    provide { std.sys.SystemFs } {
+        assert check_enc_fixture("fixtures/enc/aes_256.pdf", .Some("user"), .Some("owner"))?
+        let data = std.sys.Fs.read("fixtures/enc/aes_256.pdf")?
+        assert decrypt_pdf_bytes(data, .Some("wrong")) is .Err(.Encrypted)
+        assert decrypt_pdf_bytes(data, .None) is .Err(.Encrypted)
+    }
+}
+
+test "encryption fixtures: empty user password owner-only RC4" {
+    provide { std.sys.SystemFs } {
+        assert check_enc_fixture("fixtures/enc/empty_user_rc4.pdf", .None, .Some("owner"))?
+        let data = std.sys.Fs.read("fixtures/enc/empty_user_rc4.pdf")?
+        let dec = decrypt_pdf_bytes(data, .Some("wrong"))?
+        assert contains_bytes(dec, b"Encrypted fixture text")
+    }
+}
+
+test "encryption fixtures: empty user password owner-only AES-256" {
+    provide { std.sys.SystemFs } {
+        assert check_enc_fixture("fixtures/enc/empty_user_aes256.pdf", .None, .Some("owner"))?
+        let data = std.sys.Fs.read("fixtures/enc/empty_user_aes256.pdf")?
+        let dec = decrypt_pdf_bytes(data, .Some("wrong"))?
+        assert contains_bytes(dec, b"Encrypted fixture text")
+    }
+}
+
+test "encryption crypto: per-object key derivation and recursive string decrypt" {
+    let state = EncState {
+        version: 2i64,
+        revision: 3i64,
+        key_len_bits: 128u64,
+        encrypt_metadata: true,
+        file_key: test_hex_bytes("49d163b4f44edeb001c29c49437ef913"),
+        stream_method: .Rc4,
+        string_method: .Rc4,
+        filters: [],
+        permissions: 0xFFFFFFFCu32,
+        o: [],
+        u: [],
+        oe: [],
+        ue: [],
+        perms: [],
+        id0: [],
+    }
+    let k_rc4 = enc_object_key(state, .Rc4, 5u32, 0u16)
+    assert test_hex_str(k_rc4) == "36b3d70bc150feeabd4185537b1a1a34"
+    let k_aes = enc_object_key(state, .Aes128, 5u32, 0u16)
+    assert test_hex_str(k_aes) == "57a594718c5d0c368dacd56c74fa72e0"
+    let c1 = rc4_apply(k_rc4, std.bytes.of_str("alpha"))
+    let c2 = rc4_apply(k_rc4, std.bytes.of_str("beta"))
+    let obj = EncObj.Dict([
+        EncDictEntry { key: vec_from_slice(b"A"), val: .Str(c1) },
+        EncDictEntry { key: vec_from_slice(b"B"), val: .Array([EncObj.Str(c2)]) },
+    ])
+    let dec = enc_decrypt_obj(state, 5u32, 0u16, obj)?
+    let .Dict(entries) = dec else { assert false; return }
+    assert entries.len() == 2u64
+    let .Str(v) = entries[0].val else { assert false; return }
+    assert test_bytes_eq(v, std.bytes.of_str("alpha"))
+    let .Array(items) = entries[1].val else { assert false; return }
+    assert items.len() == 1u64
+    let .Str(v2) = items[0] else { assert false; return }
+    assert test_bytes_eq(v2, std.bytes.of_str("beta"))
+}
+
+test "encryption fixtures: crypt filter override on stream" {
+    provide { std.sys.SystemFs } {
+        assert check_enc_fixture("fixtures/enc/aes_128_crypt_override.pdf", .Some("user"), .Some("owner"))?
+        let data = std.sys.Fs.read("fixtures/enc/aes_128_crypt_override.pdf")?
+        let dec = decrypt_pdf_bytes(data, .Some("user"))?
+        assert !contains_bytes(dec, b"/Crypt")
+    }
+}
+
+test "encryption fixtures: indirect stream Length" {
+    provide { std.sys.SystemFs } {
+        assert check_enc_fixture("fixtures/enc/aes_128_indirect_length.pdf", .Some("user"), .Some("owner"))?
+    }
+}
+
+test "encryption fixtures: V4 CFM None and Identity" {
+    provide { std.sys.SystemFs } {
+        assert check_enc_fixture("fixtures/enc/v4_cfm_none.pdf", .Some("user"), .Some("owner"))?
+        assert check_enc_fixture("fixtures/enc/v4_cfm_identity.pdf", .Some("user"), .Some("owner"))?
+    }
+}
+
+test "encryption fixtures: AES-256 R6 password truncated to 127 bytes" {
+    provide { std.sys.SystemFs } {
+        let data = std.sys.Fs.read("fixtures/enc/aes_256_long_password.pdf")?
+        let long_pw = std.text.repeat("a", 140u64)
+        let prefix = std.text.repeat("a", 127u64)
+        let dec = decrypt_pdf_bytes(data, .Some(long_pw))?
+        assert contains_bytes(dec, b"Encrypted fixture text")
+        let dec2 = decrypt_pdf_bytes(data, .Some(prefix))?
+        assert contains_bytes(dec2, b"Encrypted fixture text")
+        assert decrypt_pdf_bytes(data, .Some("wrong")) is .Err(.Encrypted)
+        let r = process_pdf_mem_with_options(dec, PdfOptions.new())?
+        let md = r.markdown ?? ""
+        assert md.contains("Encrypted fixture text")
+        assert r.title is .Some(t) && t == "Encrypted fixture title"
+    }
+}
+
+test "encryption: has_encrypt_trailer ignores /Encrypt text in streams" {
+    provide { std.sys.SystemFs } {
+        let data = std.sys.Fs.read("fixtures/enc/plain_encrypt_text.pdf")?
+        assert !has_encrypt_trailer(data)
+        let dec = decrypt_pdf_bytes(data, .None)?
+        assert test_bytes_eq(dec, data)
+    }
+}
+
+test "encryption: unsupported handler returns Encrypted" {
+    provide { std.sys.SystemFs } {
+        let data = std.sys.Fs.read("fixtures/enc/unsupported_handler.pdf")?
+        assert has_encrypt_trailer(data)
+        assert decrypt_pdf_bytes(data, .Some("user")) is .Err(.Encrypted)
+        assert decrypt_pdf_bytes(data, .None) is .Err(.Encrypted)
+    }
+}
+
+test "encryption: broken startxref plain PDF has no encrypt trailer" {
+    provide { std.sys.SystemFs } {
+        let data = std.sys.Fs.read("fixtures/broken_startxref_pointer.pdf")?
+        assert !has_encrypt_trailer(data)
+    }
+}
+
+@overflow(wrap)
+priv fn test_lcg(x: u64) -> u64 {
+    x * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+test "encryption property: RC4 and AES roundtrip over varied lengths" {
+    let x: u64 = 0x9E3779B97F4A7C15u64
+    let i: u64 = 0
+    while i < 40u64 {
+        x = test_lcg(x)
+        let klen = if i % 2u64 == 0u64 { 16u64 } else { 32u64 }
+        let dlen = (x >> 16u64) % 64u64
+        let key: Vec<u8> = []
+        let data: Vec<u8> = []
+        for j in 0..klen {
+            let kb = (x >> ((j % 8u64) * 8u64)) & 0xFFu64
+            key.push(kb.to_u8() ^ j.to_u8())
+        }
+        for j in 0..dlen {
+            let db = (x >> (((j * 3u64) % 8u64) * 8u64)) & 0xFFu64
+            data.push(db.to_u8() ^ (j * 7u64).to_u8())
+        }
+        let c = rc4_apply(key, data)
+        let back = rc4_apply(key, c)
+        assert test_bytes_eq(back, data)
+        let iv: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+        let enc = aes_cbc_encrypt_pkcs7(key, iv, data)
+        let .Some(dec) = aes_cbc_decrypt_pkcs7(key, iv, enc) else { assert false; continue }
+        assert test_bytes_eq(dec, data)
+        i += 1u64
+    }
+}
+
+test "encryption property: truncated and junk bytes never trap" {
+    provide { std.sys.SystemFs } {
+        let data = std.sys.Fs.read("fixtures/enc/aes_256.pdf")?
+        let n = data.len()
+        let step = if n > 200u64 { n / 200u64 } else { 1u64 }
+        let i: u64 = 0
+        while i <= n {
+            let part = data[0..i]
+            let h = has_encrypt_trailer(part)
+            assert h || !h
+            let r = decrypt_pdf_bytes(part, .Some("user"))
+            assert r.is_ok() || r.is_err()
+            i += step
+        }
+        let junk: Vec<u8> = []
+        for k in 0..512u64 { junk.push((k * 37u64 % 256u64).to_u8()) }
+        let h2 = has_encrypt_trailer(junk)
+        assert h2 || !h2
+        let r2 = decrypt_pdf_bytes(junk, .Some("x"))
+        assert r2.is_ok() || r2.is_err()
+        let big = std.sys.Fs.read("fixtures/encrypted-secret123.pdf")?
+        let half = big[0..(big.len() / 2u64)]
+        let h3 = has_encrypt_trailer(half)
+        assert h3 || !h3
+        let r3 = decrypt_pdf_bytes(half, .Some("secret123"))
+        assert r3.is_ok() || r3.is_err()
+    }
+}
+
+priv fn test_corrupt_startxref(move data: Vec<u8>) -> Vec<u8> {
+    let needle = b"startxref"
+    if data.len() < needle.len() { return data }
+    let i = data.len() - needle.len()
+    loop {
+        let ok = true
+        for j in 0..needle.len() {
+            if data[i + j] != needle[j] { ok = false; break }
+        }
+        if ok {
+            let p = i + needle.len()
+            while p < data.len() && (data[p] == ' ' || data[p] == '\n' || data[p] == '\r' || data[p] == '\t') { p += 1 }
+            while p < data.len() && data[p] >= '0' && data[p] <= '9' {
+                data[p] = '0'
+                p += 1
+            }
+            return data
+        }
+        if i == 0u64 { break }
+        i -= 1u64
+    }
+    data
+}
+
+test "encryption: broken startxref encrypted fixture still decrypts" {
+    provide { std.sys.SystemFs } {
+        let data = std.sys.Fs.read("fixtures/encrypted-secret123.pdf")?
+        let broken = test_corrupt_startxref(data)
+        assert has_encrypt_trailer(broken)
+        let dec = decrypt_pdf_bytes(broken, .Some("secret123"))?
+        let doc = load_pdf_mem(dec)?
+        assert doc.page_count == 8u32
+        let r = process_pdf_mem_with_options(dec, PdfOptions.new())?
+        let md = r.markdown ?? ""
+        assert md.contains("Procurement of Criticals Spare Parts for Engine Maintenance on Mahe")
+    }
+}
