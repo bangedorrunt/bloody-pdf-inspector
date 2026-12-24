@@ -462,7 +462,7 @@ pub fn format_urls(text: str) -> str {
         if url_end <= start { pos = start + 1u64; continue }
         let url = text[start..url_end]
         // already linked?
-        let before = if start >= 2u64 { text[start - 2u64..start] } else { "" }
+        let before = if start >= 2u64 { text[text.floor_char_boundary(start - 2u64)..start] } else { "" }
         let already_linked = before.ends_with("](")
         let prefix = text[0..start]
         let open_brackets: u64 = 0

@@ -38,7 +38,7 @@ port. Reference fixtures live in `fixtures/`, reference Markdown snapshots in
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check                         # type/ownership/effect check
-blood test                          # 163 tests: unit, fixture, snapshot, property, verify models
+blood test                          # 169 tests: unit, fixture, snapshot, property, verify models
 blood lint src cli/src              # 0 warnings
 blood build pdf_inspector.main -o pdf_inspector
 ./pdf_inspector --version           # pdf_inspector 0.1.0
@@ -46,6 +46,7 @@ blood build pdf_inspector.main -o pdf_inspector
 ./pdf_inspector detect --json fixtures/scan_with_native_header_text.pdf
 
 PDFI_DIFF=1 scripts/diff.sh         # gated differential harness vs Rust reference
+scripts/build-release.sh            # optimized release binary: LTO + PGO trained on fixtures
 ```
 
 `blood test` exits 2 when no test matches a filter; use `blood test --list` to
@@ -56,13 +57,45 @@ reference binaries at `~/.capy/work/pdfi-ref/pdf-inspector/target/release/`
 (override with `PDFI_REF_DIR`), uses a temporary directory, and compares:
 
 - detector JSON (`pdf_type`, `page_count`, `pages_needing_ocr`,
-  `ocr_reasons_by_page`, `confidence`, `title`, `author`) on all 45 fixtures;
+  `ocr_reasons_by_page`, `confidence`, `title`, `author`) on all 46 fixtures;
 - Markdown (`pdf2md --raw`) on the 17 parity fixtures (the five Phase 0
   fixtures plus the 12 previously deferred snapshots closed in Phase 1).
 
-Current result: **45/45 detector fixtures match, 17/17 Markdown parity fixtures
+Current result: **46/46 detector fixtures match, 17/17 Markdown parity fixtures
 match**, 1 Markdown snapshot deferred (`2013-app2`, tagged structure-tree table)
 and reported as a note.
+
+## Benchmarks
+
+`scripts/bench.py` compares the Blood binary against the Rust reference
+binaries on the same machine, interleaving Blood and Rust runs per sample
+(alternating order), with warmup and median wall time reported. It covers
+`detect --json` and `pdf2md --raw` on every fixture (per-file and total), CLI
+startup (`--help`, no args), repeated runs, and output parity on every run.
+
+```bash
+scripts/build-release.sh            # PGO + LTO release build -> ./pdf_inspector
+python3 scripts/bench.py --samples 5 --warmup 1 --json bench.json
+```
+
+Measured on Mikasa (Apple M4 Max, macOS arm64), release builds, 5 samples,
+median wall time:
+
+| Benchmark | Blood | Rust | Speedup |
+|---|---:|---:|---:|
+| detect-pdf total (46 fixtures) | 313.1 ms | 548.4 ms | 1.75x |
+| pdf2md total (46 fixtures) | 7521.1 ms | 30717.2 ms | 4.08x |
+| detect bits_pilani_feedback (6.2 MB, 430 pages) | 161.4 ms | 276.5 ms | 1.71x |
+| detect multiline_indent_cell_rect_grid (1.7 MB) | 34.1 ms | 74.3 ms | 2.18x |
+| pdf2md bits_pilani_feedback | 6845.4 ms | 28429.5 ms | 4.15x |
+| pdf2md multiline_indent_cell_rect_grid | 473.5 ms | 1821.5 ms | 3.85x |
+| startup: --help | 2.3 ms | 3.4 ms | 1.48x |
+| repeated: detect small x20 | 57.7 ms | 92.8 ms | 1.61x |
+| repeated: pdf2md medium x10 | 77.8 ms | 138.7 ms | 1.78x |
+
+Every fixture and every benchmark is faster in Blood; the smallest per-file
+margin is 1.42x (CLI startup). Parity stays 46/46 detector and 17/17 Markdown
+(`2013-app2` deferred).
 
 ## Library API
 
@@ -235,7 +268,7 @@ pdf_inspector --version | --help
   characters; underline detection only marks candidate text items;
   `table_to_markdown` emits a header separator and every row; reading order
   preserves every item exactly once.
-- **Fixture tests** (`src/detector_fixture_tests.blood`): all 45 fixtures match
+- **Fixture tests** (`src/detector_fixture_tests.blood`): all 46 fixtures match
   the reference detector's type, confidence, OCR pages/reasons, page count,
   title, and author (including the encrypted error).
 - **Snapshot tests** (`src/snapshot_tests.blood`): the 17 parity snapshots
