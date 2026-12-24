@@ -543,6 +543,7 @@ pub fn load_pdf_data(move data: Vec<u8>) -> Result<PdfDoc, PdfError> {
                 let pages2 = collect_pages_lenient(mut tmp)
                 let d2 = tmp.doc
                 let pc = pages2.len().to_u32()
+                if pc == 0u32 { return .Err(.Parse { message: "document has no readable pages" }) }
                 return .Ok(PdfDoc { data: repaired, doc: d2, pages: pages2, page_count: pc })
             }
             return .Err(e)
@@ -552,6 +553,7 @@ pub fn load_pdf_data(move data: Vec<u8>) -> Result<PdfDoc, PdfError> {
     let pages = collect_pages_lenient(mut tmp)
     let doc = tmp.doc
     let pc = pages.len().to_u32()
+    if pc == 0u32 { return .Err(.Parse { message: "document has no readable pages" }) }
     .Ok(PdfDoc { data, doc, pages, page_count: pc })
 }
 
