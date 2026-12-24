@@ -110,6 +110,12 @@ test "regression painted bold: reaches an actual text span" {
     assert !plain[0].is_bold
     assert plain[0].bold_source is .None
 
+    let empty = rc_extract_simple("0.3 w 2 Tr BT /F1 12 Tf 72 700 Td /Span << /ActualText (Real) >> BDC EMC ET")
+    assert empty.len() == 1u64
+    assert empty[0].text == "Real"
+    assert !empty[0].is_bold
+    assert empty[0].bold_source is .None
+
     let fonts: Vec<(str, str, str)> = [("F1", "Type1", "Helvetica"), ("F2", "Type1", "Wingdings")]
     let symbols = rc_extract_items("0.3 w 2 Tr BT /F2 12 Tf 72 700 Td /Span << /ActualText (Real) >> BDC (n) Tj EMC ET", fonts.clone())
     assert symbols.len() == 1u64

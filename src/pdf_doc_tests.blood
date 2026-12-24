@@ -30,3 +30,27 @@ test "pdf_doc: repairs broken startxref fixture" {
         assert d.page_count == 1
     }
 }
+
+test "pdf_doc: zero-page document reports no readable pages" {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let o1 = out.len()
+    out.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    let o2 = out.len()
+    out.push_str("2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n")
+    let xref = out.len()
+    out.push_str("xref\n0 3\n0000000000 65535 f \n")
+    let l1 = ""
+    std.text.push_u64_pad_start(mut l1, o1, 10, std.text.Char(48))
+    l1.push(" 00000 n \n")
+    out.push_str(l1)
+    let l2 = ""
+    std.text.push_u64_pad_start(mut l2, o2, 10, std.text.Char(48))
+    l2.push(" 00000 n \n")
+    out.push_str(l2)
+    out.push_str("trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref)
+    out.push_str("\n%%EOF\n")
+    let r = load_pdf_mem(out.into_vec())
+    assert r is .Err(.Parse { message: "document has no readable pages" })
+}

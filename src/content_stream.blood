@@ -1332,6 +1332,7 @@ pub struct ActualTextState {
     pub glyph_font_size: f32
     pub glyph_scale: f32
     pub glyph_count: u32
+    pub glyph_paint: Option<PaintState>
     pub estimate_ts: f32
     pub mcid: Option<i64>
 }
@@ -1340,7 +1341,7 @@ pub fn ActualTextState.default() -> ActualTextState {
     ActualTextState {
         text: "", start_tm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], start_rise: 0.0, start_scale: 1.0,
         glyph_tm: .None, glyph_rise: 0.0, glyph_font: "", glyph_font_size: 12.0, glyph_scale: 1.0,
-        glyph_count: 0, estimate_ts: 0.0, mcid: .None,
+        glyph_count: 0, glyph_paint: .None, estimate_ts: 0.0, mcid: .None,
     }
 }
 
@@ -2123,7 +2124,7 @@ priv fn interpret_ops(
                                     text: t, start_tm: st.text_matrix, start_rise: st.text_rise,
                                     start_scale: st.horizontal_scale, glyph_tm: .None, glyph_rise: 0.0,
                                     glyph_font: "", glyph_font_size: 12.0, glyph_scale: 1.0,
-                                    glyph_count: 0, estimate_ts: 0.0, mcid: mcid,
+                                    glyph_count: 0, glyph_paint: .None, estimate_ts: 0.0, mcid: mcid,
                                 })
                             }
                         }
@@ -2285,7 +2286,8 @@ priv fn emit_actual_text(
     note_rtl_vote(mut votes, items.len(), at.text, combined, st.text_rendering_mode, st.fill_is_white)
     let display = font.display_name()
     let mcid: Option<i64> = if at.mcid is .Some(m) { .Some(m) } else { current_mcid(st) }
-    let painted_bold = paint_is_paintable_subtype(font.subtype) && paint_adds_bold(st.paint, at.text, rendered_size, font.base_font, st.ctm)
+    let paint = if at.glyph_paint is .Some(p) { p } else { st.paint }
+    let painted_bold = at.glyph_count > 0 && paint_is_paintable_subtype(font.subtype) && paint_adds_bold(paint, at.text, rendered_size, font.base_font, st.ctm)
     let base_bold_source: Option<BoldSource> = if font.bold_source is .Some(bs) { .Some(bs) } else if font.is_bold { .Some(.FontName) } else { .None }
     let bold_source: Option<BoldSource> = if base_bold_source is .Some(_) { base_bold_source } else if painted_bold { .Some(.Painted) } else { .None }
     items.push(TextItem {
@@ -2296,8 +2298,8 @@ priv fn emit_actual_text(
         legacy_symbol_rewrite: false, font_size: rendered_size, page: page_num,
         is_bold: font.is_bold || painted_bold, is_italic: font.is_italic, font_weight: font.font_weight,
         bold_source: bold_source,
-        fixed_pitch: font.fixed_pitch, fill_color: st.paint.fill_srgb, stroke_color: st.paint.stroke_srgb,
-        render_mode: .Some(st.paint.render_mode),
+        fixed_pitch: font.fixed_pitch, fill_color: paint.fill_srgb, stroke_color: paint.stroke_srgb,
+        render_mode: .Some(paint.render_mode),
         is_underline: false, is_strikeout: false, layout_strikeout: false,
         item_type: .Text, mcid: mcid, baseline_shift: 0.0,
     })
@@ -2337,6 +2339,7 @@ priv fn show_string(
                 at.glyph_font = st.current_font.clone()
                 at.glyph_font_size = st.current_font_size
                 at.glyph_scale = st.horizontal_scale
+                at.glyph_paint = .Some(st.paint)
             }
             at.glyph_count += raw.len().to_u32()
             at.estimate_ts += width_ts * st.horizontal_scale
@@ -2418,6 +2421,7 @@ priv fn show_array(
                 at.glyph_font = st.current_font.clone()
                 at.glyph_font_size = st.current_font_size
                 at.glyph_scale = st.horizontal_scale
+                at.glyph_paint = .Some(st.paint)
             }
             at.glyph_count += glyphs
             at.estimate_ts += est
