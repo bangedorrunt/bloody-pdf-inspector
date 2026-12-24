@@ -655,6 +655,96 @@ priv fn choose_cmap_roles(move primary: ToUnicodeCMap, move remapped: Option<ToU
     }
 }
 
+priv fn type1_has_private_char(text: str) -> bool {
+    for c in text.chars() {
+        let cp = char_u32(c)
+        if (cp >= 0xE000u32 && cp <= 0xF8FFu32) || cp >= 0xF0000u32 { return true }
+    }
+    false
+}
+
+priv fn type1_all_combining(text: str) -> bool {
+    let any = false
+    for c in text.chars() {
+        any = true
+        if !is_combining_mark(char_u32(c)) { return false }
+    }
+    any
+}
+
+priv fn type1_private_glyph_to_char(glyph_name: str, base_font_name: str) -> Option<u32> {
+    let stripped = base_font_name.clone()
+    if base_font_name.contains("+") {
+        let idx = base_font_name.find("+") ?? 0
+        stripped = base_font_name[idx + 1..].clone()
+    }
+    if stripped.lower() == "aptos" && glyph_name == "g431" { return .Some(0xFB00u32) }
+    .None
+}
+
+priv fn type1_assigned_contains(names: Vec<(u8, str)>, code: u8) -> bool {
+    for i in 0..names.len() {
+        if names[i].0 == code { return true }
+    }
+    false
+}
+
+priv fn apply_type1_program_encoding(mut d: PdfDoc, font_id: pdf.ObjId, mut f: FontInfo) {
+    if f.base_encoding is .Some(_) { return }
+    if f.named_codes.len() > 0 && f.differences.len() == 0 && f.sequences.len() == 0 { return }
+    if f.subtype != "Type1" && f.subtype != "MMType1" { return }
+    if dict_get(mut d, font_id, "Encoding") is .Some(enc_id) {
+        let rid = pdf.resolve_obj(d.data, mut d.doc, enc_id) ?? enc_id
+        match pdf.arena_get(d.doc.arena, rid) {
+            .Dict { .. } => {
+                if dict_get(mut d, rid, "BaseEncoding") is .Some(_) { return }
+            },
+            _ => { return },
+        }
+    }
+    let .Some(fd_id) = dict_get(mut d, font_id, "FontDescriptor") else { return }
+    let fd = pdf.resolve_obj(d.data, mut d.doc, fd_id) ?? fd_id
+    let .Some(ff_id) = dict_get(mut d, fd, "FontFile") else { return }
+    let rid = pdf.resolve_obj(d.data, mut d.doc, ff_id) ?? ff_id
+    let .Ok(bytes) = stream_bytes(mut d, rid) else { return }
+    let .Some(enc) = builtin_encoding(bytes) else { return }
+    match enc {
+        .Standard => { f.base_encoding = .Some(ENC_STANDARD) },
+        .Custom(names) => {
+            let base_font_name = f.base_font.clone()
+            for i in 0..names.len() {
+                let code = names[i].0
+                let name = names[i].1
+                if f.named_codes.lookup(code) is .Some(_) { continue }
+                let text_opt: Option<str> = .None
+                if glyph_name_to_string(name) is .Some(t) { text_opt = .Some(t) }
+                else if type1_private_glyph_to_char(name, base_font_name) is .Some(cp) {
+                    let s: str = ""
+                    std.text.push_scalar(mut s, cp)
+                    text_opt = .Some(s)
+                }
+                if text_opt is .Some(text) {
+                    if !type1_has_private_char(text) && !type1_all_combining(text) {
+                        if count_cps(text) == 1u64 {
+                            let _ = f.sequences.remove(code)
+                            f.differences.insert(code, text)
+                        } else {
+                            let _ = f.differences.remove(code)
+                            f.sequences.insert(code, text)
+                        }
+                    }
+                }
+            }
+            for c in 0..256u64 {
+                let code = c.to_u8()
+                if code == 32u8 { continue }
+                if f.named_codes.lookup(code) is .Some(_) { continue }
+                if !type1_assigned_contains(names, code) { f.named_codes.insert(code, true) }
+            }
+        },
+    }
+}
+
 pub fn parse_font(mut d: PdfDoc, resource_name: str, font_id: pdf.ObjId) -> FontInfo {
     let f = FontInfo.default()
     f.resource_name = resource_name.clone()
@@ -787,6 +877,7 @@ pub fn parse_font(mut d: PdfDoc, resource_name: str, font_id: pdf.ObjId) -> Font
     }
     f.base_encoding = base
     f.lopdf_base = lopdf_base
+    apply_type1_program_encoding(mut d, font_id, mut f)
 
     // Widths.
     if dict_get_int(mut d, font_id, "FirstChar") is .Some(first) && dict_get_array(mut d, font_id, "Widths") is .Some(ws) {
