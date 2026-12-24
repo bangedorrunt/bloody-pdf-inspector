@@ -656,6 +656,64 @@ priv fn item_before(a: TextItem, b: TextItem) -> bool {
     a.x < b.x
 }
 
+priv fn ex_contains_u64(v: Vec<u64>, x: u64) -> bool {
+    for i in 0..v.len() { if v[i] == x { return true } }
+    false
+}
+
+priv fn table_plausible(table: Table) -> bool {
+    let lens: Vec<u64> = []
+    for ri in 0..table.cells.len() {
+        for ci in 0..table.cells[ri].len() {
+            let cell = table.cells[ri][ci].trim()
+            if cell.len() == 0 { continue }
+            lens.push(std.text.char_count(cell))
+        }
+    }
+    if lens.len() == 0 { return false }
+    let long: u64 = 0
+    for i in 0..lens.len() { if lens[i] > 100u64 { long += 1 } }
+    long.to_f32() < lens.len().to_f32() * 0.3
+}
+
+priv fn suppress_table_underlines(mut items: Vec<TextItem>, rects: [PdfRect], lines: [PdfLine], page: u32) {
+    let any_dec = false
+    for i in 0..items.len() {
+        if items[i].is_underline || items[i].layout_strikeout { any_dec = true; break }
+    }
+    if !any_dec { return }
+    let table_item_indices: Vec<u64> = []
+    if rects.len() > 0 {
+        let (rect_tables, _) = detect_tables_from_rects(items.clone(), rects, page)
+        for ti in 0..rect_tables.len() {
+            let t = rect_tables[ti].clone()
+            if !table_plausible(t.clone()) { continue }
+            for k in 0..t.item_indices.len() {
+                let idx = t.item_indices[k]
+                if !ex_contains_u64(table_item_indices, idx) { table_item_indices.push(idx) }
+            }
+        }
+    }
+    if lines.len() > 0 {
+        let line_tables = detect_tables_from_lines(items.clone(), lines, page)
+        for ti in 0..line_tables.len() {
+            let t = line_tables[ti].clone()
+            if !table_plausible(t.clone()) { continue }
+            for k in 0..t.item_indices.len() {
+                let idx = t.item_indices[k]
+                if !ex_contains_u64(table_item_indices, idx) { table_item_indices.push(idx) }
+            }
+        }
+    }
+    for k in 0..table_item_indices.len() {
+        let idx = table_item_indices[k]
+        if idx < items.len() {
+            items[idx].is_underline = false
+            items[idx].layout_strikeout = false
+        }
+    }
+}
+
 /// Extract all pages (or a filtered set) into items/rects/lines.
 pub fn extract_document(mut d: PdfDoc, page_filter: Option<Vec<u32>>) -> DocExtraction {
     extract_document_with_invisible(mut d, page_filter, false)
@@ -676,6 +734,8 @@ pub fn extract_document_with_invisible(mut d: PdfDoc, page_filter: Option<Vec<u3
         let ex = extract_page(mut d, d.pages[pi], page_num, include_invisible)
         let merged_page = merge_text_items_with_clips(ex.items, ex.clips, ex.visual_rtl)
         let merged_page = merge_scripts(merged_page)
+        let _ = fix_letterspaced_items(mut merged_page)
+        suppress_table_underlines(mut merged_page, ex.rects, ex.lines, page_num)
         for k in 0..merged_page.len() { items.push(merged_page[k].clone()) }
         for k in 0..ex.rects.len() { rects.push(ex.rects[k]) }
         for k in 0..ex.lines.len() { lines.push(ex.lines[k]) }
