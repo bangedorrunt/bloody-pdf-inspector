@@ -1,0 +1,170 @@
+namespace pdf_inspector
+
+// ---------------------------------------------------------------------------
+// Geometry of the executed-content scan: boxes in user space, the matrices
+// that place them, and where a text object's clip-only text lies for the
+// paint that shows through it. Port of reference detector/content_geometry.rs.
+// ---------------------------------------------------------------------------
+
+/// A box in user space, `x0 <= x1` and `y0 <= y1`.
+@derive(Copy)
+pub struct UserBox {
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+}
+
+pub fn UserBox.area(b: UserBox) -> f64 {
+    (b.x1 - b.x0) * (b.y1 - b.y0)
+}
+
+/// The smallest box holding both.
+pub fn UserBox.union(b: UserBox, other: UserBox) -> UserBox {
+    UserBox {
+        x0: std.f64.min(b.x0, other.x0),
+        y0: std.f64.min(b.y0, other.y0),
+        x1: std.f64.max(b.x1, other.x1),
+        y1: std.f64.max(b.y1, other.y1),
+    }
+}
+
+/// `None` when the boxes do not overlap.
+pub fn UserBox.intersect(b: UserBox, other: UserBox) -> Option<UserBox> {
+    let clipped = UserBox {
+        x0: std.f64.max(b.x0, other.x0),
+        y0: std.f64.max(b.y0, other.y0),
+        x1: std.f64.min(b.x1, other.x1),
+        y1: std.f64.min(b.y1, other.y1),
+    }
+    if clipped.x1 > clipped.x0 && clipped.y1 > clipped.y0 { .Some(clipped) } else { .None }
+}
+
+/// Whether the boxes touch — their edges included, so a line along an edge
+/// touches.
+pub fn UserBox.touches(b: UserBox, other: UserBox) -> bool {
+    b.x0 <= other.x1 && b.x1 >= other.x0 && b.y0 <= other.y1 && b.y1 >= other.y0
+}
+
+/// The part of this box within `other`, which may have no area — a line, or
+/// a point; `None` when they do not touch.
+pub fn UserBox.clamped(b: UserBox, other: UserBox) -> Option<UserBox> {
+    if !b.touches(other) { return .None }
+    .Some(UserBox {
+        x0: std.f64.max(b.x0, other.x0),
+        y0: std.f64.max(b.y0, other.y0),
+        x1: std.f64.min(b.x1, other.x1),
+        y1: std.f64.min(b.y1, other.y1),
+    })
+}
+
+/// `first` applied before `second`: the product `cm` forms when it puts a
+/// matrix before the one in force, and the text matrix forms under it.
+pub fn det_multiply(first: [f64; 6], second: [f64; 6]) -> [f64; 6] {
+    let a1 = first[0]
+    let b1 = first[1]
+    let c1 = first[2]
+    let d1 = first[3]
+    let e1 = first[4]
+    let f1 = first[5]
+    let a2 = second[0]
+    let b2 = second[1]
+    let c2 = second[2]
+    let d2 = second[3]
+    let e2 = second[4]
+    let f2 = second[5]
+    [
+        a1 * a2 + b1 * c2,
+        a1 * b2 + b1 * d2,
+        c1 * a2 + d1 * c2,
+        c1 * b2 + d1 * d2,
+        e1 * a2 + f1 * c2 + e2,
+        e1 * b2 + f1 * d2 + f2,
+    ]
+}
+
+/// The bounding box of `[x0 y0 x1 y1]` under `matrix`; `None` when it is not
+/// finite.
+pub fn det_box_under(matrix: [f64; 6], corners: [f64; 4]) -> Option<UserBox> {
+    let a = matrix[0]
+    let b = matrix[1]
+    let c = matrix[2]
+    let d = matrix[3]
+    let e = matrix[4]
+    let f = matrix[5]
+    let x0 = corners[0]
+    let y0 = corners[1]
+    let x1 = corners[2]
+    let y1 = corners[3]
+    let xs: [f64; 4] = [a * x0 + c * y0 + e, a * x1 + c * y0 + e, a * x0 + c * y1 + e, a * x1 + c * y1 + e]
+    let ys: [f64; 4] = [b * x0 + d * y0 + f, b * x1 + d * y0 + f, b * x0 + d * y1 + f, b * x1 + d * y1 + f]
+    for i in 0..4u64 {
+        if !std.f64.is_finite(xs[i]) || !std.f64.is_finite(ys[i]) { return .None }
+    }
+    let min_x = xs[0]
+    let max_x = xs[0]
+    let min_y = ys[0]
+    let max_y = ys[0]
+    for i in 1..4u64 {
+        min_x = std.f64.min(min_x, xs[i])
+        max_x = std.f64.max(max_x, xs[i])
+        min_y = std.f64.min(min_y, ys[i])
+        max_y = std.f64.max(max_y, ys[i])
+    }
+    .Some(UserBox { x0: min_x, y0: min_y, x1: max_x, y1: max_y })
+}
+
+/// Where the glyphs of a text object's clip-only text lie, for the paint that
+/// shows through them.
+@derive(Copy)
+pub enum Reach {
+    /// Wherever paint lands: a show whose position or font size the scan did
+    /// not see.
+    Anywhere,
+    /// Outside the clip in force, every glyph of it: no paint shows.
+    Nowhere,
+    /// Within this box, inside the clip in force.
+    Within(UserBox),
+}
+
+/// The reach of both together.
+pub fn Reach.join(a: Reach, b: Reach) -> Reach {
+    match a {
+        .Anywhere => .Anywhere,
+        .Nowhere => b,
+        .Within(ab) => match b {
+            .Anywhere => .Anywhere,
+            .Nowhere => .Within(ab),
+            .Within(bb) => .Within(ab.union(bb)),
+        },
+    }
+}
+
+/// Whether a paint landing on `landed` — `None` for one of unknown extent —
+/// shows through the glyphs.
+pub fn Reach.shown_by(r: Reach, landed: Option<UserBox>) -> bool {
+    match r {
+        .Nowhere => false,
+        .Anywhere => true,
+        .Within(reach) => match landed {
+            .None => true,
+            .Some(box) => reach.touches(box),
+        },
+    }
+}
+
+/// The clip-only text of one text object whose clip is in force: how many
+/// text-showing operators built it, and where its glyphs lie.
+@derive(Copy)
+pub struct ClipText {
+    pub ops: u32
+    pub reach: Reach
+}
+
+/// Where the open text object shows next: the text matrix, and the line
+/// matrix the next line starts from.
+@derive(Copy)
+pub struct TextPosition {
+    pub matrix: [f64; 6]
+    pub line: [f64; 6]
+}
