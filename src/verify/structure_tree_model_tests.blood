@@ -1,0 +1,106 @@
+namespace pdf_inspector.verify.structure_tree_model
+
+test "structure tree model: exhaustive exploration and conformance over real StructWalk" {
+    let sp = verify.spec<StructWalkModel, StructWalkState, StructWalkAct>(StructWalkModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "structure_tree_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "structure_tree_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "structure tree model: planted charge-overdraw bug is caught" {
+    let mutant = verify.spec<StructWalkModel, StructWalkState, StructWalkAct>(StructWalkModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "structure_tree_model_mutant_charge" }).verdict
+    let verdict = verify.breaks("charge-overdraw", proof, op: .Some("node-conservation"), kind: .Some(verify.FailureKind.Custom("bad-node-budget")))
+    verdict.assert_caught()
+}
+
+test "structure tree model: planted charge-n-overdraw bug is caught" {
+    let mutant = verify.spec<StructWalkModel, StructWalkState, StructWalkAct>(StructWalkModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "structure_tree_model_mutant_charge_n" }).verdict
+    let verdict = verify.breaks("charge-n-overdraw", proof, op: .Some("node-conservation"), kind: .Some(verify.FailureKind.Custom("bad-node-budget")))
+    verdict.assert_caught()
+}
+
+test "structure tree model: planted stalled-not-truncated bug is caught" {
+    let mutant = verify.spec<StructWalkModel, StructWalkState, StructWalkAct>(StructWalkModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "structure_tree_model_mutant_stalled" }).verdict
+    let verdict = verify.breaks("stalled-not-truncated", proof, op: .Some("stalled-truncated"), kind: .Some(verify.FailureKind.Custom("stalled-not-truncated")))
+    verdict.assert_caught()
+}
+
+test "structure tree model: planted work-overdraw bug is caught" {
+    let mutant = verify.spec<StructWalkModel, StructWalkState, StructWalkAct>(StructWalkModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "structure_tree_model_mutant_work" }).verdict
+    let verdict = verify.breaks("work-overdraw", proof, op: .Some("work-conservation"), kind: .Some(verify.FailureKind.Custom("bad-work-budget")))
+    verdict.assert_caught()
+}
+
+test "structure tree model: planted exhausted-ignores-stall bug is caught" {
+    let mutant = verify.spec<StructWalkModel, StructWalkState, StructWalkAct>(StructWalkModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "structure_tree_model_mutant_exhausted" }).verdict
+    let verdict = verify.breaks("exhausted-ignores-stall", proof, op: .Some("exhausted-result"), kind: .Some(verify.FailureKind.Custom("bad-exhausted")))
+    verdict.assert_caught()
+}
+
+test "structure tree model: planted note-skipped-no-flag bug is caught" {
+    let mutant = verify.spec<StructWalkModel, StructWalkState, StructWalkAct>(StructWalkModel { bug: 6 })
+    let proof = mutant.try_explore(.{ name: "structure_tree_model_mutant_skipped" }).verdict
+    let verdict = verify.breaks("note-skipped-no-flag", proof, op: .Some("note-skipped"), kind: .Some(verify.FailureKind.Custom("skipped-not-truncated")))
+    verdict.assert_caught()
+}
+
+test "structure tree model: honest proof survives the mutation gate" {
+    let honest = verify.spec<StructWalkModel, StructWalkState, StructWalkAct>(StructWalkModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "structure_tree_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "structure tree model: conformance catches a broken SUT that accepts a refused charge" {
+    let sp = verify.spec<StructWalkModel, StructWalkState, StructWalkAct>(StructWalkModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "structure_tree_model_sut_charge" })
+    let broken = BrokenStructWalkSut {
+        w: pdf_inspector.StructWalk.new(), last_op: 0u8, last_ok: false,
+        last_n: 0u8, last_exhausted: false, bug: 1u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "structure_tree_model_sut_charge" })
+    let verdict = verify.breaks("sut-charge", proof, op: .Some("charge"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "structure tree model: conformance catches a broken SUT that hides a stall" {
+    let sp = verify.spec<StructWalkModel, StructWalkState, StructWalkAct>(StructWalkModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "structure_tree_model_sut_stall" })
+    let broken = BrokenStructWalkSut {
+        w: pdf_inspector.StructWalk.new(), last_op: 0u8, last_ok: false,
+        last_n: 0u8, last_exhausted: false, bug: 2u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "structure_tree_model_sut_stall" })
+    let verdict = verify.breaks("sut-stall", proof, op: .None, kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "structure tree model: conformance catches a broken SUT that inverts exhaustion" {
+    let sp = verify.spec<StructWalkModel, StructWalkState, StructWalkAct>(StructWalkModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "structure_tree_model_sut_exhausted" })
+    let broken = BrokenStructWalkSut {
+        w: pdf_inspector.StructWalk.new(), last_op: 0u8, last_ok: false,
+        last_n: 0u8, last_exhausted: false, bug: 3u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "structure_tree_model_sut_exhausted" })
+    let verdict = verify.breaks("sut-exhausted", proof, op: .Some("exhausted"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}

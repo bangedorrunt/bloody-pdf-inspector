@@ -1,0 +1,106 @@
+namespace pdf_inspector.verify.chart_region_model
+
+test "chart region model: exhaustive exploration and conformance over real chart pipeline" {
+    let sp = verify.spec<ChartModel, ChartState, ChartAct>(ChartModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "chart_region_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "chart_region_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "chart region model: planted merge-no-overlap bug is caught" {
+    let mutant = verify.spec<ChartModel, ChartState, ChartAct>(ChartModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "chart_region_model_mutant_no_merge" }).verdict
+    let verdict = verify.breaks("merge-no-overlap", proof, op: .Some("merge-count"), kind: .Some(verify.FailureKind.Custom("bad-merge-count")))
+    verdict.assert_caught()
+}
+
+test "chart region model: planted merge-always-one bug is caught" {
+    let mutant = verify.spec<ChartModel, ChartState, ChartAct>(ChartModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "chart_region_model_mutant_one" }).verdict
+    let verdict = verify.breaks("merge-always-one", proof, op: .Some("merge-count"), kind: .Some(verify.FailureKind.Custom("bad-merge-count")))
+    verdict.assert_caught()
+}
+
+test "chart region model: planted merge-drops-all bug is caught" {
+    let mutant = verify.spec<ChartModel, ChartState, ChartAct>(ChartModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "chart_region_model_mutant_drop" }).verdict
+    let verdict = verify.breaks("merge-drops-all", proof, op: .Some("merge-count"), kind: .Some(verify.FailureKind.Custom("bad-merge-count")))
+    verdict.assert_caught()
+}
+
+test "chart region model: planted claim-bullet bug is caught" {
+    let mutant = verify.spec<ChartModel, ChartState, ChartAct>(ChartModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "chart_region_model_mutant_bullet" }).verdict
+    let verdict = verify.breaks("claim-bullet", proof, op: .Some("claim-result"), kind: .Some(verify.FailureKind.Custom("bad-claim")))
+    verdict.assert_caught()
+}
+
+test "chart region model: planted claim-outside bug is caught" {
+    let mutant = verify.spec<ChartModel, ChartState, ChartAct>(ChartModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "chart_region_model_mutant_outside" }).verdict
+    let verdict = verify.breaks("claim-outside", proof, op: .Some("claim-result"), kind: .Some(verify.FailureKind.Custom("bad-claim")))
+    verdict.assert_caught()
+}
+
+test "chart region model: planted claim-misses-label bug is caught" {
+    let mutant = verify.spec<ChartModel, ChartState, ChartAct>(ChartModel { bug: 6 })
+    let proof = mutant.try_explore(.{ name: "chart_region_model_mutant_label" }).verdict
+    let verdict = verify.breaks("claim-misses-label", proof, op: .Some("claim-result"), kind: .Some(verify.FailureKind.Custom("bad-claim")))
+    verdict.assert_caught()
+}
+
+test "chart region model: honest proof survives the mutation gate" {
+    let honest = verify.spec<ChartModel, ChartState, ChartAct>(ChartModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "chart_region_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "chart region model: conformance catches a broken SUT that never merges overlaps" {
+    let sp = verify.spec<ChartModel, ChartState, ChartAct>(ChartModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "chart_region_model_sut_merge" })
+    let broken = BrokenChartSut {
+        phase: 0u8, n: 0u8, c0: 0u8, c1: 0u8, c2: 0u8, merged_count: 0u8,
+        item_kind: 0u8, claimed: false, regions: [], bug: 1u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "chart_region_model_sut_merge" })
+    let verdict = verify.breaks("sut-no-merge", proof, op: .Some("merge"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "chart region model: conformance catches a broken SUT that claims a bullet" {
+    let sp = verify.spec<ChartModel, ChartState, ChartAct>(ChartModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "chart_region_model_sut_bullet" })
+    let broken = BrokenChartSut {
+        phase: 0u8, n: 0u8, c0: 0u8, c1: 0u8, c2: 0u8, merged_count: 0u8,
+        item_kind: 0u8, claimed: false, regions: [], bug: 4u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "chart_region_model_sut_bullet" })
+    let verdict = verify.breaks("sut-claim-bullet", proof, op: .Some("claim 3"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "chart region model: conformance catches a broken SUT that misses an adjacent label" {
+    let sp = verify.spec<ChartModel, ChartState, ChartAct>(ChartModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "chart_region_model_sut_label" })
+    let broken = BrokenChartSut {
+        phase: 0u8, n: 0u8, c0: 0u8, c1: 0u8, c2: 0u8, merged_count: 0u8,
+        item_kind: 0u8, claimed: false, regions: [], bug: 6u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "chart_region_model_sut_label" })
+    let verdict = verify.breaks("sut-miss-label", proof, op: .Some("claim 1"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}

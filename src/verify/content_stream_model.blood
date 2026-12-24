@@ -1,0 +1,817 @@
+namespace pdf_inspector.verify.content_stream_model
+
+/// Abstract content-stream interpreter state: graphics-state save/restore,
+/// fill colour and render mode, glyph shows, and ActualText spans.
+@derive(Eq, Ord, Hash, Copy)
+pub struct ContentState {
+    pub depth: u8
+    pub white: bool
+    pub mode: u8
+    pub saved_white: bool
+    pub saved_mode: u8
+    pub restored: bool
+    pub actual_depth: u8
+    pub actual_open: bool
+    pub actual_open_depth: u8
+    pub actual_code: u8
+    pub font_set: bool
+    pub last_op: u8
+    pub last_text_code: u8
+    pub last_white: bool
+    pub last_mode: u8
+    pub last_bold: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum ContentAct {
+    Push
+    Pop
+    SetWhite { white: bool }
+    SetMode { mode: u8 }
+    Show { code: u8 }
+    BeginActual { code: u8 }
+    BeginMarked
+    EndMarked
+}
+
+/// `bug` 0 honest; 1 pop does not restore paint; 2 show inside ActualText
+/// emits; 3 closing a BMC inside ActualText emits; 4 ActualText emits glyph
+/// text; 5 SetMode sets an invalid mode; 6 push past depth one.
+@derive(Copy)
+pub struct ContentModel {
+    pub bug: u8,
+}
+
+priv fn initial_state() -> ContentState {
+    ContentState {
+        depth: 0u8, white: false, mode: 0u8,
+        saved_white: false, saved_mode: 0u8, restored: false,
+        actual_depth: 0u8, actual_open: false, actual_open_depth: 0u8,
+        actual_code: 0u8, font_set: false,
+        last_op: 0u8, last_text_code: 0u8, last_white: false,
+        last_mode: 0u8, last_bold: false,
+    }
+}
+
+priv fn action_name(a: ContentAct) -> str {
+    match a {
+        ContentAct.Push => "push",
+        ContentAct.Pop => "pop",
+        ContentAct.SetWhite { white } => "set-white ${white}",
+        ContentAct.SetMode { mode } => "set-mode ${mode}",
+        ContentAct.Show { code } => "show ${code}",
+        ContentAct.BeginActual { code } => "begin-actual ${code}",
+        ContentAct.BeginMarked => "begin-marked",
+        ContentAct.EndMarked => "end-marked",
+    }
+}
+
+impl verify.Named<ContentAct> for ContentModel {
+    fn action_name(_m: Self, a: ContentAct) -> str { action_name(a) }
+}
+
+priv fn clear_last(s: ContentState) -> ContentState {
+    let out = s
+    out.last_op = 0u8
+    out.last_text_code = 0u8
+    out.last_white = false
+    out.last_mode = 0u8
+    out.last_bold = false
+    out
+}
+
+priv fn canon(s: ContentState) -> ContentState {
+    let out = s
+    if out.depth == 0u8 && !out.restored {
+        out.saved_white = false
+        out.saved_mode = 0u8
+    }
+    if !out.actual_open {
+        out.actual_open_depth = 0u8
+        out.actual_code = 0u8
+    }
+    if out.last_op == 0u8 {
+        out.last_text_code = 0u8
+        out.last_white = false
+        out.last_mode = 0u8
+        out.last_bold = false
+    }
+    out
+}
+
+priv fn model_step(m: ContentModel, s: ContentState, a: ContentAct) -> Option<ContentState> {
+    match a {
+        ContentAct.Push => {
+            if s.depth != 0u8 {
+                if m.bug != 6u8 { return .None }
+                let out = clear_last(s)
+                out.depth = s.depth + 1u8
+                out.saved_white = s.white
+                out.saved_mode = s.mode
+                out.restored = false
+                return .Some(canon(out))
+            }
+            let out = clear_last(s)
+            out.depth = 1u8
+            out.saved_white = s.white
+            out.saved_mode = s.mode
+            out.restored = false
+            .Some(canon(out))
+        },
+        ContentAct.Pop => {
+            if s.depth != 1u8 { return .None }
+            let out = clear_last(s)
+            out.depth = 0u8
+            out.restored = true
+            if m.bug != 1u8 {
+                out.white = s.saved_white
+                out.mode = s.saved_mode
+            }
+            .Some(canon(out))
+        },
+        ContentAct.SetWhite { white } => {
+            let out = clear_last(s)
+            out.white = white
+            out.restored = false
+            .Some(canon(out))
+        },
+        ContentAct.SetMode { mode } => {
+            if mode != 0u8 && mode != 2u8 { return .None }
+            let out = clear_last(s)
+            out.mode = if m.bug == 5u8 { 3u8 } else { mode }
+            out.restored = false
+            .Some(canon(out))
+        },
+        ContentAct.Show { code } => {
+            if code < 1u8 || code > 2u8 { return .None }
+            let out = clear_last(s)
+            out.font_set = true
+            if s.actual_open {
+                if m.bug == 2u8 {
+                    out.last_op = 1u8
+                    out.last_text_code = code
+                    out.last_white = s.white
+                    out.last_mode = s.mode
+                    out.last_bold = s.mode == 2u8 && !s.white
+                }
+                return .Some(canon(out))
+            }
+            out.last_op = 1u8
+            out.last_text_code = code
+            out.last_white = s.white
+            out.last_mode = s.mode
+            out.last_bold = s.mode == 2u8 && !s.white
+            .Some(canon(out))
+        },
+        ContentAct.BeginActual { code } => {
+            if code < 1u8 || code > 2u8 || s.actual_depth >= 2u8 || s.actual_open { return .None }
+            let out = clear_last(s)
+            out.actual_open = true
+            out.actual_open_depth = s.actual_depth + 1u8
+            out.actual_code = code
+            out.actual_depth = s.actual_depth + 1u8
+            .Some(canon(out))
+        },
+        ContentAct.BeginMarked => {
+            if s.actual_depth >= 2u8 { return .None }
+            let out = clear_last(s)
+            out.actual_depth = s.actual_depth + 1u8
+            .Some(canon(out))
+        },
+        ContentAct.EndMarked => {
+            if s.actual_depth == 0u8 { return .None }
+            let closing = s.actual_open && s.actual_depth == s.actual_open_depth
+            let out = clear_last(s)
+            out.actual_depth = s.actual_depth - 1u8
+            if closing {
+                let code = s.actual_code
+                out.actual_open = false
+                out.actual_open_depth = 0u8
+                out.actual_code = 0u8
+                out.last_op = 2u8
+                out.last_text_code = if m.bug == 4u8 { 1u8 } else { 2u8 + code }
+                out.last_white = s.white
+                out.last_mode = s.mode
+                out.last_bold = s.mode == 2u8 && !s.white && s.font_set
+                return .Some(canon(out))
+            }
+            if m.bug == 3u8 && s.actual_open {
+                out.last_op = 2u8
+                out.last_text_code = 2u8 + s.actual_code
+                out.last_white = s.white
+                out.last_mode = s.mode
+                out.last_bold = s.mode == 2u8 && !s.white && s.font_set
+            }
+            .Some(canon(out))
+        },
+    }
+}
+
+priv fn model_check(s: ContentState, mut broken: Vec<verify.FailureId>) {
+    if s.depth > 1u8 {
+        broken.push(verify.FailureId.invariant("depth-range", verify.FailureKind.Custom("bad-depth")))
+    }
+    if s.mode != 0u8 && s.mode != 2u8 {
+        broken.push(verify.FailureId.invariant("mode-range", verify.FailureKind.Custom("bad-mode")))
+    }
+    if s.actual_depth > 2u8 {
+        broken.push(verify.FailureId.invariant("actual-depth-range", verify.FailureKind.Custom("bad-actual-depth")))
+    }
+    if s.actual_open {
+        if s.actual_open_depth == 0u8 || s.actual_open_depth > s.actual_depth {
+            broken.push(verify.FailureId.invariant("actual-open-depth", verify.FailureKind.Custom("bad-actual-open")))
+        }
+        if s.actual_code < 1u8 || s.actual_code > 2u8 {
+            broken.push(verify.FailureId.invariant("actual-code", verify.FailureKind.Custom("bad-actual-code")))
+        }
+    } else {
+        if s.actual_open_depth != 0u8 || s.actual_code != 0u8 {
+            broken.push(verify.FailureId.invariant("actual-canonical", verify.FailureKind.Custom("bad-actual-canonical")))
+        }
+    }
+    if s.depth == 0u8 && !s.restored && (s.saved_white || s.saved_mode != 0u8) {
+        broken.push(verify.FailureId.invariant("saved-canonical", verify.FailureKind.Custom("bad-saved-canonical")))
+    }
+    if s.restored && (s.white != s.saved_white || s.mode != s.saved_mode) {
+        broken.push(verify.FailureId.invariant("pop-restore", verify.FailureKind.Custom("pop-not-restored")))
+    }
+    if s.last_op > 2u8 {
+        broken.push(verify.FailureId.invariant("last-op-range", verify.FailureKind.Custom("bad-last-op")))
+    }
+    if s.last_op == 0u8 {
+        if s.last_text_code != 0u8 || s.last_white || s.last_mode != 0u8 || s.last_bold {
+            broken.push(verify.FailureId.invariant("last-clean", verify.FailureKind.Custom("bad-last-clean")))
+        }
+        return
+    }
+    if s.last_op == 1u8 {
+        if s.actual_open {
+            broken.push(verify.FailureId.invariant("show-in-actual", verify.FailureKind.Custom("show-inside-actual")))
+        }
+        if s.last_text_code != 1u8 && s.last_text_code != 2u8 {
+            broken.push(verify.FailureId.invariant("show-text", verify.FailureKind.Custom("bad-show-text")))
+        }
+        if !s.font_set {
+            broken.push(verify.FailureId.invariant("show-font", verify.FailureKind.Custom("bad-show-font")))
+        }
+        if s.last_white != s.white || s.last_mode != s.mode {
+            broken.push(verify.FailureId.invariant("show-state", verify.FailureKind.Custom("bad-show-state")))
+        }
+        if s.last_bold != (s.last_mode == 2u8 && !s.last_white) {
+            broken.push(verify.FailureId.invariant("bold-rule", verify.FailureKind.Custom("bad-bold")))
+        }
+        return
+    }
+    if s.actual_open {
+        broken.push(verify.FailureId.invariant("nested-actual", verify.FailureKind.Custom("nested-actual-emits")))
+    }
+    if s.last_text_code != 3u8 && s.last_text_code != 4u8 {
+        broken.push(verify.FailureId.invariant("actual-text", verify.FailureKind.Custom("bad-actual-text")))
+    }
+    if s.last_white != s.white || s.last_mode != s.mode {
+        broken.push(verify.FailureId.invariant("actual-state", verify.FailureKind.Custom("bad-actual-state")))
+    }
+    if s.last_bold != (s.last_mode == 2u8 && !s.last_white && s.font_set) {
+        broken.push(verify.FailureId.invariant("bold-rule", verify.FailureKind.Custom("bad-bold")))
+    }
+}
+
+impl verify.Model<ContentState, ContentAct> for ContentModel {
+    fn init(_m: Self, mut out: Vec<ContentState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(m: Self, s: ContentState, mut out: Vec<ContentAct>) {
+        if s.depth == 0u8 { out.push(ContentAct.Push) }
+        if s.depth == 1u8 {
+            out.push(ContentAct.Pop)
+            if m.bug == 6u8 { out.push(ContentAct.Push) }
+        }
+        out.push(ContentAct.SetWhite { white: false })
+        out.push(ContentAct.SetWhite { white: true })
+        out.push(ContentAct.SetMode { mode: 0u8 })
+        out.push(ContentAct.SetMode { mode: 2u8 })
+        out.push(ContentAct.Show { code: 1u8 })
+        out.push(ContentAct.Show { code: 2u8 })
+        if s.actual_depth < 2u8 && !s.actual_open {
+            out.push(ContentAct.BeginActual { code: 1u8 })
+            out.push(ContentAct.BeginActual { code: 2u8 })
+        }
+        if s.actual_depth < 2u8 { out.push(ContentAct.BeginMarked) }
+        if s.actual_depth > 0u8 { out.push(ContentAct.EndMarked) }
+    }
+
+    fn step(m: Self, s: ContentState, a: ContentAct) -> Option<ContentState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: ContentState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conformance SUT over real extract_page on generated content streams
+// ---------------------------------------------------------------------------
+
+pub struct ContentSut {
+    pub content: str,
+    pub depth: u8,
+    pub white: bool,
+    pub mode: u8,
+    pub saved_white: bool,
+    pub saved_mode: u8,
+    pub restored: bool,
+    pub actual_depth: u8,
+    pub actual_open: bool,
+    pub actual_open_depth: u8,
+    pub actual_code: u8,
+    pub font_set: bool,
+    pub last_op: u8,
+    pub last_text_code: u8,
+    pub last_white: bool,
+    pub last_mode: u8,
+    pub last_bold: bool,
+    pub item_count: u64,
+    pub show_seq: u64,
+}
+
+priv fn new_sut() -> ContentSut {
+    ContentSut {
+        content: "", depth: 0u8, white: false, mode: 0u8,
+        saved_white: false, saved_mode: 0u8, restored: false,
+        actual_depth: 0u8, actual_open: false, actual_open_depth: 0u8,
+        actual_code: 0u8, font_set: false,
+        last_op: 0u8, last_text_code: 0u8, last_white: false,
+        last_mode: 0u8, last_bold: false,
+        item_count: 0u64, show_seq: 0u64,
+    }
+}
+
+priv fn cs_pad10(n: u64) -> str {
+    let s = ""
+    std.text.push_u64_pad_start(mut s, n, 10, std.text.Char(48))
+    s
+}
+
+priv fn cs_assemble(objects: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let offsets: Vec<u64> = []
+    for i in 0..objects.len() {
+        offsets.push(out.len())
+        out.push_u64(i + 1)
+        out.push_str(" 0 obj\n")
+        out.push_str(objects[i])
+        out.push_str("\nendobj\n")
+    }
+    let xref = out.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(objects.len() + 1)
+    out.push_str("\n0000000000 65535 f \n")
+    for i in 0..offsets.len() {
+        out.push_str(cs_pad10(offsets[i]))
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(objects.len() + 1)
+    out.push_str(" /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
+}
+
+priv fn cs_build_pdf(content: str) -> Vec<u8> {
+    let objects: Vec<str> = []
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objects.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>")
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    objects.push("<< /Length ${content.len()} >>\nstream\n${content}\nendstream")
+    cs_assemble(objects)
+}
+
+priv fn cs_clear_last(mut sut: ContentSut) {
+    sut.last_op = 0u8
+    sut.last_text_code = 0u8
+    sut.last_white = false
+    sut.last_mode = 0u8
+    sut.last_bold = false
+}
+
+priv fn cs_text_code(text: str) -> u8 {
+    if text == "A" { 1u8 }
+    else if text == "B" { 2u8 }
+    else if text == "X" { 3u8 }
+    else if text == "Y" { 4u8 }
+    else { 0u8 }
+}
+
+priv fn cs_observe_real(mut sut: ContentSut) {
+    let pdf = cs_build_pdf(sut.content)
+    let loaded = pdf_inspector.load_pdf_mem(pdf)
+    match loaded {
+        .Ok(d) => {
+            let doc = d
+            let ex = pdf_inspector.extract_page(mut doc, doc.pages[0], 1u32, false)
+            let items = ex.items
+            if items.len() > sut.item_count {
+                let item = items[items.len() - 1u64]
+                let code = cs_text_code(item.text)
+                sut.last_op = if code == 1u8 || code == 2u8 { 1u8 }
+                    else if code == 3u8 || code == 4u8 { 2u8 }
+                    else { 0u8 }
+                sut.last_text_code = code
+                sut.last_white = match item.fill_color {
+                    .Some(c) => c[0] == 255u8 && c[1] == 255u8 && c[2] == 255u8,
+                    .None => false,
+                }
+                sut.last_mode = item.render_mode ?? 0u8
+                sut.last_bold = item.is_bold
+            } else {
+                cs_clear_last(mut sut)
+            }
+            sut.item_count = items.len()
+        },
+        .Err(_) => {
+            cs_clear_last(mut sut)
+        },
+    }
+}
+
+impl verify.Sut<ContentState, ContentAct> for ContentSut {
+    fn reset(mut sut: Self) {
+        sut.content = ""
+        sut.depth = 0u8
+        sut.white = false
+        sut.mode = 0u8
+        sut.saved_white = false
+        sut.saved_mode = 0u8
+        sut.restored = false
+        sut.actual_depth = 0u8
+        sut.actual_open = false
+        sut.actual_open_depth = 0u8
+        sut.actual_code = 0u8
+        sut.font_set = false
+        cs_clear_last(mut sut)
+        sut.item_count = 0u64
+        sut.show_seq = 0u64
+    }
+
+    fn apply(mut sut: Self, a: ContentAct) fails { verify.Refused } {
+        match a {
+            ContentAct.Push => {
+                if sut.depth != 0u8 { fail verify.Refused {} }
+                sut.content = "${sut.content}q\n"
+                sut.saved_white = sut.white
+                sut.saved_mode = sut.mode
+                sut.depth = 1u8
+                sut.restored = false
+                cs_clear_last(mut sut)
+            },
+            ContentAct.Pop => {
+                if sut.depth != 1u8 { fail verify.Refused {} }
+                sut.content = "${sut.content}Q\n"
+                sut.depth = 0u8
+                sut.restored = true
+                sut.white = sut.saved_white
+                sut.mode = sut.saved_mode
+                cs_clear_last(mut sut)
+            },
+            ContentAct.SetWhite { white } => {
+                sut.content = if white { "${sut.content}1 g\n" } else { "${sut.content}0 g\n" }
+                sut.white = white
+                sut.restored = false
+                if sut.depth == 0u8 {
+                    sut.saved_white = false
+                    sut.saved_mode = 0u8
+                }
+                cs_clear_last(mut sut)
+            },
+            ContentAct.SetMode { mode } => {
+                if mode != 0u8 && mode != 2u8 { fail verify.Refused {} }
+                sut.content = if mode == 2u8 { "${sut.content}2 Tr\n" } else { "${sut.content}0 Tr\n" }
+                sut.mode = mode
+                sut.restored = false
+                if sut.depth == 0u8 {
+                    sut.saved_white = false
+                    sut.saved_mode = 0u8
+                }
+                cs_clear_last(mut sut)
+            },
+            ContentAct.Show { code } => {
+                if code < 1u8 || code > 2u8 { fail verify.Refused {} }
+                let y = 700u64 - sut.show_seq * 20u64
+                let text = if code == 1u8 { "A" } else { "B" }
+                sut.content = "${sut.content}BT /F1 10 Tf 72 ${y} Td (${text}) Tj ET\n"
+                sut.show_seq += 1u64
+                sut.font_set = true
+                if sut.actual_open {
+                    cs_clear_last(mut sut)
+                } else {
+                    sut.last_op = 1u8
+                    sut.last_text_code = code
+                    sut.last_white = sut.white
+                    sut.last_mode = sut.mode
+                    sut.last_bold = sut.mode == 2u8 && !sut.white
+                }
+            },
+            ContentAct.BeginActual { code } => {
+                if code < 1u8 || code > 2u8 || sut.actual_depth >= 2u8 || sut.actual_open {
+                    fail verify.Refused {}
+                }
+                let text = if code == 1u8 { "X" } else { "Y" }
+                sut.content = "${sut.content}/Span << /ActualText (${text}) >> BDC\n"
+                sut.actual_open = true
+                sut.actual_open_depth = sut.actual_depth + 1u8
+                sut.actual_code = code
+                sut.actual_depth += 1u8
+                cs_clear_last(mut sut)
+            },
+            ContentAct.BeginMarked => {
+                if sut.actual_depth >= 2u8 { fail verify.Refused {} }
+                sut.content = "${sut.content}/Span BMC\n"
+                sut.actual_depth += 1u8
+                cs_clear_last(mut sut)
+            },
+            ContentAct.EndMarked => {
+                if sut.actual_depth == 0u8 { fail verify.Refused {} }
+                sut.content = "${sut.content}EMC\n"
+                let closing = sut.actual_open && sut.actual_depth == sut.actual_open_depth
+                sut.actual_depth -= 1u8
+                if closing {
+                    let code = sut.actual_code
+                    sut.actual_open = false
+                    sut.actual_open_depth = 0u8
+                    sut.actual_code = 0u8
+                    sut.last_op = 2u8
+                    sut.last_text_code = 2u8 + code
+                    sut.last_white = sut.white
+                    sut.last_mode = sut.mode
+                    sut.last_bold = sut.mode == 2u8 && !sut.white && sut.font_set
+                } else {
+                    cs_clear_last(mut sut)
+                }
+            },
+        }
+        cs_observe_real(mut sut)
+    }
+
+    fn observe(sut: Self) -> ContentState {
+        ContentState {
+            depth: sut.depth, white: sut.white, mode: sut.mode,
+            saved_white: sut.saved_white, saved_mode: sut.saved_mode,
+            restored: sut.restored,
+            actual_depth: sut.actual_depth, actual_open: sut.actual_open,
+            actual_open_depth: sut.actual_open_depth, actual_code: sut.actual_code,
+            font_set: sut.font_set,
+            last_op: sut.last_op, last_text_code: sut.last_text_code,
+            last_white: sut.last_white, last_mode: sut.last_mode,
+            last_bold: sut.last_bold,
+        }
+    }
+}
+
+/// Deliberately broken SUT over the real content-stream interpreter: `bug`
+/// 1 pop does not restore paint, 2 show inside ActualText emits, 3 closing a
+/// BMC inside ActualText emits, 4 ActualText emits glyph text, 5 SetMode sets
+/// an invalid mode, 6 push past depth one.
+pub struct BrokenContentSut {
+    pub content: str,
+    pub depth: u8,
+    pub white: bool,
+    pub mode: u8,
+    pub saved_white: bool,
+    pub saved_mode: u8,
+    pub restored: bool,
+    pub actual_depth: u8,
+    pub actual_open: bool,
+    pub actual_open_depth: u8,
+    pub actual_code: u8,
+    pub font_set: bool,
+    pub last_op: u8,
+    pub last_text_code: u8,
+    pub last_white: bool,
+    pub last_mode: u8,
+    pub last_bold: bool,
+    pub item_count: u64,
+    pub show_seq: u64,
+    pub bug: u8,
+}
+
+priv fn new_broken_sut(bug: u8) -> BrokenContentSut {
+    BrokenContentSut {
+        content: "", depth: 0u8, white: false, mode: 0u8,
+        saved_white: false, saved_mode: 0u8, restored: false,
+        actual_depth: 0u8, actual_open: false, actual_open_depth: 0u8,
+        actual_code: 0u8, font_set: false,
+        last_op: 0u8, last_text_code: 0u8, last_white: false,
+        last_mode: 0u8, last_bold: false,
+        item_count: 0u64, show_seq: 0u64, bug,
+    }
+}
+
+priv fn bcs_clear_last(mut sut: BrokenContentSut) {
+    sut.last_op = 0u8
+    sut.last_text_code = 0u8
+    sut.last_white = false
+    sut.last_mode = 0u8
+    sut.last_bold = false
+}
+
+priv fn bcs_observe_real(mut sut: BrokenContentSut) {
+    let pdf = cs_build_pdf(sut.content)
+    let loaded = pdf_inspector.load_pdf_mem(pdf)
+    match loaded {
+        .Ok(d) => {
+            let doc = d
+            let ex = pdf_inspector.extract_page(mut doc, doc.pages[0], 1u32, false)
+            let items = ex.items
+            if items.len() > sut.item_count {
+                let item = items[items.len() - 1u64]
+                let code = cs_text_code(item.text)
+                sut.last_op = if code == 1u8 || code == 2u8 { 1u8 }
+                    else if code == 3u8 || code == 4u8 { 2u8 }
+                    else { 0u8 }
+                sut.last_text_code = code
+                sut.last_white = match item.fill_color {
+                    .Some(c) => c[0] == 255u8 && c[1] == 255u8 && c[2] == 255u8,
+                    .None => false,
+                }
+                sut.last_mode = item.render_mode ?? 0u8
+                sut.last_bold = item.is_bold
+            } else {
+                bcs_clear_last(mut sut)
+            }
+            sut.item_count = items.len()
+        },
+        .Err(_) => {
+            bcs_clear_last(mut sut)
+        },
+    }
+}
+
+impl verify.Sut<ContentState, ContentAct> for BrokenContentSut {
+    fn reset(mut sut: Self) {
+        sut.content = ""
+        sut.depth = 0u8
+        sut.white = false
+        sut.mode = 0u8
+        sut.saved_white = false
+        sut.saved_mode = 0u8
+        sut.restored = false
+        sut.actual_depth = 0u8
+        sut.actual_open = false
+        sut.actual_open_depth = 0u8
+        sut.actual_code = 0u8
+        sut.font_set = false
+        bcs_clear_last(mut sut)
+        sut.item_count = 0u64
+        sut.show_seq = 0u64
+    }
+
+    fn apply(mut sut: Self, a: ContentAct) fails { verify.Refused } {
+        match a {
+            ContentAct.Push => {
+                if sut.depth != 0u8 { fail verify.Refused {} }
+                sut.content = "${sut.content}q\n"
+                sut.saved_white = sut.white
+                sut.saved_mode = sut.mode
+                sut.depth = 1u8
+                sut.restored = false
+                bcs_clear_last(mut sut)
+                bcs_observe_real(mut sut)
+                if sut.bug == 6u8 { sut.depth = 2u8 }
+            },
+            ContentAct.Pop => {
+                if sut.depth != 1u8 { fail verify.Refused {} }
+                sut.content = "${sut.content}Q\n"
+                let old_white = sut.white
+                let old_mode = sut.mode
+                sut.depth = 0u8
+                sut.restored = true
+                sut.white = sut.saved_white
+                sut.mode = sut.saved_mode
+                bcs_clear_last(mut sut)
+                bcs_observe_real(mut sut)
+                if sut.bug == 1u8 {
+                    sut.white = old_white
+                    sut.mode = old_mode
+                }
+            },
+            ContentAct.SetWhite { white } => {
+                sut.content = if white { "${sut.content}1 g\n" } else { "${sut.content}0 g\n" }
+                sut.white = white
+                sut.restored = false
+                if sut.depth == 0u8 {
+                    sut.saved_white = false
+                    sut.saved_mode = 0u8
+                }
+                bcs_clear_last(mut sut)
+                bcs_observe_real(mut sut)
+            },
+            ContentAct.SetMode { mode } => {
+                if mode != 0u8 && mode != 2u8 { fail verify.Refused {} }
+                sut.content = if mode == 2u8 { "${sut.content}2 Tr\n" } else { "${sut.content}0 Tr\n" }
+                sut.mode = mode
+                sut.restored = false
+                if sut.depth == 0u8 {
+                    sut.saved_white = false
+                    sut.saved_mode = 0u8
+                }
+                bcs_clear_last(mut sut)
+                bcs_observe_real(mut sut)
+                if sut.bug == 5u8 { sut.mode = 3u8 }
+            },
+            ContentAct.Show { code } => {
+                if code < 1u8 || code > 2u8 { fail verify.Refused {} }
+                let y = 700u64 - sut.show_seq * 20u64
+                let text = if code == 1u8 { "A" } else { "B" }
+                sut.content = "${sut.content}BT /F1 10 Tf 72 ${y} Td (${text}) Tj ET\n"
+                sut.show_seq += 1u64
+                sut.font_set = true
+                if sut.actual_open {
+                    bcs_clear_last(mut sut)
+                } else {
+                    sut.last_op = 1u8
+                    sut.last_text_code = code
+                    sut.last_white = sut.white
+                    sut.last_mode = sut.mode
+                    sut.last_bold = sut.mode == 2u8 && !sut.white
+                }
+                bcs_observe_real(mut sut)
+                if sut.bug == 2u8 && sut.actual_open {
+                    sut.last_op = 1u8
+                    sut.last_text_code = code
+                    sut.last_white = sut.white
+                    sut.last_mode = sut.mode
+                    sut.last_bold = sut.mode == 2u8 && !sut.white
+                }
+            },
+            ContentAct.BeginActual { code } => {
+                if code < 1u8 || code > 2u8 || sut.actual_depth >= 2u8 || sut.actual_open {
+                    fail verify.Refused {}
+                }
+                let text = if code == 1u8 { "X" } else { "Y" }
+                sut.content = "${sut.content}/Span << /ActualText (${text}) >> BDC\n"
+                sut.actual_open = true
+                sut.actual_open_depth = sut.actual_depth + 1u8
+                sut.actual_code = code
+                sut.actual_depth += 1u8
+                bcs_clear_last(mut sut)
+                bcs_observe_real(mut sut)
+            },
+            ContentAct.BeginMarked => {
+                if sut.actual_depth >= 2u8 { fail verify.Refused {} }
+                sut.content = "${sut.content}/Span BMC\n"
+                sut.actual_depth += 1u8
+                bcs_clear_last(mut sut)
+                bcs_observe_real(mut sut)
+            },
+            ContentAct.EndMarked => {
+                if sut.actual_depth == 0u8 { fail verify.Refused {} }
+                sut.content = "${sut.content}EMC\n"
+                let closing = sut.actual_open && sut.actual_depth == sut.actual_open_depth
+                let code = sut.actual_code
+                sut.actual_depth -= 1u8
+                if closing {
+                    sut.actual_open = false
+                    sut.actual_open_depth = 0u8
+                    sut.actual_code = 0u8
+                    sut.last_op = 2u8
+                    sut.last_text_code = 2u8 + code
+                    sut.last_white = sut.white
+                    sut.last_mode = sut.mode
+                    sut.last_bold = sut.mode == 2u8 && !sut.white && sut.font_set
+                } else {
+                    bcs_clear_last(mut sut)
+                }
+                bcs_observe_real(mut sut)
+                if closing && sut.bug == 4u8 {
+                    sut.last_text_code = 1u8
+                }
+                if !closing && sut.bug == 3u8 && sut.actual_open {
+                    sut.last_op = 2u8
+                    sut.last_text_code = 2u8 + code
+                    sut.last_white = sut.white
+                    sut.last_mode = sut.mode
+                    sut.last_bold = sut.mode == 2u8 && !sut.white && sut.font_set
+                }
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> ContentState {
+        ContentState {
+            depth: sut.depth, white: sut.white, mode: sut.mode,
+            saved_white: sut.saved_white, saved_mode: sut.saved_mode,
+            restored: sut.restored,
+            actual_depth: sut.actual_depth, actual_open: sut.actual_open,
+            actual_open_depth: sut.actual_open_depth, actual_code: sut.actual_code,
+            font_set: sut.font_set,
+            last_op: sut.last_op, last_text_code: sut.last_text_code,
+            last_white: sut.last_white, last_mode: sut.last_mode,
+            last_bold: sut.last_bold,
+        }
+    }
+}
