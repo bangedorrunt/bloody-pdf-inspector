@@ -14,6 +14,7 @@ pub struct ContentState {
     pub actual_open: bool
     pub actual_open_depth: u8
     pub actual_code: u8
+    pub actual_glyphs: bool
     pub font_set: bool
     pub last_op: u8
     pub last_text_code: u8
@@ -47,7 +48,7 @@ priv fn initial_state() -> ContentState {
         depth: 0u8, white: false, mode: 0u8,
         saved_white: false, saved_mode: 0u8, restored: false,
         actual_depth: 0u8, actual_open: false, actual_open_depth: 0u8,
-        actual_code: 0u8, font_set: false,
+        actual_code: 0u8, actual_glyphs: false, font_set: false,
         last_op: 0u8, last_text_code: 0u8, last_white: false,
         last_mode: 0u8, last_bold: false,
     }
@@ -147,6 +148,7 @@ priv fn model_step(m: ContentModel, s: ContentState, a: ContentAct) -> Option<Co
             let out = clear_last(s)
             out.font_set = true
             if s.actual_open {
+                out.actual_glyphs = true
                 if m.bug == 2u8 {
                     out.last_op = 1u8
                     out.last_text_code = code
@@ -169,6 +171,7 @@ priv fn model_step(m: ContentModel, s: ContentState, a: ContentAct) -> Option<Co
             out.actual_open = true
             out.actual_open_depth = s.actual_depth + 1u8
             out.actual_code = code
+            out.actual_glyphs = false
             out.actual_depth = s.actual_depth + 1u8
             .Some(canon(out))
         },
@@ -192,7 +195,7 @@ priv fn model_step(m: ContentModel, s: ContentState, a: ContentAct) -> Option<Co
                 out.last_text_code = if m.bug == 4u8 { 1u8 } else { 2u8 + code }
                 out.last_white = s.white
                 out.last_mode = s.mode
-                out.last_bold = s.mode == 2u8 && !s.white && s.font_set
+                out.last_bold = s.mode == 2u8 && !s.white && s.actual_glyphs
                 return .Some(canon(out))
             }
             if m.bug == 3u8 && s.actual_open {
@@ -200,7 +203,7 @@ priv fn model_step(m: ContentModel, s: ContentState, a: ContentAct) -> Option<Co
                 out.last_text_code = 2u8 + s.actual_code
                 out.last_white = s.white
                 out.last_mode = s.mode
-                out.last_bold = s.mode == 2u8 && !s.white && s.font_set
+                out.last_bold = s.mode == 2u8 && !s.white && s.actual_glyphs
             }
             .Some(canon(out))
         },
@@ -271,7 +274,7 @@ priv fn model_check(s: ContentState, mut broken: Vec<verify.FailureId>) {
     if s.last_white != s.white || s.last_mode != s.mode {
         broken.push(verify.FailureId.invariant("actual-state", verify.FailureKind.Custom("bad-actual-state")))
     }
-    if s.last_bold != (s.last_mode == 2u8 && !s.last_white && s.font_set) {
+    if s.last_bold != (s.last_mode == 2u8 && !s.last_white && s.actual_glyphs) {
         broken.push(verify.FailureId.invariant("bold-rule", verify.FailureKind.Custom("bad-bold")))
     }
 }
@@ -326,6 +329,7 @@ pub struct ContentSut {
     pub actual_open: bool,
     pub actual_open_depth: u8,
     pub actual_code: u8,
+    pub actual_glyphs: bool,
     pub font_set: bool,
     pub last_op: u8,
     pub last_text_code: u8,
@@ -341,7 +345,7 @@ priv fn new_sut() -> ContentSut {
         content: "", depth: 0u8, white: false, mode: 0u8,
         saved_white: false, saved_mode: 0u8, restored: false,
         actual_depth: 0u8, actual_open: false, actual_open_depth: 0u8,
-        actual_code: 0u8, font_set: false,
+        actual_code: 0u8, actual_glyphs: false, font_set: false,
         last_op: 0u8, last_text_code: 0u8, last_white: false,
         last_mode: 0u8, last_bold: false,
         item_count: 0u64, show_seq: 0u64,
@@ -452,6 +456,7 @@ impl verify.Sut<ContentState, ContentAct> for ContentSut {
         sut.actual_open = false
         sut.actual_open_depth = 0u8
         sut.actual_code = 0u8
+        sut.actual_glyphs = false
         sut.font_set = false
         cs_clear_last(mut sut)
         sut.item_count = 0u64
@@ -507,6 +512,7 @@ impl verify.Sut<ContentState, ContentAct> for ContentSut {
                 sut.show_seq += 1u64
                 sut.font_set = true
                 if sut.actual_open {
+                    sut.actual_glyphs = true
                     cs_clear_last(mut sut)
                 } else {
                     sut.last_op = 1u8
@@ -525,6 +531,7 @@ impl verify.Sut<ContentState, ContentAct> for ContentSut {
                 sut.actual_open = true
                 sut.actual_open_depth = sut.actual_depth + 1u8
                 sut.actual_code = code
+                sut.actual_glyphs = false
                 sut.actual_depth += 1u8
                 cs_clear_last(mut sut)
             },
@@ -548,7 +555,7 @@ impl verify.Sut<ContentState, ContentAct> for ContentSut {
                     sut.last_text_code = 2u8 + code
                     sut.last_white = sut.white
                     sut.last_mode = sut.mode
-                    sut.last_bold = sut.mode == 2u8 && !sut.white && sut.font_set
+                    sut.last_bold = sut.mode == 2u8 && !sut.white && sut.actual_glyphs
                 } else {
                     cs_clear_last(mut sut)
                 }
@@ -564,6 +571,7 @@ impl verify.Sut<ContentState, ContentAct> for ContentSut {
             restored: sut.restored,
             actual_depth: sut.actual_depth, actual_open: sut.actual_open,
             actual_open_depth: sut.actual_open_depth, actual_code: sut.actual_code,
+            actual_glyphs: sut.actual_glyphs,
             font_set: sut.font_set,
             last_op: sut.last_op, last_text_code: sut.last_text_code,
             last_white: sut.last_white, last_mode: sut.last_mode,
@@ -588,6 +596,7 @@ pub struct BrokenContentSut {
     pub actual_open: bool,
     pub actual_open_depth: u8,
     pub actual_code: u8,
+    pub actual_glyphs: bool,
     pub font_set: bool,
     pub last_op: u8,
     pub last_text_code: u8,
@@ -604,7 +613,7 @@ priv fn new_broken_sut(bug: u8) -> BrokenContentSut {
         content: "", depth: 0u8, white: false, mode: 0u8,
         saved_white: false, saved_mode: 0u8, restored: false,
         actual_depth: 0u8, actual_open: false, actual_open_depth: 0u8,
-        actual_code: 0u8, font_set: false,
+        actual_code: 0u8, actual_glyphs: false, font_set: false,
         last_op: 0u8, last_text_code: 0u8, last_white: false,
         last_mode: 0u8, last_bold: false,
         item_count: 0u64, show_seq: 0u64, bug,
@@ -664,6 +673,7 @@ impl verify.Sut<ContentState, ContentAct> for BrokenContentSut {
         sut.actual_open = false
         sut.actual_open_depth = 0u8
         sut.actual_code = 0u8
+        sut.actual_glyphs = false
         sut.font_set = false
         bcs_clear_last(mut sut)
         sut.item_count = 0u64
@@ -731,6 +741,7 @@ impl verify.Sut<ContentState, ContentAct> for BrokenContentSut {
                 sut.show_seq += 1u64
                 sut.font_set = true
                 if sut.actual_open {
+                    sut.actual_glyphs = true
                     bcs_clear_last(mut sut)
                 } else {
                     sut.last_op = 1u8
@@ -757,6 +768,7 @@ impl verify.Sut<ContentState, ContentAct> for BrokenContentSut {
                 sut.actual_open = true
                 sut.actual_open_depth = sut.actual_depth + 1u8
                 sut.actual_code = code
+                sut.actual_glyphs = false
                 sut.actual_depth += 1u8
                 bcs_clear_last(mut sut)
                 bcs_observe_real(mut sut)
@@ -782,7 +794,7 @@ impl verify.Sut<ContentState, ContentAct> for BrokenContentSut {
                     sut.last_text_code = 2u8 + code
                     sut.last_white = sut.white
                     sut.last_mode = sut.mode
-                    sut.last_bold = sut.mode == 2u8 && !sut.white && sut.font_set
+                    sut.last_bold = sut.mode == 2u8 && !sut.white && sut.actual_glyphs
                 } else {
                     bcs_clear_last(mut sut)
                 }
@@ -795,7 +807,7 @@ impl verify.Sut<ContentState, ContentAct> for BrokenContentSut {
                     sut.last_text_code = 2u8 + code
                     sut.last_white = sut.white
                     sut.last_mode = sut.mode
-                    sut.last_bold = sut.mode == 2u8 && !sut.white && sut.font_set
+                    sut.last_bold = sut.mode == 2u8 && !sut.white && sut.actual_glyphs
                 }
             },
         }
@@ -808,6 +820,7 @@ impl verify.Sut<ContentState, ContentAct> for BrokenContentSut {
             restored: sut.restored,
             actual_depth: sut.actual_depth, actual_open: sut.actual_open,
             actual_open_depth: sut.actual_open_depth, actual_code: sut.actual_code,
+            actual_glyphs: sut.actual_glyphs,
             font_set: sut.font_set,
             last_op: sut.last_op, last_text_code: sut.last_text_code,
             last_white: sut.last_white, last_mode: sut.last_mode,
