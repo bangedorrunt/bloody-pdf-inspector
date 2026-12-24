@@ -1,0 +1,817 @@
+namespace pdf_inspector
+
+// Tests for src/overlong_numerals.blood, ported from the reference unit
+// tests in reference/pdf-inspector/src/overlong_numerals.rs, plus synthetic
+// fixture and property tests.
+//
+// Blood's `pdf` lexer reads an overlong integer as a `.Real` span instead
+// of dropping the object, so the reference fixtures load in Blood. Tests
+// that exercise the reference's unloaded-object path build a `DocumentView`
+// with the form (or its referenced array) left out of `loaded`, and the
+// `document_view_from_pdf` tests assert what Blood's loader actually sees.
+
+priv const OVT_TEXT: str = "BT /F1 24 Tf 72 700 Td (Drawn through the form) Tj ET"
+
+priv fn ovt_pad10(n: u64) -> str {
+    let s = ""
+    std.text.push_u64_pad_start(mut s, n, 10, std.text.Char(48))
+    s
+}
+
+/// Objects numbered from 1, written out with a classic xref table and a
+/// trailer naming the first as the catalog.
+priv fn ovt_assemble(objects: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let offsets: Vec<u64> = []
+    for i in 0..objects.len() {
+        offsets.push(out.len())
+        out.push_u64(i + 1)
+        out.push_str(" 0 obj\n")
+        out.push_str(objects[i])
+        out.push_str("\nendobj\n")
+    }
+    let xref = out.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(objects.len() + 1)
+    out.push_str("\n0000000000 65535 f \n")
+    for i in 0..offsets.len() {
+        out.push_str(ovt_pad10(offsets[i]))
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(objects.len() + 1)
+    out.push_str(" /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
+}
+
+/// The same page as `ovt_pdf_with_form`, with `objects` as objects 6, 7, ...
+priv fn ovt_pdf_with_objects(objects: Vec<str>) -> Vec<u8> {
+    let all: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> /XObject << /Fm1 6 0 R >> >> /Contents 4 0 R >>",
+        "<< /Length 35 >>\nstream\nq Q q 0 0 612 792 re W n /Fm1 Do Q\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    for i in 0..objects.len() { all.push(objects[i].clone()) }
+    ovt_assemble(all)
+}
+
+priv fn ovt_form(bbox: str, content: str) -> str {
+    "<< /Type /XObject /Subtype /Form /BBox $bbox /Resources << /Font << /F1 5 0 R >> >> /Length ${content.len()} >>\nstream\n$content\nendstream"
+}
+
+priv fn ovt_pdf_with_form(bbox: str, content: str) -> Vec<u8> {
+    ovt_pdf_with_objects([ovt_form(bbox, content)])
+}
+
+/// ±(DBL_MAX / 2) as a re-save writes it: 308 digits.
+priv fn ovt_unbounded() -> str {
+    let digits = "8988465674311578"
+    for i in 0..292u64 { digits.push("0") }
+    "-${digits} -${digits} ${digits} ${digits}"
+}
+
+/// The view the reference's lopdf loader produces for a form whose box
+/// holds overlong numerals: objects 1-5 loaded, the form unloaded.
+priv fn ovt_unloaded_form_view(bytes: [u8]) -> DocumentView {
+    DocumentView {
+        loaded: [1u32, 2u32, 3u32, 4u32, 5u32],
+        form_names: [],
+        entries: collect_xref_entries(bytes),
+        referenced_bboxes: [],
+    }
+}
+
+priv fn ovt_bbox_edges(mut d: PdfDoc, num: u32) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if form_bbox_edges(mut d, num) is .Some(e) {
+        for k in 0..4u64 { out.push(e[k]) }
+    }
+    out
+}
+
+priv fn ovt_wide_edges() -> [f64; 4] {
+    let e = UNCLIPPED_FORM_BBOX_EXTENT.to_f64()
+    [-e, -e, e, e]
+}
+
+priv fn ovt_edges_are_wide(edges: [f64; 4]) -> bool {
+    let wide = ovt_wide_edges()
+    for k in 0..4u64 {
+        if edges[k] != wide[k] { return false }
+    }
+    true
+}
+
+/// The same page, with the form's box an indirect array object kept in an
+/// object stream (as a cross-reference stream describes), so that the
+/// numerals sit in the stream's decoded bytes rather than the file.
+/// `slot_idx` is the slot the xref stream names for object 7; slot 1 makes
+/// Blood's loader reject object 7 (the stream has one member), modelling
+/// the reference's dropped array.
+priv fn ovt_pdf_with_boxed_array_in_object_stream(bbox: str, slot_idx: u16) -> Vec<u8> {
+    let form = "<< /Type /XObject /Subtype /Form /BBox 7 0 R /Resources << /Font << /F1 5 0 R >> >> /Length ${OVT_TEXT.len()} >>\nstream\n$OVT_TEXT\nendstream"
+    let member = "[ $bbox ]"
+    let header = "7 0\n"
+    let object_stream = "<< /Type /ObjStm /N 1 /First ${header.len()} /Length ${header.len() + member.len()} >>\nstream\n$header$member\nendstream"
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> /XObject << /Fm1 6 0 R >> >> /Contents 4 0 R >>",
+        "<< /Length 35 >>\nstream\nq Q q 0 0 612 792 re W n /Fm1 Do Q\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        form,
+    ]
+    let pdf = std.bytes.Bytes.with_capacity(4096)
+    pdf.push_str("%PDF-1.5\n")
+    let offsets: Vec<u64> = []
+    for i in 0..objects.len() {
+        offsets.push(pdf.len())
+        pdf.push_u64(i + 1)
+        pdf.push_str(" 0 obj\n")
+        pdf.push_str(objects[i])
+        pdf.push_str("\nendobj\n")
+    }
+    let container_offset = pdf.len()
+    pdf.push_str("8 0 obj\n")
+    pdf.push_str(object_stream)
+    pdf.push_str("\nendobj\n")
+    let xref_offset = pdf.len()
+    let rows = std.bytes.Bytes.new()
+    rows.push_byte(0)
+    rows.push_u32_be(0)
+    rows.push_u16_be(0xffff)
+    for i in 0..offsets.len() {
+        rows.push_byte(1)
+        rows.push_u32_be(offsets[i].to_u32())
+        rows.push_u16_be(0)
+    }
+    rows.push_byte(2)
+    rows.push_u32_be(8)
+    rows.push_u16_be(slot_idx)
+    rows.push_byte(1)
+    rows.push_u32_be(container_offset.to_u32())
+    rows.push_u16_be(0)
+    rows.push_byte(1)
+    rows.push_u32_be(xref_offset.to_u32())
+    rows.push_u16_be(0)
+    pdf.push_str("9 0 obj\n<< /Type /XRef /Size 10 /W [1 4 2] /Root 1 0 R /Length ${rows.len()} >>\nstream\n")
+    pdf.push_bytes(rows.view_of())
+    pdf.push_str("\nendstream\nendobj\nstartxref\n")
+    pdf.push_u64(xref_offset)
+    pdf.push_str("\n%%EOF\n")
+    pdf.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Reference tests
+// ---------------------------------------------------------------------------
+
+test "overlong_numerals: the_unloaded_forms_numerals_are_saturated_in_place" {
+    let bytes = ovt_pdf_with_form("[${ovt_unbounded()}]", OVT_TEXT)
+    let loaded = load_pdf_mem(bytes)
+    assert loaded is .Ok(_)
+    let .Ok(doc) = loaded else { return }
+    // Blood's lexer reads the 308-digit integers as .Real, so the form
+    // loads; the reference's lopdf drops it. Build the reference's view.
+    let view = ovt_unloaded_form_view(bytes)
+    let repaired = saturate_overlong_bbox_numerals(bytes, view)
+    assert repaired is .Some(_)
+    let .Some((out, count)) = repaired else { return }
+    assert count == 4
+    assert out.len() == bytes.len()
+    let differing: u64 = 0
+    for i in 0..bytes.len() { if bytes[i] != out[i] { differing += 1 } }
+    assert differing <= 4 * 308
+    let reloaded = load_pdf_mem(out)
+    assert reloaded is .Ok(_)
+    let .Ok(d2) = reloaded else { return }
+    let edges = form_bbox_edges(mut d2, 6)
+    assert edges is .Some(_)
+    let .Some(e) = edges else { return }
+    assert ovt_edges_are_wide(e)
+    let res: Result<pdf.ObjId, pdf.Error> = try { .Ok(pdf.get_obj(d2.data, mut d2.doc, 6)?) } catch { err => .Err(err) }
+    let .Ok(id) = res else { return }
+    let content = stream_bytes(mut d2, id)
+    assert content is .Ok(_)
+    let .Ok(cb) = content else { return }
+    assert std.bytes.eq(cb, std.bytes.of_str(OVT_TEXT))
+}
+
+test "overlong_numerals: document_view_from_pdf_reports_loaded_forms" {
+    let bytes = ovt_pdf_with_form("[${ovt_unbounded()}]", OVT_TEXT)
+    let loaded = load_pdf_mem(bytes)
+    assert loaded is .Ok(_)
+    let .Ok(doc) = loaded else { return }
+    let view = document_view_from_pdf(mut doc)
+    assert view.loaded.contains(6u32)
+    assert view.referenced_bboxes.len() == 0
+    // Loaded objects are never touched, so Blood's own view needs no repair.
+    assert saturate_overlong_bbox_numerals(bytes, view) is .None
+}
+
+test "overlong_numerals: a_form_that_parses_and_stream_data_are_left_alone" {
+    // A box any parser reads: nothing to do, whatever the stream holds.
+    let sevens = ""
+    for i in 0..40u64 { sevens.push("7") }
+    let long_run_in_stream = "${OVT_TEXT} % ${sevens}"
+    let bytes = ovt_pdf_with_form("[0 0 612 792]", long_run_in_stream)
+    let view = ovt_unloaded_form_view(bytes)
+    assert saturate_overlong_bbox_numerals(bytes, view) is .None
+
+    // The largest i64 still parses and is kept; one more digit does not.
+    let bytes = ovt_pdf_with_form("[0 0 9223372036854775807 92233720368547758070]", OVT_TEXT)
+    let view = ovt_unloaded_form_view(bytes)
+    let repaired = saturate_overlong_bbox_numerals(bytes, view)
+    assert repaired is .Some(_)
+    let .Some((out, count)) = repaired else { return }
+    assert count == 1
+    assert find_bytes(out, b"9223372036854775807 1000000") is .Some(_)
+
+    // An unloaded form's stream is not scanned: a long digit run there stays.
+    let bytes = ovt_pdf_with_form("[${ovt_unbounded()}]", long_run_in_stream)
+    let view = ovt_unloaded_form_view(bytes)
+    let repaired = saturate_overlong_bbox_numerals(bytes, view)
+    assert repaired is .Some(_)
+    let .Some((out, _)) = repaired else { return }
+    assert find_bytes(out, std.bytes.of_str(sevens)) is .Some(_)
+}
+
+test "overlong_numerals: header_and_numeral_scanners_read_what_they_should" {
+    assert object_header_len(b"\n6 0 obj\n<<", 6) == .Some(8u64)
+    assert object_header_len(b"16 0 obj", 6) is .None
+    assert object_header_len(b"6 0 endobj", 6) is .None
+
+    // Reals are not read; neither is anything but the box's array.
+    let nums = overlong_numerals(b" -1.5 2 99999999999999999999 ")
+    assert nums.len() == 1
+    assert nums[0].0 == 8u64 && nums[0].1 == 20u64 && !nums[0].2
+
+    // Digits inside a name, a run-on token and the object number of an
+    // indirect reference are not numerals; the numeral after them is.
+    let nums = overlong_numerals(b"/A99999999999999999999x 99999999999999999999x 99999999999999999999 0 R -99999999999999999999")
+    assert nums.len() == 1
+    assert nums[0].0 == 71u64 && nums[0].1 == 21u64 && nums[0].2
+
+    let nums = overlong_numerals(b"99999999999999999999")
+    assert nums.len() == 1
+    assert nums[0].0 == 0u64 && nums[0].1 == 20u64 && !nums[0].2
+
+    let nums = overlong_numerals(b"[99999999999999999999]")
+    assert nums.len() == 1
+    assert nums[0].0 == 1u64 && nums[0].1 == 20u64 && !nums[0].2
+
+    // A string (with a nested pair and an escaped delimiter), a hex
+    // string and a comment are blanked; the dictionary delimiters and
+    // the real key are kept, and the length does not change.
+    let raw = std.bytes.of_str("<< /A (a (nested) \\) % /BBox [ 1 ]) /B <414243> % /BBox [ 2 ]\n/BBox [ 3 ] >>")
+    let masked = mask_pdf_noise(raw)
+    assert masked.len() == raw.len()
+    assert find_bytes(masked, b"/BBox [ 1 ]") is .None
+    assert find_bytes(masked, b"/BBox [ 2 ]") is .None
+    assert find_bytes(masked, b"414243") is .None
+    assert std.bytes.starts_with(masked, b"<< /A ")
+    assert std.bytes.ends_with(masked, b">>")
+    let dict = pdf_dictionary_body(masked, 0)
+    assert dict is .Some(_)
+    let .Some((ds, de)) = dict else { return }
+    let bv = bbox_value(masked, ds, de)
+    assert bv is .Some(_)
+    let .Some(box) = bv else { return }
+    match box {
+        .Inline { start, end } => assert std.bytes.eq(masked[start..end], b" 3 "),
+        .Reference { .. } => assert false,
+    }
+    assert find_dict_key_in_body(b"/BBoxes 1 /BBox [", b"/BBox") == .Some(10u64)
+    // Keys of nested dictionaries and names in arrays are not the
+    // dictionary's own.
+    assert find_dict_key_in_body(b"/A << /BBox [1] >> /BBox [", b"/BBox") == .Some(19u64)
+    assert find_dict_key_in_body(b"/A [ /BBox ] /C 1", b"/BBox") is .None
+    assert find_dict_key_in_body(b"/R << /X << /Subtype /Image >> >> /Subtype /Form", b"/Subtype") == .Some(34u64)
+
+    let empty_view = DocumentView { loaded: [], form_names: [], entries: [], referenced_bboxes: [] }
+    let d1 = b" /Type /XObject /Subtype /Form "
+    assert names_form(d1, 0, d1.len(), empty_view)
+    let d2 = b" /Subtype /Formula "
+    assert !names_form(d2, 0, d2.len(), empty_view)
+    let d3 = b" /Subtype /Image "
+    assert !names_form(d3, 0, d3.len(), empty_view)
+    let d4 = b" /Subtype 9 0 R "
+    assert names_form(d4, 0, d4.len(), empty_view)
+    let nonform_view = DocumentView { loaded: [9u32], form_names: [], entries: [], referenced_bboxes: [] }
+    assert !names_form(d4, 0, d4.len(), nonform_view)
+    let form_view = DocumentView { loaded: [9u32], form_names: [9u32], entries: [], referenced_bboxes: [] }
+    assert names_form(d4, 0, d4.len(), form_view)
+
+    assert pdf_reference_at(b"12 3 R ", 0, 7) == .Some((12u32, 3u16))
+    assert pdf_reference_at(b"12 3 Rx", 0, 7) is .None
+    assert pdf_reference_at(b"12 R", 0, 4) is .None
+}
+
+test "overlong_numerals: only_a_forms_own_box_is_read_and_it_may_be_indirect" {
+    let bbox = ovt_unbounded()
+    // Decoys in a string and a comment, and a key spelling `stream`,
+    // all before the real box.
+    let form = "<< /Type /XObject /Subtype /Form /Note (/BBox [ $bbox ]) % /BBox [ $bbox ]\n/streamparams 1 /BBox [$bbox] /Resources << /Font << /F1 5 0 R >> >> /Length ${OVT_TEXT.len()} >>\nstream\n$OVT_TEXT\nendstream"
+    let bytes = ovt_pdf_with_objects([form])
+    let view = ovt_unloaded_form_view(bytes)
+    let repaired = saturate_overlong_bbox_numerals(bytes, view)
+    assert repaired is .Some(_)
+    let .Some((out, count)) = repaired else { return }
+    assert count == 4
+    assert out.len() == bytes.len()
+    let reloaded = load_pdf_mem(out)
+    assert reloaded is .Ok(_)
+    let .Ok(d2) = reloaded else { return }
+    let edges = form_bbox_edges(mut d2, 6)
+    assert edges is .Some(_)
+    let .Some(e) = edges else { return }
+    assert ovt_edges_are_wide(e)
+    // The string and the comment kept their digits.
+    assert find_bytes(out, std.bytes.of_str("(/BBox [ $bbox ])")) is .Some(_)
+
+    // The box as an indirect array object.
+    let form = "<< /Type /XObject /Subtype /Form /BBox 7 0 R /Resources << /Font << /F1 5 0 R >> >> /Length ${OVT_TEXT.len()} >>\nstream\n$OVT_TEXT\nendstream"
+    let bytes = ovt_pdf_with_objects([form, "[ $bbox ]"])
+    let view = DocumentView {
+        loaded: [1u32, 2u32, 3u32, 4u32, 5u32, 6u32],
+        form_names: [6u32],
+        entries: collect_xref_entries(bytes),
+        referenced_bboxes: [7u32],
+    }
+    let repaired = saturate_overlong_bbox_numerals(bytes, view)
+    assert repaired is .Some(_)
+    let .Some((out, count)) = repaired else { return }
+    assert count == 4
+    let reloaded = load_pdf_mem(out)
+    assert reloaded is .Ok(_)
+    let .Ok(d2) = reloaded else { return }
+    let edges = form_bbox_edges(mut d2, 6)
+    assert edges is .Some(_)
+    let .Some(e) = edges else { return }
+    assert ovt_edges_are_wide(e)
+
+    // A comment inside the box's array, holding digits and a `]`,
+    // neither ends the array nor counts as a numeral.
+    let form = "<< /Type /XObject /Subtype /Form /BBox [ % 99999999999999999999 ]\n$bbox ] /Resources << /Font << /F1 5 0 R >> >> /Length ${OVT_TEXT.len()} >>\nstream\n$OVT_TEXT\nendstream"
+    let bytes = ovt_pdf_with_objects([form])
+    let view = ovt_unloaded_form_view(bytes)
+    let repaired = saturate_overlong_bbox_numerals(bytes, view)
+    assert repaired is .Some(_)
+    let .Some((out, count)) = repaired else { return }
+    assert count == 4
+    assert find_bytes(out, b"% 99999999999999999999 ]") is .Some(_)
+    let reloaded = load_pdf_mem(out)
+    assert reloaded is .Ok(_)
+    let .Ok(d2) = reloaded else { return }
+    assert form_bbox_edges(mut d2, 6) is .Some(_)
+
+    // A tiling pattern with the same box is not a Form XObject.
+    let pattern = "<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [$bbox] /XStep 10 /YStep 10 /Resources << >> /Length ${OVT_TEXT.len()} >>\nstream\n$OVT_TEXT\nendstream"
+    let bytes = ovt_pdf_with_objects([pattern])
+    let view = ovt_unloaded_form_view(bytes)
+    assert saturate_overlong_bbox_numerals(bytes, view) is .None
+}
+
+test "overlong_numerals: a_referenced_box_in_an_object_stream_is_recovered_into_the_document" {
+    let bytes = ovt_pdf_with_boxed_array_in_object_stream(ovt_unbounded(), 0)
+    let loaded = load_pdf_mem(bytes)
+    assert loaded is .Ok(_)
+    let .Ok(doc) = loaded else { return }
+    let view = document_view_from_pdf(mut doc)
+    assert view.loaded.contains(6u32)
+    // Blood parses the overlong array as .Real, so object 7 loads and the
+    // reference's missing-object recovery has nothing to do.
+    assert view.loaded.contains(7u32)
+    assert view.referenced_bboxes.len() == 0
+    let rec = recover_referenced_bboxes_in_object_streams(mut doc)
+    assert rec.rewritten == 0 && rec.recovered.len() == 0
+
+    // Model the reference's lopdf view, which drops object 7: the array is
+    // recovered from the object stream's decoded bytes.
+    let view2 = DocumentView {
+        loaded: [1u32, 2u32, 3u32, 4u32, 5u32, 6u32],
+        form_names: [6u32],
+        entries: collect_xref_entries(bytes),
+        referenced_bboxes: [7u32],
+    }
+    let rec2 = recover_referenced_bboxes_in_object_streams_for_view(mut doc, view2)
+    assert rec2.rewritten == 4
+    assert rec2.recovered.len() == 1
+    assert rec2.recovered[0].obj_num == 7u32
+    let member = "[ ${ovt_unbounded()} ]"
+    assert rec2.recovered[0].body.len() == member.len()
+    let lex = pdf.Lexer.new(0, rec2.recovered[0].body.len())
+    let arena = pdf.ObjArena.new()
+    let parsed: Result<pdf.ObjId, pdf.Error> = try {
+        .Ok(pdf.parse_value(rec2.recovered[0].body, [], .Main, mut lex, mut arena, 0)?)
+    } catch { err => .Err(err) }
+    assert parsed is .Ok(_)
+    let .Ok(pid) = parsed else { return }
+    let .Array { start, len } = pdf.arena_get(arena, pid) else { return }
+    assert len == 4u32
+    let items = pdf.ObjArena.items(arena)
+    let expected: [i64; 4] = [-1_000_000, -1_000_000, 1_000_000, 1_000_000]
+    for k in 0..4u64 {
+        let .Int(n) = pdf.arena_get(arena, items[start.to_u64() + k]) else { return }
+        assert n == expected[k]
+    }
+
+    // A slot index the object stream does not hold makes Blood's loader
+    // reject object 7, so the public entry point finds and repairs it.
+    let bytes = ovt_pdf_with_boxed_array_in_object_stream(ovt_unbounded(), 1)
+    let loaded = load_pdf_mem(bytes)
+    assert loaded is .Ok(_)
+    let .Ok(doc) = loaded else { return }
+    let view = document_view_from_pdf(mut doc)
+    assert view.loaded.contains(6u32)
+    assert !view.loaded.contains(7u32)
+    assert view.referenced_bboxes.len() == 1 && view.referenced_bboxes[0] == 7u32
+    let rec = recover_referenced_bboxes_in_object_streams(mut doc)
+    assert rec.rewritten == 4
+    assert rec.recovered.len() == 1
+    assert rec.recovered[0].obj_num == 7u32
+    assert rec.recovered[0].body.len() == member.len()
+    assert find_bytes(rec.recovered[0].body, b"-1000000") is .Some(_)
+    assert find_bytes(rec.recovered[0].body, b"1000000") is .Some(_)
+
+    // An array that parses is left where it is, with nothing to count.
+    let bytes = ovt_pdf_with_boxed_array_in_object_stream("0 0 612 792", 0)
+    let loaded = load_pdf_mem(bytes)
+    assert loaded is .Ok(_)
+    let .Ok(doc) = loaded else { return }
+    let rec = recover_referenced_bboxes_in_object_streams(mut doc)
+    assert rec.rewritten == 0 && rec.recovered.len() == 0
+}
+
+test "overlong_numerals: a_form_whose_subtype_is_indirect_is_still_a_form" {
+    let bbox = ovt_unbounded()
+    // The loaded form's `/Subtype` is a reference to a name object;
+    // its box is an array object that does not load.
+    let form = "<< /Type /XObject /Subtype 8 0 R /BBox 7 0 R /Resources << /Font << /F1 5 0 R >> >> /Length ${OVT_TEXT.len()} >>\nstream\n$OVT_TEXT\nendstream"
+    let bytes = ovt_pdf_with_objects([form, "[ $bbox ]", "/Form"])
+    let view = DocumentView {
+        loaded: [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 8u32],
+        form_names: [8u32],
+        entries: collect_xref_entries(bytes),
+        referenced_bboxes: [7u32],
+    }
+    let repaired = saturate_overlong_bbox_numerals(bytes, view)
+    assert repaired is .Some(_)
+    let .Some((out, count)) = repaired else { return }
+    assert count == 4
+    let reloaded = load_pdf_mem(out)
+    assert reloaded is .Ok(_)
+    let .Ok(d2) = reloaded else { return }
+    assert form_bbox_edges(mut d2, 6) is .Some(_)
+
+    // An unloaded form may store its `/Subtype` the same way.
+    let form = "<< /Type /XObject /Subtype 7 0 R /BBox [ $bbox ] /Resources << /Font << /F1 5 0 R >> >> /Length ${OVT_TEXT.len()} >>\nstream\n$OVT_TEXT\nendstream"
+    let bytes = ovt_pdf_with_objects([form, "/Form"])
+    let view = DocumentView {
+        loaded: [1u32, 2u32, 3u32, 4u32, 5u32, 7u32],
+        form_names: [7u32],
+        entries: collect_xref_entries(bytes),
+        referenced_bboxes: [],
+    }
+    let repaired = saturate_overlong_bbox_numerals(bytes, view)
+    assert repaired is .Some(_)
+    let .Some((out, count)) = repaired else { return }
+    assert count == 4
+    let reloaded = load_pdf_mem(out)
+    assert reloaded is .Ok(_)
+    let .Ok(d2) = reloaded else { return }
+    assert form_bbox_edges(mut d2, 6) is .Some(_)
+
+    // A `/Subtype` reference to an object the document does not hold
+    // is taken for the form's; one that resolves to another name is not.
+    let form = "<< /Type /XObject /Subtype 9 0 R /BBox [ $bbox ] /Resources << /Font << /F1 5 0 R >> >> /Length ${OVT_TEXT.len()} >>\nstream\n$OVT_TEXT\nendstream"
+    let bytes = ovt_pdf_with_objects([form])
+    let view = ovt_unloaded_form_view(bytes)
+    let repaired = saturate_overlong_bbox_numerals(bytes, view)
+    assert repaired is .Some(_)
+    let .Some((_, count)) = repaired else { return }
+    assert count == 4
+
+    let form = "<< /Type /XObject /Subtype 7 0 R /BBox [ $bbox ] /Resources << /Font << /F1 5 0 R >> >> /Length ${OVT_TEXT.len()} >>\nstream\n$OVT_TEXT\nendstream"
+    let bytes = ovt_pdf_with_objects([form, "/Image"])
+    let view = DocumentView {
+        loaded: [1u32, 2u32, 3u32, 4u32, 5u32, 7u32],
+        form_names: [],
+        entries: collect_xref_entries(bytes),
+        referenced_bboxes: [],
+    }
+    assert saturate_overlong_bbox_numerals(bytes, view) is .None
+
+    // Blood's own view loads all three objects; the name /Form is recorded.
+    let form = "<< /Type /XObject /Subtype 8 0 R /BBox 7 0 R /Resources << /Font << /F1 5 0 R >> >> /Length ${OVT_TEXT.len()} >>\nstream\n$OVT_TEXT\nendstream"
+    let bytes = ovt_pdf_with_objects([form, "[ $bbox ]", "/Form"])
+    let loaded = load_pdf_mem(bytes)
+    assert loaded is .Ok(_)
+    let .Ok(doc) = loaded else { return }
+    let view = document_view_from_pdf(mut doc)
+    assert view.loaded.contains(6u32) && view.loaded.contains(7u32) && view.loaded.contains(8u32)
+    assert view.form_names.contains(8u32)
+    assert view.referenced_bboxes.len() == 0
+}
+
+test "overlong_numerals: the_form_is_found_behind_any_number_of_other_unloaded_objects" {
+    // Three hundred objects the table lists before the form fail to
+    // parse for their own reasons; the form's box is still repaired.
+    let junk = "<< /Value 99999999999999999999999 >>"
+    let objects: Vec<str> = []
+    for i in 0..300u64 { objects.push(junk.clone()) }
+    let form = "<< /Type /XObject /Subtype /Form /BBox [ ${ovt_unbounded()} ] /Resources << /Font << /F1 5 0 R >> >> /Length ${OVT_TEXT.len()} >>\nstream\n$OVT_TEXT\nendstream"
+    objects.push(form)
+    let form_number = 5u32 + objects.len().to_u32()
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> /XObject << /Fm1 $form_number 0 R >> >> /Contents 4 0 R >>"
+    let all: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        page,
+        "<< /Length 35 >>\nstream\nq Q q 0 0 612 792 re W n /Fm1 Do Q\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    for i in 0..objects.len() { all.push(objects[i].clone()) }
+    let bytes = ovt_assemble(all)
+    let loaded = load_pdf_mem(bytes)
+    assert loaded is .Ok(_)
+    let .Ok(doc) = loaded else { return }
+    // Blood parses the junk objects too; the reference's lopdf drops them.
+    let view = document_view_from_pdf(mut doc)
+    assert view.loaded.len() == 306
+    let unloaded = DocumentView {
+        loaded: [1u32, 2u32, 3u32, 4u32, 5u32],
+        form_names: [],
+        entries: collect_xref_entries(bytes),
+        referenced_bboxes: [],
+    }
+    let repaired = saturate_overlong_bbox_numerals(bytes, unloaded)
+    assert repaired is .Some(_)
+    let .Some((out, count)) = repaired else { return }
+    assert count == 4
+    let reloaded = load_pdf_mem(out)
+    assert reloaded is .Ok(_)
+    let .Ok(d2) = reloaded else { return }
+    assert form_bbox_edges(mut d2, form_number) is .Some(_)
+}
+
+test "overlong_numerals: a_nested_dictionarys_key_is_not_the_forms" {
+    let bbox = ovt_unbounded()
+    // A pattern's box inside the form's own Resources precedes the
+    // form's box: the form's is repaired, the pattern's is untouched.
+    let form = "<< /Type /XObject /Subtype /Form /Resources << /Font << /F1 5 0 R >> /Pattern << /P1 << /PatternType 2 /BBox [ 0 0 10 10 ] >> >> >> /BBox [ $bbox ] /Length ${OVT_TEXT.len()} >>\nstream\n$OVT_TEXT\nendstream"
+    let bytes = ovt_pdf_with_objects([form])
+    let view = ovt_unloaded_form_view(bytes)
+    let repaired = saturate_overlong_bbox_numerals(bytes, view)
+    assert repaired is .Some(_)
+    let .Some((out, count)) = repaired else { return }
+    assert count == 4
+    assert find_bytes(out, b"/BBox [ 0 0 10 10 ]") is .Some(_)
+    let reloaded = load_pdf_mem(out)
+    assert reloaded is .Ok(_)
+    let .Ok(d2) = reloaded else { return }
+    assert form_bbox_edges(mut d2, 6) is .Some(_)
+
+    // The numerals only in a nested box: not the form's, left alone.
+    let form = "<< /Type /XObject /Subtype /Form /Resources << /Pattern << /P1 << /PatternType 2 /BBox [ $bbox ] >> >> >> /Length ${OVT_TEXT.len()} >>\nstream\n$OVT_TEXT\nendstream"
+    let bytes = ovt_pdf_with_objects([form])
+    let view = ovt_unloaded_form_view(bytes)
+    assert saturate_overlong_bbox_numerals(bytes, view) is .None
+
+    // A `/Subtype /Form` inside a nested dictionary does not make the
+    // object a form.
+    let pattern = "<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /XStep 10 /YStep 10 /Resources << /XObject << /Im1 << /Subtype /Form >> >> >> /BBox [ $bbox ] /Length ${OVT_TEXT.len()} >>\nstream\n$OVT_TEXT\nendstream"
+    let bytes = ovt_pdf_with_objects([pattern])
+    let view = ovt_unloaded_form_view(bytes)
+    assert saturate_overlong_bbox_numerals(bytes, view) is .None
+}
+
+test "overlong_numerals: document_view_reports_missing_referenced_bbox" {
+    let form = "<< /Type /XObject /Subtype /Form /BBox 7 0 R /Resources << /Font << /F1 5 0 R >> >> /Length ${OVT_TEXT.len()} >>\nstream\n$OVT_TEXT\nendstream"
+    // Object 7 is an unclosed array, so Blood's parser drops it.
+    let bytes = ovt_pdf_with_objects([form, "[ 0 0 612 792"])
+    let loaded = load_pdf_mem(bytes)
+    assert loaded is .Ok(_)
+    let .Ok(doc) = loaded else { return }
+    let view = document_view_from_pdf(mut doc)
+    assert view.loaded.contains(6u32)
+    assert !view.loaded.contains(7u32)
+    assert view.referenced_bboxes.len() == 1 && view.referenced_bboxes[0] == 7u32
+    let referenced = boxes_referenced_by_loaded_forms(mut doc)
+    assert referenced.len() == 1 && referenced[0] == 7u32
+}
+
+test "overlong_numerals: object_stream_members_computes_spans_in_one_pass" {
+    // Unsorted offsets, shared start offset (10 and 11 both at +5),
+    // duplicate object number (12 overwritten by later offset), and
+    // an out-of-bounds offset (99 at +500).
+    let header = std.bytes.of_str("10 5 12 12 11 5 13 0 12 15 99 500 ")
+    let first = header.len()
+    let content = header.clone()
+    for i in 0..20u64 { content.push(' ') }
+    let members = object_stream_members_with_first(first, content)
+    assert members is .Some(_)
+    let .Some(m) = members else { return }
+    let s13 = m.lookup(13u32)
+    assert s13 is .Some(_)
+    let .Some(v13) = s13 else { return }
+    assert v13.0 == first && v13.1 == first + 5
+    let s10 = m.lookup(10u32)
+    assert s10 is .Some(_)
+    let .Some(v10) = s10 else { return }
+    assert v10.0 == first + 5 && v10.1 == first + 12
+    let s11 = m.lookup(11u32)
+    assert s11 is .Some(_)
+    let .Some(v11) = s11 else { return }
+    assert v11.0 == first + 5 && v11.1 == first + 12
+    let s12 = m.lookup(12u32)
+    assert s12 is .Some(_)
+    let .Some(v12) = s12 else { return }
+    assert v12.0 == first + 15 && v12.1 == first + 20
+    assert m.lookup(99u32) is .None
+
+    // A single member larger than OV_MAX_OBJECT_SPAN is clamped.
+    let header = std.bytes.of_str("7 0 ")
+    let first = header.len()
+    let large = header.clone()
+    std.Vec.resize_u8(mut large, first + OV_MAX_OBJECT_SPAN + 128, ' ')
+    let members = object_stream_members_with_first(first, large)
+    assert members is .Some(_)
+    let .Some(m) = members else { return }
+    let s7 = m.lookup(7u32)
+    assert s7 is .Some(_)
+    let .Some(v7) = s7 else { return }
+    assert v7.0 == first && v7.1 == first + OV_MAX_OBJECT_SPAN
+}
+
+test "overlong_numerals: object_stream_members_caps_count_to_body_length" {
+    // Exact boundary: 3 members for a 3-byte body succeeds.
+    let header = std.bytes.of_str("1 0 2 1 3 2 ")
+    let first = header.len()
+    let content = header.clone()
+    content.push('0')
+    content.push(' ')
+    content.push('1')
+    let members = object_stream_members_with_first(first, content)
+    assert members is .Some(_)
+    let .Some(m) = members else { return }
+    assert m.len() == 3
+
+    // One more member than the body has bytes is rejected.
+    let header = std.bytes.of_str("1 0 2 0 3 0 4 0 ")
+    let first = header.len()
+    let content = header.clone()
+    content.push('0')
+    content.push(' ')
+    content.push('1')
+    assert object_stream_members_with_first(first, content) is .None
+
+    // Empty body with a non-empty header is rejected; empty header is empty.
+    let header = std.bytes.of_str("1 0 ")
+    assert object_stream_members_with_first(header.len(), header) is .None
+    let empty = object_stream_members_with_first(0, b"")
+    assert empty is .Some(_)
+    let .Some(em) = empty else { return }
+    assert em.len() == 0
+}
+
+test "overlong_numerals: object_stream_members_handles_many_members_without_quadratic_scan" {
+    let count: u64 = 50_000
+    let header = ""
+    for i in 0..count {
+        std.text.push_u64(mut header, i + 1)
+        header.push(" ")
+        std.text.push_u64(mut header, i * 2)
+        header.push(" ")
+    }
+    let first = header.len()
+    let content = std.bytes.of_str(header)
+    std.Vec.resize_u8(mut content, first + count * 2, '0')
+    let members = object_stream_members_with_first(first, content)
+    assert members is .Some(_)
+    let .Some(m) = members else { return }
+    assert m.len() == count
+    let s1 = m.lookup(1u32)
+    assert s1 is .Some(_)
+    let .Some(v1) = s1 else { return }
+    assert v1.0 == first && v1.1 == first + 2
+    let s_last = m.lookup(count.to_u32())
+    assert s_last is .Some(_)
+    let .Some(v_last) = s_last else { return }
+    assert v_last.0 == first + (count - 1) * 2 && v_last.1 == first + count * 2
+
+    // Identical offsets are also resolved in one pass.
+    let same_header = ""
+    for i in 0..count {
+        std.text.push_u64(mut same_header, i + 1)
+        same_header.push(" 0 ")
+    }
+    let first = same_header.len()
+    let same_content = std.bytes.of_str(same_header)
+    std.Vec.resize_u8(mut same_content, first + count, '0')
+    let members = object_stream_members_with_first(first, same_content)
+    assert members is .Some(_)
+    let .Some(m) = members else { return }
+    assert m.len() == count
+    let expected_end = std.num.min<u64>(first + count, first + OV_MAX_OBJECT_SPAN)
+    let s1 = m.lookup(1u32)
+    assert s1 is .Some(_)
+    let .Some(v1) = s1 else { return }
+    assert v1.0 == first && v1.1 == expected_end
+    let s_last = m.lookup(count.to_u32())
+    assert s_last is .Some(_)
+    let .Some(v_last) = s_last else { return }
+    assert v_last.0 == first && v_last.1 == expected_end
+}
+
+// ---------------------------------------------------------------------------
+// Property tests
+// ---------------------------------------------------------------------------
+
+test "property: overlong_numerals scanner never traps and reports in-bounds tokens" {
+    verify.property(seed: 221, trials: 120) { mut t =>
+        let n: u64 = t.uint_span(0u64, 200u64)
+        let raw: Vec<u8> = t.bytes(n)
+        let ok: bool = true
+        let found = overlong_numerals(raw)
+        for i in 0..found.len() {
+            let s = found[i].0
+            let l = found[i].1
+            if s > raw.len() || l > raw.len() - s { ok = false }
+            if l == 0 { ok = false }
+        }
+        let after: u64 = t.uint_span(0u64, n + 1u64)
+        let re = reference_end(raw, after)
+        if re is .Some(p) {
+            if p > raw.len() { ok = false }
+        }
+        ok
+    }
+}
+
+test "property: saturate_overlong_bbox_numerals preserves length and only changes numerals" {
+    verify.property(seed: 222, trials: 40) { mut t =>
+        let digits: u64 = t.uint_span(20u64, 40u64)
+        let neg = t.bool()
+        let num = ""
+        if neg { num.push("-") }
+        num.push("9")
+        for i in 0..digits { num.push("9") }
+        let bbox = "[$num 0 0 0]"
+        let bytes = ovt_pdf_with_form(bbox, OVT_TEXT)
+        let view = ovt_unloaded_form_view(bytes)
+        let ok: bool = true
+        let res = saturate_overlong_bbox_numerals(bytes, view)
+        if res is .Some((out, count)) {
+            if count != 1u64 { ok = false }
+            if out.len() != bytes.len() { ok = false }
+            let differing: u64 = 0
+            for i in 0..bytes.len() { if bytes[i] != out[i] { differing += 1 } }
+            if differing > digits + 1u64 { ok = false }
+            let reloaded = load_pdf_mem(out)
+            if reloaded is .Ok(d2) {
+                let edges = form_bbox_edges(mut d2, 6)
+                if edges is .Some(e) {
+                    let ext = UNCLIPPED_FORM_BBOX_EXTENT.to_f64()
+                    let expected0 = if neg { -ext } else { ext }
+                    if e[0] != expected0 { ok = false }
+                    if e[1] != 0.0 || e[2] != 0.0 || e[3] != 0.0 { ok = false }
+                } else {
+                    ok = false
+                }
+            } else {
+                ok = false
+            }
+        } else {
+            ok = false
+        }
+        ok
+    }
+}
+
+test "property: object_stream_members spans are ordered and bounded" {
+    verify.property(seed: 223, trials: 100) { mut t =>
+        let n: u64 = t.uint_span(0u64, 200u64)
+        let raw: Vec<u8> = t.bytes(n)
+        let first: u64 = t.uint_span(0u64, n + 1u64)
+        let ok: bool = true
+        let members = object_stream_members_with_first(first, raw)
+        if members is .Some(m) {
+            let keys = m.keys_view()
+            for i in 0..keys.len() {
+                if m.lookup(keys[i]) is .Some(span) {
+                    if span.0 > raw.len() || span.1 > raw.len() || span.0 > span.1 { ok = false }
+                    if span.1 - span.0 > OV_MAX_OBJECT_SPAN { ok = false }
+                } else {
+                    ok = false
+                }
+            }
+        }
+        ok
+    }
+}

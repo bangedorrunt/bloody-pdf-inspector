@@ -1,0 +1,520 @@
+namespace pdf_inspector
+
+// Repair of Form XObjects whose `/BBox` has no area.
+//
+// Ported from reference/pdf-inspector/src/form_bbox_repair.rs (pin fb599f2).
+//
+// A form XObject's `/BBox` clips its content. Some producers write a
+// zero-area box — `/BBox [0 0 0 0]` — on a form that holds a whole page's
+// content, typically when re-saving another producer's file, and draw the
+// page through it. Taken as the clip it declares, the box hides the form
+// entirely. The producer plainly meant no clip at all, so such a box is
+// widened to one that clips nothing. A box with an area, however small, is a
+// clip the producer meant and is left as written.
+//
+// Two interfaces are provided:
+//
+// - `degenerate_form_bboxes(mut d: PdfDoc) -> Vec<u32>` inspects a loaded
+//   Blood `PdfDoc` through the public `pdf` package API and returns the
+//   object numbers of Form XObjects whose `/BBox` is four finite numbers
+//   spanning no width or no height. It does not mutate the document (the
+//   `pdf` package arena has no public object replacement).
+// - `widen_degenerate_form_bboxes_bytes(buffer: [u8]) -> Option<(Vec<u8>, u64)>`
+//   is a byte-level rewrite: it appends a new unclipped `/BBox` array object
+//   for each degenerate form, patches the form's `/BBox` value in place to
+//   reference it (padded with spaces so no offset moves), and appends an
+//   incremental classic xref section with `/Prev` linking to the previous
+//   xref. The returned buffer copies the input, patches each `/BBox` value in
+//   place at the same byte length (so no offset moves), and loads through
+//   `load_pdf_mem` / `pdf.parse_doc` with the widened boxes.
+
+/// Half-extent, in form space, of the box a zero-area `/BBox` is widened
+/// to. Far outside any page or scaled form content, and a plain integer
+/// every reader accepts.
+pub const UNCLIPPED_FORM_BBOX_EXTENT: i64 = 1_000_000
+
+priv const FB_MAX_OBJECT_SPAN: u64 = 64 * 1024
+
+/// The `/BBox` that clips nothing, as integers.
+pub fn unclipped_bbox_ints() -> [i64; 4] {
+    let e = UNCLIPPED_FORM_BBOX_EXTENT
+    [-e, -e, e, e]
+}
+
+/// The `/BBox` that clips nothing, as `f64` edges.
+pub fn unclipped_bbox_edges() -> [f64; 4] {
+    let e = UNCLIPPED_FORM_BBOX_EXTENT
+    [-e.to_f64(), -e.to_f64(), e.to_f64(), e.to_f64()]
+}
+
+/// The `/BBox` that clips nothing, as PDF array text.
+pub fn unclipped_bbox_text() -> str {
+    let e = UNCLIPPED_FORM_BBOX_EXTENT
+    "[-$e -$e $e $e]"
+}
+
+/// Whether four finite edges span no width or no height.
+pub fn is_degenerate_bbox_edges(edges: [f64; 4]) -> bool {
+    edges[2] == edges[0] || edges[3] == edges[1]
+}
+
+// ---------------------------------------------------------------------------
+// PdfDoc inspection
+// ---------------------------------------------------------------------------
+
+priv fn fb_bbox_edges_of_object(mut d: PdfDoc, id: pdf.ObjId) -> Option<[f64; 4]> {
+    let .Stream { dict, .. } = pdf.arena_get(d.doc.arena, id) else { return .None }
+    let .Some(bid) = dict_get(mut d, dict, "BBox") else { return .None }
+    let brid = pdf.resolve_obj(d.data, mut d.doc, bid) ?? bid
+    let .Array { start, len } = pdf.arena_get(d.doc.arena, brid) else { return .None }
+    if len != 4u32 { return .None }
+    let item_ids: Vec<pdf.ObjId> = []
+    {
+        let items = d.doc.arena.items.view_of()
+        for k in 0..4u64 { item_ids.push(items[start.to_u64() + k]) }
+    }
+    let edges: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for k in 0..4u64 {
+        let item = item_ids[k]
+        let rid = pdf.resolve_obj(d.data, mut d.doc, item) ?? item
+        match pdf.arena_get(d.doc.arena, rid) {
+            .Int(n) => edges[k] = n.to_f64(),
+            .Real(sp) => {
+                let s = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+                let f = std.num.parse_f64(s) catch { std.Malformed { .. } => return .None }
+                if !std.f64.is_finite(f) { return .None }
+                edges[k] = f
+            },
+            _ => return .None,
+        }
+    }
+    .Some(edges)
+}
+
+priv fn fb_is_form_with_degenerate_bbox(mut d: PdfDoc, id: pdf.ObjId) -> bool {
+    let .Stream { dict, .. } = pdf.arena_get(d.doc.arena, id) else { return false }
+    let .Some(sid) = dict_get(mut d, dict, "Subtype") else { return false }
+    let srid = pdf.resolve_obj(d.data, mut d.doc, sid) ?? sid
+    let is_form = match pdf.arena_get(d.doc.arena, srid) {
+        .Name(sp) => pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp) == "Form",
+        _ => false,
+    }
+    if !is_form { return false }
+    let .Some(edges) = fb_bbox_edges_of_object(mut d, id) else { return false }
+    is_degenerate_bbox_edges(edges)
+}
+
+/// Object numbers of loaded Form XObjects in `d` whose `/BBox` — direct or
+/// an indirect reference, its numbers direct or indirect — is four finite
+/// numbers spanning no width or no height. Sorted ascending.
+pub fn degenerate_form_bboxes(mut d: PdfDoc) -> Vec<u32> {
+    let entries = collect_xref_entries(d.data)
+    let out: Vec<u32> = []
+    for i in 0..entries.len() {
+        let num = entries[i].obj_num
+        let res: Result<pdf.ObjId, pdf.Error> = try { .Ok(pdf.get_obj(d.data, mut d.doc, num)?) } catch { e => .Err(e) }
+        let .Ok(id) = res else { continue }
+        if fb_is_form_with_degenerate_bbox(mut d, id) { out.push(num) }
+    }
+    out
+}
+
+/// The `/BBox` edges of object `obj_num` when it is a stream with a
+/// four-number `/BBox` array (direct or indirect), or `None`.
+pub fn form_bbox_edges(mut d: PdfDoc, obj_num: u32) -> Option<[f64; 4]> {
+    let res: Result<pdf.ObjId, pdf.Error> = try { .Ok(pdf.get_obj(d.data, mut d.doc, obj_num)?) } catch { e => .Err(e) }
+    let .Ok(id) = res else { return .None }
+    fb_bbox_edges_of_object(mut d, id)
+}
+
+// ---------------------------------------------------------------------------
+// Byte-level rewrite
+// ---------------------------------------------------------------------------
+
+priv fn fb_skip_ws(buf: [u8], pos0: u64) -> u64 {
+    let pos = pos0
+    while pos < buf.len() && (buf[pos] == ' ' || buf[pos] == '\t' || buf[pos] == '\n' || buf[pos] == '\r' || buf[pos] == 0x0C) { pos += 1 }
+    pos
+}
+
+priv fn fb_count_ws(buf: [u8], from: u64, to: u64) -> u64 {
+    let pos = from
+    while pos < to && pos < buf.len() && (buf[pos] == ' ' || buf[pos] == '\t' || buf[pos] == '\n' || buf[pos] == '\r' || buf[pos] == 0x0C) { pos += 1 }
+    pos - from
+}
+
+priv fn fb_starts_with_at(buf: [u8], pos: u64, needle: [u8]) -> bool {
+    if pos > buf.len() || needle.len() > buf.len() - pos { return false }
+    std.bytes.eq(buf[pos..(pos + needle.len())], needle)
+}
+
+priv fn fb_find_entry(entries: [XrefObjectEntry], num: u32) -> Option<XrefObjectEntry> {
+    let lo: u64 = 0
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let e = entries[mid]
+        if e.obj_num == num { return .Some(e) }
+        if e.obj_num < num { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn fb_span_for_entry(buffer: [u8], offsets: [u64], entry: XrefObjectEntry) -> Option<(u64, u64)> {
+    if entry.compressed_container is .Some(_) { return .None }
+    let start = entry.offset
+    if start >= buffer.len() { return .None }
+    // First offset strictly greater than start.
+    let lo: u64 = 0
+    let hi: u64 = offsets.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if offsets[mid] <= start { lo = mid + 1 } else { hi = mid }
+    }
+    let next = if lo < offsets.len() { offsets[lo] } else { buffer.len() }
+    let end = std.num.min<u64>(std.num.min<u64>(next, buffer.len()), start.saturating_add(FB_MAX_OBJECT_SPAN))
+    if end <= start { return .None }
+    .Some((start, end))
+}
+
+priv fn fb_object_at(buffer: [u8], entries: [XrefObjectEntry], offsets: [u64], num: u32) -> Option<(Vec<u8>, u64, u64, u64)> {
+    let .Some(entry) = fb_find_entry(entries, num) else { return .None }
+    let .Some(span) = fb_span_for_entry(buffer, offsets, entry) else { return .None }
+    let masked = mask_pdf_noise(buffer[span.0..span.1])
+    let .Some(header_len) = object_header_len(masked, num) else { return .None }
+    .Some((masked, span.0, header_len, span.1))
+}
+
+priv fn fb_subtype_is_form_bytes(buffer: [u8], entries: [XrefObjectEntry], offsets: [u64], num: u32) -> bool {
+    let .Some(entry) = fb_find_entry(entries, num) else { return true }
+    if entry.compressed_container is .Some(_) { return false }
+    let .Some((masked, _start, header_len, _end)) = fb_object_at(buffer, entries, offsets, num) else { return false }
+    let pos = fb_skip_ws(masked, header_len)
+    if fb_starts_with_at(masked, pos, b"/Form")
+        && !(pos + 5 < masked.len() && is_pdf_regular(masked[pos + 5]))
+    {
+        return true
+    }
+    false
+}
+
+priv fn fb_names_form_bytes(buffer: [u8], entries: [XrefObjectEntry], offsets: [u64], masked: [u8], ds: u64, de: u64) -> bool {
+    let pos = ds
+    while pos < de {
+        let .Some(rel) = find_dict_key_in_body(masked[pos..de], b"/Subtype") else { return false }
+        let after = pos + rel + 8
+        if after > de { return false }
+        let value = after + fb_count_ws(masked, after, de)
+        if fb_starts_with_at(masked, value, b"/Form")
+            && !(value + 5 < masked.len() && is_pdf_regular(masked[value + 5]))
+        {
+            return true
+        }
+        if pdf_reference_at(masked, value, de) is .Some((num, _gen)) {
+            if fb_subtype_is_form_bytes(buffer, entries, offsets, num) { return true }
+        }
+        pos = after
+    }
+    false
+}
+
+priv fn fb_ref_end(masked: [u8], pos0: u64, end: u64) -> Option<u64> {
+    if pos0 > end || end > masked.len() { return .None }
+    let pos = pos0
+    let d1 = 0
+    while pos + d1 < end && masked[pos + d1] >= '0' && masked[pos + d1] <= '9' { d1 += 1 }
+    if d1 == 0 { return .None }
+    pos += d1
+    let w1 = fb_count_ws(masked, pos, end)
+    if w1 == 0 { return .None }
+    pos += w1
+    let d2 = 0
+    while pos + d2 < end && masked[pos + d2] >= '0' && masked[pos + d2] <= '9' { d2 += 1 }
+    if d2 == 0 { return .None }
+    pos += d2
+    pos += fb_count_ws(masked, pos, end)
+    if pos < masked.len() && masked[pos] == 'R'
+        && !(pos + 1 < masked.len() && is_pdf_regular(masked[pos + 1]))
+    {
+        .Some(pos + 1)
+    } else {
+        .None
+    }
+}
+
+priv fn fb_parse_number_at(masked: [u8], pos0: u64, end: u64) -> Option<(f64, u64)> {
+    let pos = fb_skip_ws(masked, pos0)
+    if pos >= end { return .None }
+    let start = pos
+    if masked[pos] == '+' || masked[pos] == '-' { pos += 1 }
+    let d0 = pos
+    while pos < end && masked[pos] >= '0' && masked[pos] <= '9' { pos += 1 }
+    let digits = pos - d0
+    if pos < end && masked[pos] == '.' {
+        pos += 1
+        let f0 = pos
+        while pos < end && masked[pos] >= '0' && masked[pos] <= '9' { pos += 1 }
+        digits += pos - f0
+    }
+    if digits == 0 { return .None }
+    let token = std.bytes.to_str_ascii(masked[start..pos]) catch { std.Malformed { .. } => return .None }
+    let f = std.num.parse_f64(token) catch { std.Malformed { .. } => return .None }
+    .Some((f, pos))
+}
+
+priv fn fb_resolve_number_object(buffer: [u8], entries: [XrefObjectEntry], offsets: [u64], num: u32) -> Option<f64> {
+    let .Some((masked, _start, header_len, _end)) = fb_object_at(buffer, entries, offsets, num) else { return .None }
+    let .Some((f, _)) = fb_parse_number_at(masked, header_len, masked.len()) else { return .None }
+    .Some(f)
+}
+
+priv fn fb_read_bbox_numbers(buffer: [u8], entries: [XrefObjectEntry], offsets: [u64], masked: [u8], array_start: u64, array_end: u64) -> Option<[f64; 4]> {
+    let edges: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let pos = array_start
+    for k in 0..4u64 {
+        pos = fb_skip_ws(masked, pos)
+        if pos >= array_end { return .None }
+        if pdf_reference_at(masked, pos, array_end) is .Some((num, _gen)) {
+            let .Some(f) = fb_resolve_number_object(buffer, entries, offsets, num) else { return .None }
+            if !std.f64.is_finite(f) { return .None }
+            edges[k] = f
+            let .Some(re) = fb_ref_end(masked, pos, array_end) else { return .None }
+            pos = re
+        } else {
+            let .Some((f, np)) = fb_parse_number_at(masked, pos, array_end) else { return .None }
+            if !std.f64.is_finite(f) { return .None }
+            edges[k] = f
+            pos = np
+        }
+    }
+    pos = fb_skip_ws(masked, pos)
+    if pos != array_end { return .None }
+    .Some(edges)
+}
+
+@derive(Copy)
+priv enum FbBBoxValue {
+    Inline { array_start: u64, array_end: u64, value_start: u64, value_end: u64 }
+    Indirect { array_obj_num: u32, value_start: u64, value_end: u64 }
+}
+
+priv fn fb_bbox_value_span(masked: [u8], ds: u64, de: u64) -> Option<FbBBoxValue> {
+    let .Some(rel) = find_dict_key_in_body(masked[ds..de], b"/BBox") else { return .None }
+    let after = ds + rel + 5
+    if after > de { return .None }
+    let value = after + fb_count_ws(masked, after, de)
+    if value >= de { return .None }
+    if masked[value] == '[' {
+        let .Some(array) = pdf_array_body(masked, value) else { return .None }
+        if array.1 > de { return .None }
+        return .Some(.Inline { array_start: array.0, array_end: array.1, value_start: value, value_end: array.1 + 1 })
+    }
+    let .Some((num, _gen)) = pdf_reference_at(masked, value, de) else { return .None }
+    let .Some(ref_end) = fb_ref_end(masked, value, de) else { return .None }
+    .Some(.Indirect { array_obj_num: num, value_start: value, value_end: ref_end })
+}
+
+@derive(Copy)
+priv struct FbFormRepair {
+    form_num: u32
+    form_offset: u64
+    dict_end_abs: u64
+    bbox_value_start: u64
+    bbox_value_end: u64
+}
+
+priv fn fb_degenerate_form_repair(buffer: [u8], entries: [XrefObjectEntry], offsets: [u64], entry: XrefObjectEntry) -> Option<FbFormRepair> {
+    let .Some((masked, start, header_len, _span_end)) = fb_object_at(buffer, entries, offsets, entry.obj_num) else { return .None }
+    let .Some((ds, de)) = pdf_dictionary_body(masked, header_len) else { return .None }
+    if !fb_names_form_bytes(buffer, entries, offsets, masked, ds, de) { return .None }
+    let bbox = fb_bbox_value_span(masked, ds, de)
+    let .Some(bv) = bbox else { return .None }
+    match bv {
+        .Inline { array_start, array_end, value_start, value_end } => {
+            let .Some(edges) = fb_read_bbox_numbers(buffer, entries, offsets, masked, array_start, array_end) else { return .None }
+            if !is_degenerate_bbox_edges(edges) { return .None }
+            .Some(FbFormRepair {
+                form_num: entry.obj_num,
+                form_offset: start,
+                dict_end_abs: start + de,
+                bbox_value_start: start + value_start,
+                bbox_value_end: start + value_end,
+            })
+        },
+        .Indirect { array_obj_num, value_start, value_end } => {
+            let .Some((masked2, _start2, header_len2, _end2)) = fb_object_at(buffer, entries, offsets, array_obj_num) else { return .None }
+            let .Some(array) = pdf_array_body(masked2, header_len2) else { return .None }
+            let .Some(edges) = fb_read_bbox_numbers(buffer, entries, offsets, masked2, array.0, array.1) else { return .None }
+            if !is_degenerate_bbox_edges(edges) { return .None }
+            .Some(FbFormRepair {
+                form_num: entry.obj_num,
+                form_offset: start,
+                dict_end_abs: start + de,
+                bbox_value_start: start + value_start,
+                bbox_value_end: start + value_end,
+            })
+        },
+    }
+}
+
+priv fn fb_object_end(buffer: [u8], start: u64, dict_end: u64) -> Option<u64> {
+    let sp = std.bytes.find(buffer, dict_end, buffer.len(), b"stream")
+    if sp < buffer.len() && sp - dict_end <= 64 {
+        let ds0 = sp + 6
+        let ds1 = if ds0 < buffer.len() && buffer[ds0] == '\r' { ds0 + 1 } else { ds0 }
+        let ds = if ds1 < buffer.len() && buffer[ds1] == '\n' { ds1 + 1 } else { ds1 }
+        let es = std.bytes.find(buffer, ds, buffer.len(), b"endstream")
+        if es < buffer.len() {
+            let eo = std.bytes.find(buffer, es + 9, buffer.len(), b"endobj")
+            if eo < buffer.len() { return .Some(eo + 6) }
+        }
+    }
+    let eo = std.bytes.find(buffer, dict_end, buffer.len(), b"endobj")
+    if eo < buffer.len() { .Some(eo + 6) } else { .None }
+}
+
+/// Byte-level rewrite: widen every degenerate Form XObject `/BBox` in
+/// `buffer` to `[-1000000 -1000000 1000000 1000000]`.
+///
+/// For each degenerate form, a new array object is appended and the form's
+/// `/BBox` value is patched in place to `<new> 0 R` padded with spaces to its
+/// original byte length (so no offset moves). When the reference text does
+/// not fit, a copy of the form object with the widened box is appended and
+/// the xref entry for the form is updated instead. An incremental classic
+/// xref section with `/Prev` linking to the previous xref is appended last.
+///
+/// Returns `None` when no degenerate form is found, when the file is
+/// encrypted, or when the xref/trailer cannot be parsed.
+pub fn widen_degenerate_form_bboxes_bytes(buffer: [u8]) -> Option<(Vec<u8>, u64)> {
+    if has_encrypt_marker(buffer) { return .None }
+    let entries = collect_xref_entries(buffer)
+    if entries.len() == 0 { return .None }
+    let offsets: Vec<u64> = []
+    let max_num: u64 = 0
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.compressed_container is .None { offsets.push(e.offset) }
+        if e.obj_num.to_u64() > max_num { max_num = e.obj_num.to_u64() }
+    }
+    offsets.sort()
+    offsets.dedup()
+
+    let candidates = startxref_candidates(buffer)
+    let prev_xref: Option<u64> = .None
+    for i in 0..candidates.len() {
+        let off = candidates[i]
+        if off < buffer.len() && xref_section_parses(buffer, off) {
+            prev_xref = .Some(off)
+            break
+        }
+    }
+    let .Some(prev) = prev_xref else { return .None }
+    let .Some(root_ref) = xref_trailer_root_ref(buffer, prev) else { return .None }
+    if root_ref.len() == 0 { return .None }
+    let orig_size = xref_trailer_size(buffer, prev) ?? 0
+
+    let repairs: Vec<FbFormRepair> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.compressed_container is .Some(_) { continue }
+        if fb_degenerate_form_repair(buffer, entries, offsets, e) is .Some(r) { repairs.push(r) }
+    }
+    if repairs.len() == 0 { return .None }
+
+    let out = std.bytes.Bytes.with_capacity(buffer.len() + 4096)
+    out.push_bytes(buffer)
+    let new_entries: Vec<(u32, u64)> = []
+    let widened: u64 = 0
+    let max_obj = max_num
+    for ri in 0..repairs.len() {
+        let r = repairs[ri]
+        let new_num = max_obj + 1
+        if new_num > 4_294_967_295u64 { return .None }
+        let ref_text = "$new_num 0 R"
+        let value_len = r.bbox_value_end - r.bbox_value_start
+        if ref_text.len() <= value_len {
+            let obj_offset = out.len()
+            out.push_str("$new_num 0 obj\n")
+            out.push_str(unclipped_bbox_text())
+            out.push_str("\nendobj\n")
+            new_entries.push((new_num.to_u32(), obj_offset))
+            for k in 0..value_len {
+                let byte: u8 = if k < ref_text.len() { ref_text.byte(k) } else { ' ' }
+                out.set(r.bbox_value_start + k, byte)
+            }
+            max_obj = new_num
+            widened += 1
+        } else {
+            // Fallback: append a copy of the form object with the widened box.
+            let .Some(obj_end) = fb_object_end(buffer, r.form_offset, r.dict_end_abs) else { return .None }
+            if obj_end <= r.form_offset || obj_end > buffer.len() { return .None }
+            let rel_start = r.bbox_value_start - r.form_offset
+            let rel_end = r.bbox_value_end - r.form_offset
+            if rel_end > obj_end - r.form_offset { return .None }
+            if !std.bytes.ends_with(out.view_of(), b"\n") { out.push_byte('\n') }
+            let obj_offset = out.len()
+            out.push_bytes(buffer[r.form_offset..(r.form_offset + rel_start)])
+            out.push_str(unclipped_bbox_text())
+            out.push_bytes(buffer[(r.form_offset + rel_end)..obj_end])
+            out.push_byte('\n')
+            new_entries.push((r.form_num, obj_offset))
+            widened += 1
+        }
+    }
+    if widened == 0 { return .None }
+
+    // Sort new xref entries by object number; later entries for the same
+    // object number win.
+    new_entries.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let dedup: Vec<(u32, u64)> = []
+    for i in 0..new_entries.len() {
+        let e = new_entries[i]
+        if dedup.len() > 0 && dedup[dedup.len() - 1].0 == e.0 {
+            dedup[dedup.len() - 1].1 = e.1
+        } else {
+            dedup.push(e)
+        }
+    }
+
+    let xref_offset = out.len()
+    out.push_str("xref\n")
+    let i: u64 = 0
+    while i < dedup.len() {
+        let start_num = dedup[i].0
+        let j = i + 1
+        while j < dedup.len() && dedup[j].0 == dedup[j - 1].0 + 1u32 { j += 1 }
+        out.push_u64(start_num.to_u64())
+        out.push_byte(' ')
+        out.push_u64(j - i)
+        out.push_byte('\n')
+        for k in i..j {
+            let line = ""
+            std.text.push_u64_pad_start(mut line, dedup[k].1, 10, std.text.Char(48))
+            line.push(" 00000 n \n")
+            out.push_str(line)
+        }
+        i = j
+    }
+    let size = std.num.max<u64>(orig_size, max_obj + 1)
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(size)
+    out.push_str(" /Root ")
+    out.push_bytes(root_ref)
+    out.push_str(" /Prev ")
+    out.push_u64(prev)
+    out.push_str(" >>\nstartxref\n")
+    out.push_u64(xref_offset)
+    out.push_str("\n%%EOF\n")
+    .Some((out.into_vec(), widened))
+}
+
+/// Bytes to hand to a renderer: the input bytes with degenerate form boxes
+/// widened when any were found, else the original bytes. `None` when the
+/// document is encrypted (the byte-level rewrite cannot decrypt it).
+pub fn serialize_for_rendering_bytes(buffer: [u8]) -> Option<Vec<u8>> {
+    if has_encrypt_marker(buffer) { return .None }
+    match widen_degenerate_form_bboxes_bytes(buffer) {
+        .Some((out, _)) => .Some(out),
+        .None => .Some(buffer.to_vec()),
+    }
+}
