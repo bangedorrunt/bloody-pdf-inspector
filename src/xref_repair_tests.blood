@@ -1,0 +1,744 @@
+namespace pdf_inspector
+
+// Tests for src/xref_repair.blood, ported from the reference unit tests in
+// reference/pdf-inspector/src/xref_repair.rs and the container-repair tests
+// in reference/pdf-inspector/src/lib.rs, plus fixture and property tests.
+
+priv fn xrt_pad10(n: u64) -> str {
+    let s = ""
+    std.text.push_u64_pad_start(mut s, n, 10, std.text.Char(48))
+    s
+}
+
+/// Minimal one-page PDF whose classic xref entries use `term` as their
+/// terminator; `prev_chain` adds an incremental update whose trailer
+/// `/Prev`-links to the first table.
+priv fn xrt_synthetic_pdf(term: str, prev_chain: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.7\n")
+    let o1 = out.len()
+    out.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    let o2 = out.len()
+    out.push_str("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+    let o3 = out.len()
+    out.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>\nendobj\n")
+    let xref1 = out.len()
+    out.push_str("xref\n0 4\n")
+    out.push_str("0000000000 65535 f")
+    out.push_str(term)
+    out.push_str(xrt_pad10(o1))
+    out.push_str(" 00000 n")
+    out.push_str(term)
+    out.push_str(xrt_pad10(o2))
+    out.push_str(" 00000 n")
+    out.push_str(term)
+    out.push_str(xrt_pad10(o3))
+    out.push_str(" 00000 n")
+    out.push_str(term)
+    out.push_str("trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref1)
+    out.push_str("\n%%EOF\n")
+    if prev_chain {
+        let o3b = out.len()
+        out.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] >>\nendobj\n")
+        let xref2 = out.len()
+        out.push_str("xref\n3 1\n")
+        out.push_str(xrt_pad10(o3b))
+        out.push_str(" 00000 n")
+        out.push_str(term)
+        out.push_str("trailer\n<< /Size 4 /Root 1 0 R /Prev ")
+        out.push_u64(xref1)
+        out.push_str(" >>\nstartxref\n")
+        out.push_u64(xref2)
+        out.push_str("\n%%EOF\n")
+    }
+    out.into_vec()
+}
+
+/// Builds a PDF buffer where `depth` classic xref tables are nested inside
+/// each other's trailer dictionaries (`<< /Prev ... /Inner << ... >> >>` or
+/// `<< /Prev ... /Inner (...) >>`) with `pad_bytes` of padding in the
+/// innermost trailer.
+priv fn xrt_nested_trailer_pdf(depth: u64, pad_bytes: u64, use_literal_string: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.7\n")
+    let prev_positions: Vec<u64> = []
+    let table_offsets: Vec<u64> = []
+    for level in 0..depth {
+        let table_off = out.len()
+        table_offsets.push(table_off)
+        out.push_str("xref\n0 1\n0000000000 65535 f\ntrailer\n<< /Size 1 ")
+        if level + 1 < depth {
+            out.push_str("/Prev ")
+            let pos = out.len()
+            prev_positions.push(pos)
+            out.push_str("0000000000 ")
+            if use_literal_string {
+                out.push_str("/A (")
+            } else {
+                out.push_str("/A << ")
+            }
+        } else {
+            out.push_str("/Pad (")
+            for _ in 0..pad_bytes { out.push_byte('A') }
+            out.push_str(") >>")
+        }
+    }
+    let closers = if depth > 0 { depth - 1 } else { 0 }
+    for _ in 0..closers {
+        if use_literal_string {
+            out.push_str(") >>")
+        } else {
+            out.push_str(" >> >>")
+        }
+    }
+    let buf = out.into_vec()
+    for i in 0..prev_positions.len() {
+        let target = xrt_pad10(table_offsets[i + 1])
+        let pos = prev_positions[i]
+        for k in 0..10 {
+            buf[pos + k] = target.byte(k)
+        }
+    }
+    let tail = std.bytes.Bytes.new()
+    tail.push_bytes(buf)
+    tail.push_str("\nstartxref\n")
+    tail.push_u64(table_offsets[0])
+    tail.push_str("\n%%EOF\n")
+    tail.into_vec()
+}
+
+priv fn xrt_make_nested_dict(depth: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..depth { out.push_str("<< /A ") }
+    out.push_str("1")
+    for _ in 0..depth { out.push_str(" >>") }
+    out.into_vec()
+}
+
+priv fn xrt_make_nested_str(dict_depth: u64, paren_nest: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..dict_depth { out.push_str("<< /A ") }
+    out.push_byte('(')
+    for _ in 0..paren_nest { out.push_byte('(') }
+    for _ in 0..paren_nest { out.push_byte(')') }
+    out.push_byte(')')
+    for _ in 0..dict_depth { out.push_str(" >>") }
+    out.into_vec()
+}
+
+priv fn xrt_make_subdict_arrays(dict_depth: u64, array_depth: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..dict_depth { out.push_str("<< /A ") }
+    for _ in 0..array_depth { out.push_byte('[') }
+    out.push_str("1")
+    for _ in 0..array_depth { out.push_byte(']') }
+    for _ in 0..dict_depth { out.push_str(" >>") }
+    out.into_vec()
+}
+
+test "xref_repair: find_dict_key_only_matches_top_level_keys" {
+    let dict: Vec<u8> = b"<< /Size 4 /Info (see /Prev 99) /Extra << /Prev 5 /XRefStm 6 >>\n/ID [<2f5072657620> (/XRefStm 8)] % /XRefStm 7 >>\n/Root 1 0 R /Prev 42 >>"
+    let value = find_dict_key(dict, b"/Prev") ?? 9999
+    assert value < dict.len()
+    assert std.bytes.starts_with(dict[value..], b"42")
+    assert find_dict_key(dict, b"/XRefStm") is .None
+    assert find_dict_key(dict, b"/Pre") is .None
+    let root = find_dict_key(dict, b"/Root") ?? 9999
+    assert root < dict.len()
+    assert std.bytes.starts_with(dict[root..], b"1 0 R")
+}
+
+test "xref_repair: pdf_dictionary_span_skips_comments_and_strings" {
+    let dict: Vec<u8> = b"<< /A (x >> y) /B <2f3e3e> % trailing >> comment\n/C << /D 1 >> >>"
+    let span = pdf_dictionary_span(dict, 0)
+    assert span is .Some((0, _))
+    let .Some((start, end)) = span else { return }
+    assert start == 0
+    assert end == dict.len()
+    assert pdf_dictionary_span(b"<< /A (unterminated", 0) is .None
+}
+
+test "xref_repair: rewrite_trailer_prev_leaves_prev_inside_values_alone" {
+    let trailer: Vec<u8> = b"<< /Info (/Prev 1) /Prev 10 /Root 1 0 R >>"
+    let out = trailer_with_prev(trailer, .Some(777))
+    assert std.bytes.eq(out, b"<< /Info (/Prev 1) /Prev 777 /Root 1 0 R >>")
+}
+
+test "xref_repair: startxref_candidates_anchor_on_the_final_eof" {
+    let buf: Vec<u8> = b"%PDF-1.4\nxref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 >>\nstartxref\n9\n%%EOF\n% note: startxref 999\n"
+    let c = startxref_candidates(buf)
+    assert c.len() >= 1
+    assert c[0] == 9
+    assert startxref_candidates(b"%PDF-1.4\nnotstartxref\n9\n%%EOF\n").len() == 0
+    assert startxref_candidates(b"%PDF-1.4\nstartxrefs\n9\n%%EOF\n").len() == 0
+    let c2 = startxref_candidates(b"%PDF-1.4\nstartxref\n7\nstartxref\n%%EOF\n")
+    assert c2.len() == 1 && c2[0] == 7
+    let c3 = startxref_candidates(b"%PDF-1.4\nstartxref\n5\n")
+    assert c3.len() == 1 && c3[0] == 5
+    let c4 = startxref_candidates(b"%PDF-1.4\n  \tstartxref\n8\n%%EOF\n")
+    assert c4.len() == 1 && c4[0] == 8
+    let c5 = startxref_candidates(b"%PDF-1.4\nstartxref\n3\n% startxref\n999\n%%EOF\n")
+    assert c5.len() == 1 && c5[0] == 3
+    let c6 = startxref_candidates(b"%PDF-1.4\nstartxref\n4\nstartxref\n99999999999999999999999\n%%EOF\n")
+    assert c6.len() == 1 && c6[0] == 4
+    let c7 = startxref_candidates(b"%PDF-1.4\nstartxref\n4\nstartxref\n500000\n%%EOF\n")
+    assert c7.len() == 1 && c7[0] == 4
+    let long_tail = std.bytes.Bytes.new()
+    long_tail.push_bytes(b"%PDF-1.4\nstartxref\n6\n%%EOF\n")
+    for _ in 0..5000 { long_tail.push_byte('x') }
+    long_tail.push_bytes(b"\nstartxref\n999\n")
+    let c8 = startxref_candidates(long_tail.view_of())
+    assert c8.len() == 1 && c8[0] == 6
+}
+
+test "xref_repair: startxref_candidates_yield_earlier_pointers_after_a_bogus_one" {
+    let buf: Vec<u8> = b"%PDF-1.4\nstartxref\n3\nstartxref\n12\n%%EOF\n"
+    let c = startxref_candidates(buf)
+    assert c.len() == 2
+    assert c[0] == 12 && c[1] == 3
+}
+
+test "xref_repair: short_xref_entries_load_when_the_last_startxref_points_at_garbage" {
+    let doc = xrt_synthetic_pdf("\n", false)
+    let with_junk = std.bytes.Bytes.new()
+    with_junk.push_bytes(doc)
+    with_junk.push_str("startxref\n20\n%%EOF\n")
+    let buf = with_junk.into_vec()
+    let repaired = rebuild_short_xref_entries(buf)
+    assert repaired is .Some(_)
+    let .Some(rep) = repaired else { return }
+    assert std.bytes.starts_with(rep, buf)
+    let loaded = load_pdf_mem(rep)
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    assert d.page_count == 1
+}
+
+test "xref_repair: rebuild_stops_when_the_newest_pointer_is_an_xref_stream" {
+    let doc = xrt_synthetic_pdf("\n", false)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(doc)
+    let stream_obj = out.len()
+    out.push_str("5 0 obj\n<< /Type /XRef /Size 6 /W [1 2 1] /Root 1 0 R >>\nstream\nendstream\nendobj\n")
+    out.push_str("startxref\n")
+    out.push_u64(stream_obj)
+    out.push_str("\n%%EOF\n")
+    assert rebuild_short_xref_entries(out.view_of()) is .None
+}
+
+test "xref_repair: rebuild_stops_when_the_newest_table_is_a_hybrid_file" {
+    let doc = xrt_synthetic_pdf("\n", false)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(doc)
+    let table = out.len()
+    out.push_str("xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 6 /Root 1 0 R /XRefStm 99 >>\n")
+    out.push_str("startxref\n")
+    out.push_u64(table)
+    out.push_str("\n%%EOF\n")
+    assert rebuild_short_xref_entries(out.view_of()) is .None
+}
+
+test "xref_repair: bogus_pointers_do_not_starve_the_valid_one" {
+    let doc = xrt_synthetic_pdf("\n", false)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(doc)
+    for _ in 0..100 { out.push_str("startxref\n20\n") }
+    out.push_str("%%EOF\n")
+    let repaired = rebuild_short_xref_entries(out.view_of())
+    assert repaired is .Some(_)
+    let .Some(rep) = repaired else { return }
+    let loaded = load_pdf_mem(rep)
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    assert d.page_count == 1
+}
+
+test "xref_repair: a_pointer_at_an_object_header_stops_the_search" {
+    let doc = xrt_synthetic_pdf("\n", false)
+    let catalog = std.bytes.find(doc, 0, doc.len(), b"1 0 obj")
+    assert catalog < doc.len()
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(doc)
+    out.push_str("startxref\n")
+    out.push_u64(catalog)
+    out.push_str("\n%%EOF\n")
+    assert rebuild_short_xref_entries(out.view_of()) is .None
+}
+
+test "xref_repair: a_pointer_at_the_xref_keyword_stops_the_search" {
+    let doc = xrt_synthetic_pdf("\n", false)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(doc)
+    let junk = out.len()
+    out.push_str("xref\nnot a table\n")
+    out.push_str("startxref\n")
+    out.push_u64(junk)
+    out.push_str("\n%%EOF\n")
+    assert rebuild_short_xref_entries(out.view_of()) is .None
+}
+
+test "xref_repair: a_pointer_into_plain_junk_falls_back_to_the_earlier_pointer" {
+    let doc = xrt_synthetic_pdf("\n", false)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(doc)
+    let junk = out.len()
+    out.push_str("% viewer note\n")
+    out.push_str("startxref\n")
+    out.push_u64(junk)
+    out.push_str("\n%%EOF\n")
+    let repaired = rebuild_short_xref_entries(out.view_of())
+    assert repaired is .Some(_)
+    let .Some(rep) = repaired else { return }
+    let loaded = load_pdf_mem(rep)
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    assert d.page_count == 1
+}
+
+test "xref_repair: a_pointer_into_a_long_whitespace_run_stops_in_constant_time" {
+    let doc = xrt_synthetic_pdf("\n", false)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(doc)
+    let run = out.len()
+    for _ in 0..(1u64 << 20) { out.push_byte(' ') }
+    for _ in 0..100 {
+        out.push_str("startxref\n")
+        out.push_u64(run)
+        out.push_str("\n")
+    }
+    out.push_str("%%EOF\n")
+    assert rebuild_short_xref_entries(out.view_of()) is .None
+}
+
+test "xref_repair: an_object_header_with_a_long_gap_is_undecidable_and_stops_the_search" {
+    let doc = xrt_synthetic_pdf("\n", false)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(doc)
+    let target = out.len()
+    out.push_str("5")
+    for _ in 0..200 { out.push_byte(' ') }
+    out.push_str("0 obj\n<< /Type /XRef >>\nendobj\n")
+    out.push_str("startxref\n")
+    out.push_u64(target)
+    out.push_str("\n%%EOF\n")
+    assert rebuild_short_xref_entries(out.view_of()) is .None
+}
+
+test "xref_repair: rebuild_short_xref_entries_is_a_noop_for_conforming_tables" {
+    let terms: Vec<str> = [" \n", " \r", "\r\n"]
+    for i in 0..terms.len() {
+        let doc = xrt_synthetic_pdf(terms[i], false)
+        assert rebuild_short_xref_entries(doc) is .None
+    }
+}
+
+test "xref_repair: rebuild_short_xref_entries_appends_a_conforming_chain" {
+    let terms: Vec<str> = ["\n", "\r"]
+    for i in 0..terms.len() {
+        let doc = xrt_synthetic_pdf(terms[i], false)
+        let repaired = rebuild_short_xref_entries(doc)
+        assert repaired is .Some(_)
+        let .Some(rep) = repaired else { continue }
+        assert std.bytes.starts_with(rep, doc)
+        let tail = rep[doc.len()..]
+        assert std.bytes.starts_with(tail, b"xref\n0 4\n0000000000 65535 f \n")
+        assert std.bytes.ends_with(tail, b"%%EOF\n")
+    }
+}
+
+test "xref_repair: short_xref_entries_load_through_the_repair_path" {
+    let names: Vec<str> = ["bare LF", "bare CR", "bare LF with /Prev chain", "conforming control"]
+    let terms: Vec<str> = ["\n", "\r", "\n", " \n"]
+    let prevs: Vec<bool> = [false, false, true, false]
+    for i in 0..names.len() {
+        let doc = xrt_synthetic_pdf(terms[i], prevs[i])
+        let loaded = load_pdf_mem(doc)
+        assert loaded is .Ok(_)
+        let .Ok(d) = loaded else { continue }
+        assert d.page_count == 1
+    }
+}
+
+test "xref_repair: rebuild_short_xref_entries_relinks_prev_to_the_rebuilt_copy" {
+    let doc = xrt_synthetic_pdf("\n", true)
+    let repaired = rebuild_short_xref_entries(doc)
+    assert repaired is .Some(_)
+    let .Some(rep) = repaired else { return }
+    let tail = rep[doc.len()..]
+    let first_xref_rel = std.bytes.find(tail, 0, tail.len(), b"xref\n")
+    assert first_xref_rel < tail.len()
+    let first_xref = doc.len() + first_xref_rel
+    let prev_rel = std.bytes.find(tail, 0, tail.len(), b"/Prev ")
+    assert prev_rel < tail.len()
+    let prev_pos = prev_rel + 6
+    let digits_end = prev_pos
+    while digits_end < tail.len() && tail[digits_end] >= '0' && tail[digits_end] <= '9' { digits_end += 1 }
+    let prev: u64 = 0
+    for k in prev_pos..digits_end { prev = prev * 10u64 + (tail[k] - '0').to_u64() }
+    assert prev == first_xref
+    assert rebuild_short_xref_entries(rep) is .None
+}
+
+test "xref_repair: nested_trailers_in_dicts_are_rejected" {
+    let depths: Vec<u64> = [2, 8, 64]
+    for i in 0..depths.len() {
+        let doc = xrt_nested_trailer_pdf(depths[i], 16 * 1024, false)
+        assert rebuild_short_xref_entries(doc) is .None
+    }
+}
+
+test "xref_repair: nested_trailers_in_literal_strings_are_rejected" {
+    let depths: Vec<u64> = [2, 8, 64]
+    for i in 0..depths.len() {
+        let doc = xrt_nested_trailer_pdf(depths[i], 16 * 1024, true)
+        assert rebuild_short_xref_entries(doc) is .None
+    }
+}
+
+test "xref_repair: deeply_nested_trailer_dictionary_is_rejected" {
+    let at_limit = xrt_make_nested_dict(XR_MAX_TRAILER_DEPTH)
+    let span = pdf_dictionary_span(at_limit, 0)
+    assert span is .Some((0, _))
+    let .Some((s, e)) = span else { return }
+    assert s == 0 && e == at_limit.len()
+    let over_limit = xrt_make_nested_dict(XR_MAX_TRAILER_DEPTH + 1)
+    assert pdf_dictionary_span(over_limit, 0) is .None
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.7\n")
+    let xref = out.len()
+    out.push_str("xref\n0 1\n0000000000 65535 f\ntrailer\n")
+    out.push_bytes(over_limit)
+    out.push_str("\nstartxref\n")
+    out.push_u64(xref)
+    out.push_str("\n%%EOF\n")
+    assert rebuild_short_xref_entries(out.view_of()) is .None
+}
+
+test "xref_repair: deeply_nested_literal_string_in_trailer_is_rejected" {
+    let at_limit = xrt_make_nested_str(1, XR_MAX_TRAILER_DEPTH - 1)
+    let span = pdf_dictionary_span(at_limit, 0)
+    assert span is .Some((0, _))
+    let .Some((s, e)) = span else { return }
+    assert s == 0 && e == at_limit.len()
+    let over_limit = xrt_make_nested_str(1, XR_MAX_TRAILER_DEPTH)
+    assert pdf_dictionary_span(over_limit, 0) is .None
+    let combined_at_limit = xrt_make_nested_str(20, XR_MAX_TRAILER_DEPTH - 20)
+    let span2 = pdf_dictionary_span(combined_at_limit, 0)
+    assert span2 is .Some((0, _))
+    let .Some((s2, e2)) = span2 else { return }
+    assert s2 == 0 && e2 == combined_at_limit.len()
+    let combined_over_limit = xrt_make_nested_str(20, XR_MAX_TRAILER_DEPTH - 19)
+    assert pdf_dictionary_span(combined_over_limit, 0) is .None
+
+    let arr_at_limit = std.bytes.Bytes.new()
+    arr_at_limit.push_bytes(b"<< /A ")
+    for _ in 0..20 { arr_at_limit.push_byte('[') }
+    arr_at_limit.push_byte('(')
+    for _ in 0..(XR_MAX_TRAILER_DEPTH - 21) { arr_at_limit.push_byte('(') }
+    for _ in 0..(XR_MAX_TRAILER_DEPTH - 21) { arr_at_limit.push_byte(')') }
+    arr_at_limit.push_byte(')')
+    for _ in 0..20 { arr_at_limit.push_byte(']') }
+    arr_at_limit.push_str(" /Prev 1 >>")
+    let span3 = pdf_dictionary_span(arr_at_limit.view_of(), 0)
+    assert span3 is .Some((0, _))
+    let .Some((s3, e3)) = span3 else { return }
+    assert s3 == 0 && e3 == arr_at_limit.len()
+    assert find_dict_key(arr_at_limit.view_of(), b"/Prev") is .Some(_)
+
+    let arr_over = std.bytes.Bytes.new()
+    arr_over.push_bytes(b"<< /A ")
+    for _ in 0..20 { arr_over.push_byte('[') }
+    arr_over.push_byte('(')
+    for _ in 0..(XR_MAX_TRAILER_DEPTH - 20) { arr_over.push_byte('(') }
+    for _ in 0..(XR_MAX_TRAILER_DEPTH - 20) { arr_over.push_byte(')') }
+    arr_over.push_byte(')')
+    for _ in 0..20 { arr_over.push_byte(']') }
+    arr_over.push_str(" /Prev 1 >>")
+    assert pdf_dictionary_span(arr_over.view_of(), 0) is .None
+    assert find_dict_key(arr_over.view_of(), b"/Prev") is .None
+}
+
+test "xref_repair: deeply_nested_arrays_in_trailer_are_rejected" {
+    let at_limit = xrt_make_subdict_arrays(2, XR_MAX_TRAILER_DEPTH - 2)
+    let span = pdf_dictionary_span(at_limit, 0)
+    assert span is .Some((0, _))
+    let .Some((s, e)) = span else { return }
+    assert s == 0 && e == at_limit.len()
+    let over_limit = xrt_make_subdict_arrays(2, XR_MAX_TRAILER_DEPTH - 1)
+    assert pdf_dictionary_span(over_limit, 0) is .None
+    assert pdf_dictionary_span(b"<< /A [ >>", 0) is .None
+    assert pdf_dictionary_span(b"<< /A ] >>", 0) is .None
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.7\n")
+    let xref = out.len()
+    out.push_str("xref\n0 1\n0000000000 65535 f\ntrailer\n")
+    out.push_bytes(over_limit)
+    out.push_str("\nstartxref\n")
+    out.push_u64(xref)
+    out.push_str("\n%%EOF\n")
+    assert rebuild_short_xref_entries(out.view_of()) is .None
+}
+
+test "xref_repair: overlapping_tables_stop_without_resurrecting_earlier_startxref" {
+    let doc = xrt_synthetic_pdf("\n", false)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(doc)
+    let t0 = out.len()
+    out.push_str("xref\n0 1\n0000000000 65535 f\ntrailer\n<< /Size 1 /Prev ")
+    let outer_prev_pos = out.len()
+    out.push_str("0000000000 /A (")
+    let t1 = out.len()
+    out.push_str("xref\n0 1\n0000000000 65535 f\ntrailer\n<< /Size 1 >>) >>\n")
+    let buf = out.into_vec()
+    let t1_str = xrt_pad10(t1)
+    for k in 0..10 { buf[outer_prev_pos + k] = t1_str.byte(k) }
+    let tail = std.bytes.Bytes.new()
+    tail.push_bytes(buf)
+    tail.push_str("startxref\n")
+    tail.push_u64(t0)
+    tail.push_str("\n%%EOF\n")
+    assert rebuild_short_xref_entries(tail.view_of()) is .None
+}
+
+test "xref_repair: emit_byte_budget_rejects_chain_above_cap" {
+    let doc = xrt_synthetic_pdf("\n", true)
+    let candidates = startxref_candidates(doc)
+    assert candidates.len() >= 1
+    let start = candidates[0]
+    let est = xref_chain_emit_estimate(doc, start)
+    assert est is .Some(_)
+    let .Some(e) = est else { return }
+    assert e > 10
+    // A tight emit budget rejects the chain; the default budget accepts it.
+    assert !xref_chain_fits_budget(doc, start, XR_MAX_CHAIN_TABLES, XR_MAX_CHAIN_ENTRIES, 10)
+    assert xref_chain_fits_budget(doc, start, XR_MAX_CHAIN_TABLES, XR_MAX_CHAIN_ENTRIES, 100000)
+}
+
+test "xref_repair: valid_multi_revision_chain_stays_within_bounds" {
+    let doc = xrt_synthetic_pdf("\n", true)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(doc)
+    let candidates = startxref_candidates(out.view_of())
+    assert candidates.len() >= 1
+    let prev_xref = candidates[0]
+    for rev in 0..4 {
+        let obj_off = out.len()
+        out.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ")
+        out.push_u64(310 + rev)
+        out.push_str(" 300] >>\nendobj\n")
+        let xref_off = out.len()
+        out.push_str("xref\n3 1\n")
+        out.push_str(xrt_pad10(obj_off))
+        out.push_str(" 00000 n\ntrailer\n<< /Size 4 /Root 1 0 R /Prev ")
+        out.push_u64(prev_xref)
+        out.push_str(" >>\nstartxref\n")
+        out.push_u64(xref_off)
+        out.push_str("\n%%EOF\n")
+        prev_xref = xref_off
+    }
+    let buf = out.into_vec()
+    let repaired = rebuild_short_xref_entries(buf)
+    assert repaired is .Some(_)
+    let .Some(rep) = repaired else { return }
+    assert rep.len() <= buf.len() + buf.len() * 2 + 4096
+    let loaded = load_pdf_mem(buf)
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    assert d.page_count == 1
+}
+
+test "xref_repair: chain_exceeding_max_tables_is_rejected" {
+    let doc = xrt_synthetic_pdf("\n", false)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(doc)
+    let candidates = startxref_candidates(out.view_of())
+    assert candidates.len() >= 1
+    let prev_xref = candidates[0]
+    for _ in 0..XR_MAX_CHAIN_TABLES {
+        let xref_off = out.len()
+        out.push_str("xref\n0 1\n0000000000 65535 f\ntrailer\n<< /Size 4 /Root 1 0 R /Prev ")
+        out.push_u64(prev_xref)
+        out.push_str(" >>\nstartxref\n")
+        out.push_u64(xref_off)
+        out.push_str("\n%%EOF\n")
+        prev_xref = xref_off
+    }
+    assert rebuild_short_xref_entries(out.view_of()) is .None
+}
+
+// ---------------------------------------------------------------------------
+// Container repairs (reference lib.rs)
+// ---------------------------------------------------------------------------
+
+test "xref_repair: find_xref_rejects_standalone_token_without_subsection_header" {
+    let buf: Vec<u8> = b"Please refer to the xref appendix for details."
+    assert find_last_valid_xref_table_start(buf) is .None
+}
+
+test "xref_repair: find_xref_accepts_real_classic_table_header" {
+    let buf: Vec<u8> = b"garbage\nxref\n0 6\n0000000000 65535 f \n%%EOF"
+    let pos = find_last_valid_xref_table_start(buf)
+    assert pos is .Some(_)
+    let .Some(p) = pos else { return }
+    assert std.bytes.eq(buf[p..(p + 4)], b"xref")
+    assert std.bytes.eq(buf[p..], b"xref\n0 6\n0000000000 65535 f \n%%EOF")
+}
+
+test "xref_repair: find_xref_skips_coincidental_match_and_finds_real_table_before_it" {
+    let buf: Vec<u8> = b"xref\n0 3\n0000000000 65535 f \ntrailer\nsee the xref\n"
+    let pos = find_last_valid_xref_table_start(buf)
+    assert pos is .Some(0)
+}
+
+test "xref_repair: find_xref_rejects_substring_of_startxref" {
+    let buf: Vec<u8> = b"startxref\n1234\n%%EOF"
+    assert find_last_valid_xref_table_start(buf) is .None
+}
+
+test "xref_repair: find_xref_rejects_count_run_with_trailing_garbage" {
+    let buf: Vec<u8> = b"xref\n0 6garbage\n%%EOF"
+    assert find_last_valid_xref_table_start(buf) is .None
+}
+
+test "xref_repair: recover_startxref_pointer_returns_none_without_a_valid_table" {
+    let buf: Vec<u8> = b"Please refer to the xref appendix for details."
+    assert recover_startxref_pointer(buf) is .None
+}
+
+test "xref_repair: append_missing_eof_marker_completes_truncated_marker" {
+    let buf: Vec<u8> = b"%PDF-1.4\nstartxref\n9\n%%EO"
+    let repaired = append_missing_eof_marker(buf)
+    assert repaired is .Some(_)
+    let .Some(rep) = repaired else { return }
+    assert std.bytes.eq(rep, b"%PDF-1.4\nstartxref\n9\n%%EOF\n")
+    // Trailing whitespace after the truncated marker is trimmed.
+    let buf2: Vec<u8> = b"%PDF-1.4\nstartxref\n9\n%%EO  \n\t"
+    let repaired2 = append_missing_eof_marker(buf2)
+    assert repaired2 is .Some(_)
+    let .Some(rep2) = repaired2 else { return }
+    assert std.bytes.eq(rep2, b"%PDF-1.4\nstartxref\n9\n%%EOF\n")
+    // A complete marker in the last 1024 bytes is a no-op.
+    assert append_missing_eof_marker(b"%PDF-1.4\n%%EOF\n") is .None
+    // Not ending with %%EO is a no-op.
+    assert append_missing_eof_marker(b"%PDF-1.4\nstartxref\n9\n") is .None
+}
+
+test "xref_repair: repair_pdf_container_candidates_orders_and_dedups" {
+    // Truncated %%EOF plus a broken startxref: both repairs apply, in order.
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("%PDF-1.4\n")
+    let xref = buf.len()
+    buf.push_str("xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 >>\nstartxref\n9999\n%%EO")
+    let candidates = repair_pdf_container_candidates(buf.view_of())
+    assert candidates.len() == 2
+    // First: append_missing_eof_marker.
+    assert std.bytes.ends_with(candidates[0], b"%%EOF\n")
+    assert std.bytes.starts_with(candidates[0], buf.view_of())
+    // Second: recover_startxref_pointer (appends a corrected startxref).
+    let second = candidates[1]
+    assert std.bytes.starts_with(second, buf.view_of())
+    let tail = second[buf.len()..]
+    assert std.bytes.starts_with(tail, b"\nstartxref\n")
+    let expected = xrt_pad10(xref)
+    let _ = expected
+    // The recovered pointer names the real xref offset.
+    let pos = find_last_valid_xref_table_start(buf.view_of())
+    assert pos is .Some(_)
+    let .Some(p) = pos else { return }
+    let tail2 = std.bytes.Bytes.new()
+    tail2.push_str("\nstartxref\n")
+    tail2.push_u64(p)
+    tail2.push_str("\n%%EOF\n")
+    assert std.bytes.eq(tail, tail2.view_of())
+    // No duplicates and no candidate equal to the input.
+    for i in 0..candidates.len() {
+        assert !std.bytes.eq(candidates[i].view_of(), buf.view_of())
+        for k in (i + 1)..candidates.len() {
+            assert !std.bytes.eq(candidates[i].view_of(), candidates[k].view_of())
+        }
+    }
+}
+
+test "xref_repair: broken_startxref_pointer_fixture_is_recovered" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/broken_startxref_pointer.pdf")?
+        let pos = find_last_valid_xref_table_start(data)
+        assert pos is .Some(_)
+        let .Some(p) = pos else { return }
+        assert std.bytes.eq(data[p..(p + 4)], b"xref")
+        let repaired = recover_startxref_pointer(data)
+        assert repaired is .Some(_)
+        let .Some(rep) = repaired else { return }
+        assert std.bytes.starts_with(rep, data)
+        assert std.bytes.ends_with(rep, b"%%EOF\n")
+        let loaded = load_pdf_mem(rep)
+        assert loaded is .Ok(_)
+        let .Ok(d) = loaded else { return }
+        assert d.page_count == 1
+        // The fixture's entries are conforming 20-byte rows: no short-xref repair.
+        assert rebuild_short_xref_entries(data) is .None
+        let candidates = repair_pdf_container_candidates(data)
+        assert candidates.len() == 1
+        assert std.bytes.eq(candidates[0].view_of(), rep)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Property tests
+// ---------------------------------------------------------------------------
+
+test "property: xref repair helpers never trap on arbitrary bytes" {
+    verify.property(seed: 201, trials: 100) { mut t =>
+        let n: u64 = t.uint_span(0u64, 400u64)
+        let raw: Vec<u8> = t.bytes(n)
+        let ok: bool = true
+        let cands = startxref_candidates(raw)
+        for i in 0..cands.len() {
+            if cands[i] >= raw.len() { ok = false }
+        }
+        let pos = find_last_valid_xref_table_start(raw)
+        if pos is .Some(p) {
+            if p + 4 > raw.len() { ok = false }
+            if !std.bytes.eq(raw[p..(p + 4)], b"xref") { ok = false }
+        }
+        let span = pdf_dictionary_span(raw, 0)
+        if span is .Some((s, e)) {
+            if s > e || e > raw.len() { ok = false }
+        }
+        let rebuilt = rebuild_short_xref_entries(raw)
+        if rebuilt is .Some(rep) {
+            if !std.bytes.starts_with(rep, raw) { ok = false }
+            if rep.len() > raw.len() + raw.len() * 2 + 4096 { ok = false }
+        }
+        let eof = append_missing_eof_marker(raw)
+        if eof is .Some(rep) {
+            if !std.bytes.ends_with(rep, b"F\n") { ok = false }
+        }
+        let recovered = recover_startxref_pointer(raw)
+        if recovered is .Some(rep) {
+            if !std.bytes.starts_with(rep, raw) { ok = false }
+            if !std.bytes.ends_with(rep, b"%%EOF\n") { ok = false }
+        }
+        ok
+    }
+}
+
+test "property: rebuilt short xref output is conforming and idempotent" {
+    verify.property(seed: 202, trials: 40) { mut t =>
+        let terms: Vec<str> = ["\n", "\r"]
+        let term = terms[t.uint_span(0u64, 1u64)]
+        let prev = t.bool()
+        let doc = xrt_synthetic_pdf(term, prev)
+        let ok: bool = true
+        let rebuilt = rebuild_short_xref_entries(doc)
+        if rebuilt is .Some(rep) {
+            if !std.bytes.starts_with(rep, doc) { ok = false }
+            if rebuild_short_xref_entries(rep) is .Some(_) { ok = false }
+            if !std.bytes.ends_with(rep, b"%%EOF\n") { ok = false }
+        } else {
+            ok = false
+        }
+        ok
+    }
+}

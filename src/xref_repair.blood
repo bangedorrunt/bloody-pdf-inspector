@@ -1,0 +1,1342 @@
+namespace pdf_inspector
+
+// Repair of classic cross-reference tables whose entries are 19 bytes long,
+// plus the container repairs that accompany it (`append_missing_eof_marker`,
+// `recover_startxref_pointer`, `repair_pdf_container_candidates`).
+//
+// Ported from reference/pdf-inspector/src/xref_repair.rs and the container
+// helpers in reference/pdf-inspector/src/lib.rs (pin fb599f2).
+//
+// ISO 32000-1 s7.5.4 requires every classic cross-reference entry to be
+// exactly 20 bytes: `nnnnnnnnnn ggggg n` followed by a two-byte terminator
+// (SP CR, SP LF or CR LF). Some exporters emit 19-byte entries ending in a
+// bare LF or CR. Instead of padding entries in place (which would shift every
+// byte after the table and invalidate object offsets, /Prev links and
+// startxref), `rebuild_short_xref_entries` walks the startxref -> /Prev chain,
+// re-emits each classic table with conforming 20-byte entries *appended* at
+// the end of the buffer, re-links the copied trailers' /Prev to the appended
+// copies, and terminates with a fresh startxref/%%EOF.
+//
+// All functions are pure and operate on raw bytes.
+
+/// Most tables walked across a single repair attempt (startxref -> /Prev).
+pub const XR_MAX_CHAIN_TABLES: u64 = 64
+
+/// Most entries accepted across all tables in a single repair attempt.
+pub const XR_MAX_CHAIN_ENTRIES: u64 = 5_000_000
+
+/// Maximum nesting depth of dictionaries, arrays, or literal-string
+/// parentheses tolerated inside a trailer dictionary.
+pub const XR_MAX_TRAILER_DEPTH: u64 = 32
+
+/// Most whitespace a pointer target may be preceded by, and the most digits
+/// an object number or generation may have, before the target is dismissed
+/// as garbage.
+priv const XR_POINTER_TARGET_SLACK: u64 = 64
+
+/// One classic cross-reference entry.
+@derive(Copy, Eq, Show)
+pub struct ClassicXrefEntry {
+    pub offset: u64
+    pub generation: u32
+    pub in_use: bool
+}
+
+/// One subsection of a classic cross-reference table.
+pub struct ClassicXrefSection {
+    pub start: u64
+    pub entries: Vec<ClassicXrefEntry>
+}
+
+/// A parsed classic cross-reference table and its trailer dictionary.
+pub struct ClassicXrefTable {
+    pub sections: Vec<ClassicXrefSection>
+    /// Byte range `[trailer_start, trailer_end)` of the trailer dictionary
+    /// (`<<` through `>>` inclusive) in the buffer it was parsed from.
+    pub trailer_start: u64
+    pub trailer_end: u64
+    /// Byte range `[span_start, span_end)` of this table (`xref` through the
+    /// trailer's `>>`) in the buffer.
+    pub span_start: u64
+    pub span_end: u64
+    /// Offset named by the trailer's `/Prev`, when present and in range.
+    pub prev: Option<u64>
+    /// Whether any entry used the short 19-byte bare-LF/CR terminator.
+    pub has_short_entries: bool
+}
+
+@derive(Copy)
+priv struct XrChainBudget {
+    tables: u64
+    entries: u64
+    emit_bytes: u64
+}
+
+priv enum XrChainOutcome {
+    Parsed { tables: Vec<ClassicXrefTable>, estimated_append: u64, saw_short: bool }
+    Unsupported
+    Garbage
+}
+
+priv enum XrTableOutcome {
+    Table(ClassicXrefTable)
+    Unsupported
+    Garbage
+}
+
+@derive(Copy, Eq)
+priv enum XrHeaderScan {
+    Header
+    NotHeader
+    Undecidable
+}
+
+// ---------------------------------------------------------------------------
+// Byte helpers
+// ---------------------------------------------------------------------------
+
+priv fn xr_is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0C
+}
+
+priv fn xr_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn xr_starts_with_at(buf: [u8], pos: u64, needle: [u8]) -> bool {
+    if pos > buf.len() { return false }
+    if needle.len() > buf.len() - pos { return false }
+    std.bytes.eq(buf[pos..(pos + needle.len())], needle)
+}
+
+priv fn xr_skip_ws(buf: [u8], pos0: u64) -> u64 {
+    let pos = pos0
+    while pos < buf.len() && xr_is_ascii_ws(buf[pos]) { pos += 1 }
+    pos
+}
+
+priv fn xr_skip_digits(buf: [u8], pos0: u64) -> u64 {
+    let pos = pos0
+    while pos < buf.len() && xr_is_digit(buf[pos]) { pos += 1 }
+    pos
+}
+
+priv fn xr_parse_uint_u64(buf: [u8], pos: u64) -> Option<(u64, u64)> {
+    let end = xr_skip_digits(buf, pos)
+    if end == pos { return .None }
+    let acc: u64 = 0
+    for i in pos..end {
+        let d = (buf[i] - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some((acc, end))
+}
+
+priv fn xr_parse_uint_u32(buf: [u8], pos: u64) -> Option<(u32, u64)> {
+    let end = xr_skip_digits(buf, pos)
+    if end == pos { return .None }
+    let acc: u64 = 0
+    for i in pos..end {
+        let d = (buf[i] - '0').to_u64()
+        if acc > 429_496_729u64 { return .None }
+        acc = acc * 10u64 + d
+        if acc > 4_294_967_295u64 { return .None }
+    }
+    .Some((acc.to_u32(), end))
+}
+
+priv fn xr_skip_ws_bounded(buf: [u8], pos: u64, max: u64) -> Option<u64> {
+    let lim = std.num.min<u64>(buf.len(), pos.saturating_add(max).saturating_add(1))
+    let end = xr_skip_ws(buf[0..lim], pos)
+    if end - pos <= max { .Some(end) } else { .None }
+}
+
+priv fn xr_parse_uint_bounded_u64(buf: [u8], pos: u64, max: u64) -> Option<(u64, u64)> {
+    let lim = std.num.min<u64>(buf.len(), pos.saturating_add(max).saturating_add(1))
+    let end = xr_skip_digits(buf[0..lim], pos)
+    if end == pos || end - pos > max { return .None }
+    let acc: u64 = 0
+    for i in pos..end {
+        let d = (buf[i] - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some((acc, end))
+}
+
+priv fn xr_parse_uint_bounded_u32(buf: [u8], pos: u64, max: u64) -> Option<(u32, u64)> {
+    let lim = std.num.min<u64>(buf.len(), pos.saturating_add(max).saturating_add(1))
+    let end = xr_skip_digits(buf[0..lim], pos)
+    if end == pos || end - pos > max { return .None }
+    let acc: u64 = 0
+    for i in pos..end {
+        let d = (buf[i] - '0').to_u64()
+        if acc > 429_496_729u64 { return .None }
+        acc = acc * 10u64 + d
+        if acc > 4_294_967_295u64 { return .None }
+    }
+    .Some((acc.to_u32(), end))
+}
+
+priv fn xr_over_slack_digits(buf: [u8], p: u64, slack: u64) -> bool {
+    let lim = std.num.min<u64>(buf.len(), p.saturating_add(slack).saturating_add(1))
+    let end = xr_skip_digits(buf[0..lim], p)
+    end - p > slack
+}
+
+// ---------------------------------------------------------------------------
+// PDF lexical helpers
+// ---------------------------------------------------------------------------
+
+priv fn xr_skip_literal_string(buf: [u8], pos: u64, max_nest: u64) -> Option<u64> {
+    let nest: u64 = 0
+    let i = pos
+    while true {
+        i += 1
+        if i >= buf.len() { return .None }
+        let b = buf[i]
+        if b == '\\' {
+            i += 1
+        } else if b == '(' {
+            nest += 1
+            if nest > max_nest { return .None }
+        } else if b == ')' {
+            if nest == 0 { return .Some(i + 1) }
+            nest -= 1
+        }
+    }
+    .None
+}
+
+priv fn xr_skip_hex_string(buf: [u8], pos: u64) -> Option<u64> {
+    let i = pos + 1
+    while i < buf.len() {
+        if buf[i] == '>' { return .Some(i + 1) }
+        i += 1
+    }
+    .None
+}
+
+priv fn xr_skip_comment(buf: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < buf.len() {
+        let b = buf[i]
+        i += 1
+        if b == '\r' || b == '\n' { break }
+    }
+    i
+}
+
+priv fn xr_skip_ws_and_comments(buf: [u8], pos0: u64) -> u64 {
+    let pos = pos0
+    while true {
+        pos = xr_skip_ws(buf, pos)
+        if pos < buf.len() && buf[pos] == '%' {
+            pos = xr_skip_comment(buf, pos)
+        } else {
+            return pos
+        }
+    }
+    pos
+}
+
+priv fn xr_is_delimiter_or_ws(b: u8) -> bool {
+    xr_is_ascii_ws(b)
+        || b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']'
+        || b == '{' || b == '}' || b == '/' || b == '%'
+}
+
+priv fn xr_token_end(buf: [u8], pos0: u64) -> u64 {
+    let pos = pos0
+    while pos < buf.len() && !xr_is_delimiter_or_ws(buf[pos]) { pos += 1 }
+    pos
+}
+
+priv fn xr_all_digits(buf: [u8], from: u64, to: u64) -> bool {
+    for i in from..to {
+        if !xr_is_digit(buf[i]) { return false }
+    }
+    true
+}
+
+priv fn xr_pdf_dictionary_span_bounded(buf: [u8], pos: u64, max_depth: u64) -> Option<(u64, u64)> {
+    if !xr_starts_with_at(buf, pos, b"<<") { return .None }
+    let cap = std.num.min<u64>(max_depth, XR_MAX_TRAILER_DEPTH)
+    let stack: Vec<bool> = Vec.filled(32, false)
+    let depth: u64 = 0
+    let i = pos
+    while i < buf.len() {
+        let b = buf[i]
+        if b == '<' && xr_starts_with_at(buf, i, b"<<") {
+            if depth >= cap { return .None }
+            stack[depth] = true
+            depth += 1
+            i += 2
+        } else if b == '>' && xr_starts_with_at(buf, i, b">>") {
+            if depth == 0 || !stack[depth - 1] { return .None }
+            depth -= 1
+            i += 2
+            if depth == 0 { return .Some((pos, i)) }
+        } else if b == '[' {
+            if depth >= cap { return .None }
+            stack[depth] = false
+            depth += 1
+            i += 1
+        } else if b == ']' {
+            if depth == 0 || stack[depth - 1] { return .None }
+            depth -= 1
+            i += 1
+        } else if b == '<' {
+            let .Some(ni) = xr_skip_hex_string(buf, i) else { return .None }
+            i = ni
+        } else if b == '(' {
+            let .Some(ni) = xr_skip_literal_string(buf, i, cap - depth) else { return .None }
+            i = ni
+        } else if b == '%' {
+            i = xr_skip_comment(buf, i)
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Span `[start, end)` of the dictionary beginning at `pos` (which must be
+/// `<<`), honouring nested dictionaries and arrays up to
+/// `XR_MAX_TRAILER_DEPTH` and skipping literal strings, hex strings and `%`
+/// comments so a `>>` inside any of those does not end it early.
+pub fn pdf_dictionary_span(buf: [u8], pos: u64) -> Option<(u64, u64)> {
+    xr_pdf_dictionary_span_bounded(buf, pos, XR_MAX_TRAILER_DEPTH)
+}
+
+priv fn xr_skip_pdf_object(buf: [u8], pos: u64, depth: u64) -> Option<u64> {
+    if depth > XR_MAX_TRAILER_DEPTH { return .None }
+    if pos >= buf.len() { return .None }
+    let b = buf[pos]
+    if b == '<' && xr_starts_with_at(buf, pos, b"<<") {
+        let .Some((_, end)) = xr_pdf_dictionary_span_bounded(buf, pos, XR_MAX_TRAILER_DEPTH - depth) else { return .None }
+        return .Some(end)
+    }
+    if b == '<' { return xr_skip_hex_string(buf, pos) }
+    if b == '(' { return xr_skip_literal_string(buf, pos, XR_MAX_TRAILER_DEPTH - depth) }
+    if b == '/' { return .Some(xr_token_end(buf, pos + 1)) }
+    if b == '[' {
+        if depth >= XR_MAX_TRAILER_DEPTH { return .None }
+        let i = pos + 1
+        while true {
+            i = xr_skip_ws_and_comments(buf, i)
+            if i >= buf.len() { return .None }
+            if buf[i] == ']' { return .Some(i + 1) }
+            let .Some(ni) = xr_skip_pdf_object(buf, i, depth + 1) else { return .None }
+            i = ni
+        }
+    }
+    if b == ')' || b == '>' || b == ']' || b == '{' || b == '}' || b == '%' { return .None }
+    let end = xr_token_end(buf, pos)
+    if end == pos { return .None }
+    if xr_all_digits(buf, pos, end) {
+        let gen_start = xr_skip_ws_and_comments(buf, end)
+        let gen_end = xr_token_end(buf, gen_start)
+        if gen_end > gen_start && xr_all_digits(buf, gen_start, gen_end) {
+            let r = xr_skip_ws_and_comments(buf, gen_end)
+            if r < buf.len() && buf[r] == 'R' && (r + 1 >= buf.len() || xr_is_delimiter_or_ws(buf[r + 1])) {
+                return .Some(r + 1)
+            }
+        }
+    }
+    .Some(end)
+}
+
+/// Position of the value following the top-level key `key` (including its
+/// leading `/`) in a dictionary's raw bytes, `<<` through `>>`. Walks the
+/// dictionary as key/value pairs and skips each value whole — nested
+/// dictionaries and arrays, literal and hex strings, comments, `n g R`
+/// references — so the same bytes inside a value are never mistaken for the
+/// key. `None` when the key is absent or the dictionary is malformed.
+pub fn find_dict_key(dict: [u8], key: [u8]) -> Option<u64> {
+    if !xr_starts_with_at(dict, 0, b"<<") { return .None }
+    let pos = 2
+    while true {
+        pos = xr_skip_ws_and_comments(dict, pos)
+        if pos >= dict.len() || dict[pos] != '/' { return .None }
+        let name_end = xr_token_end(dict, pos + 1)
+        let value_pos = xr_skip_ws_and_comments(dict, name_end)
+        if std.bytes.eq(dict[pos..name_end], key) { return .Some(value_pos) }
+        let .Some(next) = xr_skip_pdf_object(dict, value_pos, 1) else { return .None }
+        pos = next
+    }
+    .None
+}
+
+/// Writes `trailer` into `out` with its `/Prev` value replaced by `new_prev`;
+/// when the trailer has no `/Prev`, or `new_prev` is `None`, the bytes are
+/// copied unchanged.
+pub fn write_trailer_with_prev(mut out: std.bytes.Bytes, trailer: [u8], new_prev: Option<u64>) {
+    if new_prev is .Some(np) {
+        if find_dict_key(trailer, b"/Prev") is .Some(value_pos) {
+            let value_end = xr_skip_digits(trailer, value_pos)
+            out.push_bytes(trailer[0..value_pos])
+            out.push_u64(np)
+            out.push_bytes(trailer[value_end..])
+            return
+        }
+    }
+    out.push_bytes(trailer)
+}
+
+/// Owned-buffer form of `write_trailer_with_prev`.
+pub fn trailer_with_prev(trailer: [u8], new_prev: Option<u64>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(trailer.len() + 8)
+    write_trailer_with_prev(mut out, trailer, new_prev)
+    out.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Container repairs (reference lib.rs)
+// ---------------------------------------------------------------------------
+
+priv fn xr_contains_recent_eof_marker(buf: [u8]) -> bool {
+    let start = if buf.len() > 1024 { buf.len() - 1024 } else { 0 }
+    std.bytes.find(buf, start, buf.len(), b"%%EOF") < buf.len()
+}
+
+/// Append `F\n` when the buffer ends (after trailing whitespace) with `%%EO`
+/// and has no `%%EOF` marker in its last 1024 bytes. `None` otherwise.
+pub fn append_missing_eof_marker(buf: [u8]) -> Option<Vec<u8>> {
+    if xr_contains_recent_eof_marker(buf) { return .None }
+    let end = buf.len()
+    while end > 0 && xr_is_ascii_ws(buf[end - 1]) { end -= 1 }
+    if !std.bytes.ends_with(buf[0..end], b"%%EO") { return .None }
+    let out = std.bytes.Bytes.with_capacity(end + 2)
+    out.push_bytes(buf[0..end])
+    out.push_str("F\n")
+    .Some(out.into_vec())
+}
+
+/// Checks that `buf[pos..]` starts (after whitespace) with two
+/// whitespace-separated runs of ASCII digits — `<start-id> <count>`, the
+/// first subsection header of a classic PDF cross-reference table.
+pub fn looks_like_xref_subsection_header(buf: [u8], pos: u64) -> bool {
+    let p = xr_skip_ws(buf, pos)
+    let after_first = xr_skip_digits(buf, p)
+    if after_first == p { return false }
+    let sep = xr_skip_ws(buf, after_first)
+    if sep == after_first { return false }
+    let after_count = xr_skip_digits(buf, sep)
+    if after_count == sep { return false }
+    after_count >= buf.len() || xr_is_ascii_ws(buf[after_count])
+}
+
+/// Finds the last standalone `xref` token in `buf` that is immediately
+/// followed by a plausible classic cross-reference subsection header
+/// (`<start-id> <count>`). A single reverse byte scan: O(n) even on a
+/// pathological buffer with many non-matching or non-standalone occurrences.
+pub fn find_last_valid_xref_table_start(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 { return .None }
+    let pos = buf.len() - 4
+    while true {
+        if xr_starts_with_at(buf, pos, b"xref") {
+            let before_ok = pos == 0 || xr_is_ascii_ws(buf[pos - 1])
+            let after_ok = pos + 4 >= buf.len() || xr_is_ascii_ws(buf[pos + 4])
+            if before_ok && after_ok && looks_like_xref_subsection_header(buf, pos + 4) {
+                return .Some(pos)
+            }
+        }
+        if pos == 0 { return .None }
+        pos -= 1
+    }
+    .None
+}
+
+/// Some PDF writers emit a `startxref` pointer that does not point at the
+/// cross-reference table. This finds the last valid classic `xref` table and
+/// appends a corrected trailing `startxref`/`%%EOF` block, leaving the
+/// original bytes untouched.
+pub fn recover_startxref_pointer(buf: [u8]) -> Option<Vec<u8>> {
+    let .Some(xref_pos) = find_last_valid_xref_table_start(buf) else { return .None }
+    let out = std.bytes.Bytes.with_capacity(buf.len() + 32)
+    out.push_bytes(buf)
+    if !std.bytes.ends_with(out.view_of(), b"\n") { out.push_byte('\n') }
+    out.push_str("startxref\n")
+    out.push_u64(xref_pos)
+    out.push_str("\n%%EOF\n")
+    .Some(out.into_vec())
+}
+
+// ---------------------------------------------------------------------------
+// startxref candidates
+// ---------------------------------------------------------------------------
+
+priv fn xr_starts_a_line(buf: [u8], pos: u64) -> bool {
+    let i = pos
+    while i > 0 && (buf[i - 1] == ' ' || buf[i - 1] == '\t') { i -= 1 }
+    i == 0 || buf[i - 1] == '\n' || buf[i - 1] == '\r'
+}
+
+/// Offsets named by `startxref` keywords, newest first, starting from the
+/// one that belongs to the document's final `%%EOF` marker.
+///
+/// The marker is located anywhere in the buffer (not just a fixed tail
+/// window), and keywords are yielded walking backwards from it in one pass.
+/// A keyword must begin a line, optionally indented with spaces or tabs.
+/// Keywords whose offset is missing, unparsable or out of range are skipped.
+pub fn startxref_candidates(buf: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let search_end = std.bytes.rfind(buf, b"%%EOF") ?? buf.len()
+    let pos = if search_end >= 9 { search_end - 9 } else { 0 }
+    while true {
+        if xr_starts_with_at(buf, pos, b"startxref") {
+            let after = pos + 9
+            if after < buf.len() && xr_is_ascii_ws(buf[after]) && xr_starts_a_line(buf, pos) {
+                let p = xr_skip_ws(buf, after)
+                let digits_end = xr_skip_digits(buf, p)
+                if digits_end != p && digits_end <= search_end {
+                    if xr_parse_uint_u64(buf, p) is .Some((offset, _)) {
+                        if offset < buf.len() { out.push(offset) }
+                    }
+                }
+            }
+        }
+        if pos == 0 { break }
+        pos -= 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Classic xref table parsing
+// ---------------------------------------------------------------------------
+
+priv fn xr_classify_indirect_object_header(buf: [u8], pos: u64) -> XrHeaderScan {
+    let slack = XR_POINTER_TARGET_SLACK
+    let .Some((_, p1)) = xr_parse_uint_bounded_u64(buf, pos, slack) else {
+        if xr_over_slack_digits(buf, pos, slack) { return .Undecidable }
+        return .NotHeader
+    }
+    let .Some(p2) = xr_skip_ws_bounded(buf, p1, slack) else { return .Undecidable }
+    if p2 == pos || p2 >= buf.len() || !xr_is_digit(buf[p2]) { return .NotHeader }
+    let .Some((_, p3)) = xr_parse_uint_bounded_u32(buf, p2, slack) else {
+        if xr_over_slack_digits(buf, p2, slack) { return .Undecidable }
+        return .NotHeader
+    }
+    let .Some(p4) = xr_skip_ws_bounded(buf, p3, slack) else { return .Undecidable }
+    if xr_starts_with_at(buf, p4, b"obj") { .Header } else { .NotHeader }
+}
+
+priv fn xr_parse_classic_xref_table_inner(buf: [u8], off: u64, max_entries: u64) -> Option<ClassicXrefTable> {
+    let .Some(table_start) = xr_skip_ws_bounded(buf, off, XR_POINTER_TARGET_SLACK) else { return .None }
+    let pos = table_start
+    if !xr_starts_with_at(buf, pos, b"xref") { return .None }
+    pos = xr_skip_ws(buf, pos + 4)
+
+    let sections: Vec<ClassicXrefSection> = []
+    let has_short = false
+    let remaining = max_entries
+    while true {
+        if xr_starts_with_at(buf, pos, b"trailer") { break }
+        let .Some((start, after_start)) = xr_parse_uint_u64(buf, pos) else { return .None }
+        let sep = xr_skip_ws(buf, after_start)
+        if sep == after_start { return .None }
+        let .Some((count, after_count)) = xr_parse_uint_u64(buf, sep) else { return .None }
+        pos = xr_skip_ws(buf, after_count)
+        if count > remaining || count > buf.len().saturating_sub(pos) / 19u64 { return .None }
+        remaining -= count
+
+        let entries: Vec<ClassicXrefEntry> = Vec.with_capacity(std.num.min<u64>(count, 65536))
+        for _ in 0..count {
+            let .Some((offset, p)) = xr_parse_uint_u64(buf, pos) else { return .None }
+            if p - pos != 10 || p >= buf.len() || buf[p] != ' ' { return .None }
+            let .Some((generation, p2)) = xr_parse_uint_u32(buf, p + 1) else { return .None }
+            if p2 - (p + 1) != 5 || p2 >= buf.len() || buf[p2] != ' ' { return .None }
+            if p2 + 1 >= buf.len() { return .None }
+            let in_use = if buf[p2 + 1] == 'n' { true } else if buf[p2 + 1] == 'f' { false } else { return .None }
+            let term = p2 + 2
+            let term_len: u64 = if xr_starts_with_at(buf, term, b" \r\n") { 3 }
+                else if xr_starts_with_at(buf, term, b" \r") || xr_starts_with_at(buf, term, b" \n") || xr_starts_with_at(buf, term, b"\r\n") { 2 }
+                else if xr_starts_with_at(buf, term, b"\n") || xr_starts_with_at(buf, term, b"\r") { has_short = true; 1 }
+                else { return .None }
+            pos = term + term_len
+            entries.push(ClassicXrefEntry { offset, generation, in_use })
+        }
+        sections.push(ClassicXrefSection { start, entries })
+        pos = xr_skip_ws(buf, pos)
+        if sections.len() > 4096 { return .None }
+    }
+
+    pos = xr_skip_ws(buf, pos + 7)
+    let .Some((dict_start, dict_end)) = pdf_dictionary_span(buf, pos) else { return .None }
+    let trailer = buf[dict_start..dict_end]
+    if find_dict_key(trailer, b"/XRefStm") is .Some(_) { return .None }
+    let prev: Option<u64> = .None
+    if find_dict_key(trailer, b"/Prev") is .Some(value_pos) {
+        let .Some((p, _)) = xr_parse_uint_u64(trailer, value_pos) else { return .None }
+        if p >= buf.len() { return .None }
+        prev = .Some(p)
+    }
+    .Some(ClassicXrefTable {
+        sections,
+        trailer_start: dict_start,
+        trailer_end: dict_end,
+        span_start: table_start,
+        span_end: dict_end,
+        prev,
+        has_short_entries: has_short,
+    })
+}
+
+priv fn xr_parse_classic_xref_table(buf: [u8], off: u64, max_entries: u64) -> XrTableOutcome {
+    match xr_parse_classic_xref_table_inner(buf, off, max_entries) {
+        .Some(table) => .Table(table),
+        .None => {
+            let .Some(pos) = xr_skip_ws_bounded(buf, off, XR_POINTER_TARGET_SLACK) else { return .Unsupported }
+            if xr_starts_with_at(buf, pos, b"xref") { return .Unsupported }
+            match xr_classify_indirect_object_header(buf, pos) {
+                .Header | .Undecidable => .Unsupported,
+                .NotHeader => .Garbage,
+            }
+        },
+    }
+}
+
+/// Parse one classic cross-reference table starting at `off` (the `xref`
+/// keyword), including its trailer dictionary. Accepts both conforming
+/// 20-byte entries and the 19-byte bare-LF/CR variants and reports whether
+/// any of the latter were seen. Returns `None` when the table cannot be
+/// fully parsed.
+pub fn parse_classic_xref_table_at(buf: [u8], off: u64) -> Option<ClassicXrefTable> {
+    xr_parse_classic_xref_table_inner(buf, off, XR_MAX_CHAIN_ENTRIES)
+}
+
+// ---------------------------------------------------------------------------
+// Chain walking and rebuilding
+// ---------------------------------------------------------------------------
+
+priv fn xr_decimal_digits(n0: u64) -> u64 {
+    let n = n0
+    let digits: u64 = 1
+    while n >= 10 {
+        n /= 10
+        digits += 1
+    }
+    digits
+}
+
+priv fn xr_max_appended_bytes(input_len: u64) -> u64 {
+    input_len.saturating_mul(2).saturating_add(4096)
+}
+
+priv fn xr_estimate_table_emit_bytes(table: ClassicXrefTable) -> u64 {
+    let bytes: u64 = 5 + 8 + 1 + 20
+    for si in 0..table.sections.len() {
+        let section = table.sections[si]
+        let header_len = xr_decimal_digits(section.start) + 1 + xr_decimal_digits(section.entries.len()) + 1
+        bytes = bytes.saturating_add(header_len).saturating_add(section.entries.len().saturating_mul(20))
+    }
+    bytes.saturating_add(table.trailer_end - table.trailer_start)
+}
+
+priv fn xr_parse_xref_chain(buf: [u8], start: u64, mut budget: XrChainBudget) -> XrChainOutcome {
+    let tables: Vec<ClassicXrefTable> = []
+    let seen: Vec<u64> = []
+    let next: Option<u64> = .Some(start)
+    let saw_short = false
+    let estimated_append: u64 = 0
+    while true {
+        let .Some(off) = next else { break }
+        if budget.tables == 0 { return .Unsupported }
+        let dup = for i in 0..seen.len() {
+            if seen[i] == off { break true }
+        } else { false }
+        if dup { return .Unsupported }
+        seen.push(off)
+        let table: ClassicXrefTable = match xr_parse_classic_xref_table(buf, off, budget.entries) {
+            .Table(t) => t,
+            .Unsupported => return .Unsupported,
+            .Garbage => {
+                if tables.len() == 0 { return .Garbage }
+                return .Unsupported
+            },
+        }
+        for i in 0..tables.len() {
+            let prev = tables[i]
+            if table.span_start < prev.span_end && prev.span_start < table.span_end {
+                return .Unsupported
+            }
+        }
+        budget.tables -= 1
+        let entries: u64 = 0
+        for si in 0..table.sections.len() { entries += table.sections[si].entries.len() }
+        if entries > budget.entries { return .Unsupported }
+        budget.entries -= entries
+        let emit_bytes = xr_estimate_table_emit_bytes(table)
+        if emit_bytes > budget.emit_bytes { return .Unsupported }
+        budget.emit_bytes -= emit_bytes
+        estimated_append = estimated_append.saturating_add(emit_bytes)
+        if table.has_short_entries { saw_short = true }
+        next = table.prev
+        tables.push(table)
+    }
+    .Parsed { tables, estimated_append, saw_short }
+}
+
+/// Estimated bytes `rebuild_short_xref_entries` would append for the chain
+/// starting at `start`, or `None` when the chain does not parse within the
+/// default budget. Exposed for budget tests and diagnostics.
+pub fn xref_chain_emit_estimate(buf: [u8], start: u64) -> Option<u64> {
+    let budget = XrChainBudget {
+        tables: XR_MAX_CHAIN_TABLES,
+        entries: XR_MAX_CHAIN_ENTRIES,
+        emit_bytes: xr_max_appended_bytes(buf.len()).saturating_sub(64),
+    }
+    match xr_parse_xref_chain(buf, start, mut budget) {
+        .Parsed { estimated_append, .. } => .Some(estimated_append),
+        _ => .None,
+    }
+}
+
+/// Whether the chain starting at `start` parses within the given budgets
+/// (tables, entries, appended bytes). Exposed for budget tests.
+pub fn xref_chain_fits_budget(buf: [u8], start: u64, tables: u64, entries: u64, emit_bytes: u64) -> bool {
+    let budget = XrChainBudget { tables, entries, emit_bytes }
+    match xr_parse_xref_chain(buf, start, mut budget) {
+        .Parsed { .. } => true,
+        _ => false,
+    }
+}
+
+/// Rebuild a classic cross-reference chain whose entries are 19 bytes long.
+///
+/// Walks the `startxref` -> `/Prev` chain, re-emits each classic table with
+/// conforming 20-byte entries appended at the end of the buffer, re-links the
+/// copied trailers' `/Prev` to the appended copies, and terminates with a
+/// fresh `startxref`/`%%EOF`. Returns `None` when the chain has no 19-byte
+/// entries, when any table in the chain is not a classic table this parser
+/// fully understands (cross-reference streams, hybrid `/XRefStm` files,
+/// mismatched section counts), or when the chain is implausibly long.
+pub fn rebuild_short_xref_entries(buf: [u8]) -> Option<Vec<u8>> {
+    let budget = XrChainBudget {
+        tables: XR_MAX_CHAIN_TABLES,
+        entries: XR_MAX_CHAIN_ENTRIES,
+        emit_bytes: xr_max_appended_bytes(buf.len()).saturating_sub(64),
+    }
+    let parsed_tables: Vec<ClassicXrefTable> = []
+    let estimated_append: u64 = 0
+    let saw_short = false
+    let found = false
+    let candidates = startxref_candidates(buf)
+    for ci in 0..candidates.len() {
+        let start = candidates[ci]
+        match xr_parse_xref_chain(buf, start, mut budget) {
+            .Parsed { tables, estimated_append: ea, saw_short: ss } => {
+                parsed_tables = tables
+                estimated_append = ea
+                saw_short = ss
+                found = true
+                break
+            },
+            .Unsupported => return .None,
+            .Garbage => {},
+        }
+    }
+    if !found { return .None }
+    if !saw_short { return .None }
+
+    let max_out_len = buf.len().saturating_add(xr_max_appended_bytes(buf.len()))
+    let initial_cap = buf.len().saturating_add(64).saturating_add(estimated_append)
+    if initial_cap > max_out_len { return .None }
+
+    let out = std.bytes.Bytes.with_capacity(initial_cap)
+    out.push_bytes(buf)
+    if !std.bytes.ends_with(out.view_of(), b"\n") { out.push_byte('\n') }
+
+    // Oldest table first, so each newer trailer's /Prev can point at the
+    // already-appended copy of the table it used to reference.
+    let prev_rebuilt: Option<u64> = .None
+    while (try parsed_tables.pop()).ok() is .Some(table) {
+        let pos = out.len()
+        out.push_str("xref\n")
+        for si in 0..table.sections.len() {
+            let section = table.sections[si]
+            out.push_u64(section.start)
+            out.push_byte(' ')
+            out.push_u64(section.entries.len())
+            out.push_byte('\n')
+            for ei in 0..section.entries.len() {
+                let entry = section.entries[ei]
+                let line = ""
+                std.text.push_u64_pad_start(mut line, entry.offset, 10, std.text.Char(48))
+                line.push(" ")
+                std.text.push_u64_pad_start(mut line, entry.generation.to_u64(), 5, std.text.Char(48))
+                line.push(" ")
+                if entry.in_use { line.push("n") } else { line.push("f") }
+                line.push(" \n")
+                out.push_str(line)
+            }
+        }
+        out.push_str("trailer\n")
+        write_trailer_with_prev(mut out, buf[table.trailer_start..table.trailer_end], prev_rebuilt)
+        out.push_byte('\n')
+        if out.len() > max_out_len { return .None }
+        prev_rebuilt = .Some(pos)
+    }
+    let .Some(newest) = prev_rebuilt else { return .None }
+    out.push_str("startxref\n")
+    out.push_u64(newest)
+    out.push_str("\n%%EOF\n")
+    if out.len() > max_out_len { return .None }
+    .Some(out.into_vec())
+}
+
+priv fn xr_add_repair_candidate(mut candidates: Vec<Vec<u8>>, move candidate: Option<Vec<u8>>, original: [u8]) {
+    let .Some(c) = candidate else { return }
+    if std.bytes.eq(c.view_of(), original) { return }
+    for i in 0..candidates.len() {
+        if std.bytes.eq(candidates[i].view_of(), c.view_of()) { return }
+    }
+    candidates.push(c)
+}
+
+/// All container repair candidates in reference order (append missing EOF
+/// marker, recover startxref pointer, rebuild short xref entries), deduped
+/// and excluding the original buffer.
+pub fn repair_pdf_container_candidates(buf: [u8]) -> Vec<Vec<u8>> {
+    let candidates: Vec<Vec<u8>> = []
+    xr_add_repair_candidate(mut candidates, move append_missing_eof_marker(buf), buf)
+    xr_add_repair_candidate(mut candidates, move recover_startxref_pointer(buf), buf)
+    xr_add_repair_candidate(mut candidates, move rebuild_short_xref_entries(buf), buf)
+    candidates
+}
+
+// ---------------------------------------------------------------------------
+// Shared byte-level PDF lexical helpers (used by overlong_numerals and
+// form_bbox_repair)
+// ---------------------------------------------------------------------------
+
+/// A byte that continues a name or a keyword: neither white space nor a PDF
+/// delimiter.
+pub fn is_pdf_regular(b: u8) -> bool {
+    !xr_is_ascii_ws(b)
+        && !(b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']'
+            || b == '{' || b == '}' || b == '/' || b == '%')
+}
+
+/// Position of the first occurrence of `needle` in `haystack`, or `None`.
+pub fn find_bytes(haystack: [u8], needle: [u8]) -> Option<u64> {
+    let pos = std.bytes.find(haystack, 0, haystack.len(), needle)
+    if pos < haystack.len() { .Some(pos) } else { .None }
+}
+
+/// `span` with every byte of a comment, a literal string or a hex string
+/// replaced by a space, so that the delimiters and names found afterwards
+/// are the syntax's own. Dictionary delimiters `<<` and `>>` are kept.
+pub fn mask_pdf_noise(span: [u8]) -> Vec<u8> {
+    let out = span.to_vec()
+    let i: u64 = 0
+    while i < span.len() {
+        let b = span[i]
+        if b == '%' {
+            while i < span.len() && span[i] != '\n' && span[i] != '\r' {
+                out[i] = ' '
+                i += 1
+            }
+        } else if b == '(' {
+            let depth: u64 = 0
+            while i < span.len() {
+                let c = span[i]
+                out[i] = ' '
+                i += 1
+                if c == '\\' {
+                    if i < span.len() {
+                        out[i] = ' '
+                        i += 1
+                    }
+                } else if c == '(' {
+                    depth += 1
+                } else if c == ')' {
+                    if depth > 0 { depth -= 1 }
+                    if depth == 0 { break }
+                }
+            }
+        } else if b == '<' && (i + 1 >= span.len() || span[i + 1] != '<') {
+            while i < span.len() {
+                let c = span[i]
+                out[i] = ' '
+                i += 1
+                if c == '>' { break }
+            }
+        } else if b == '<' {
+            i += 2
+        } else if b == '>' && i + 1 < span.len() && span[i + 1] == '>' {
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+/// The body of the first dictionary opening at or after `from` in `masked`
+/// — the bytes between its `<<` and its matching `>>` — or `None` when none
+/// opens or none closes within the span.
+pub fn pdf_dictionary_body(masked: [u8], from: u64) -> Option<(u64, u64)> {
+    if from > masked.len() { return .None }
+    let open = std.bytes.find(masked, from, masked.len(), b"<<")
+    if open >= masked.len() { return .None }
+    let depth: u64 = 0
+    let i = open
+    while i + 1 < masked.len() {
+        if masked[i] == '<' && masked[i + 1] == '<' {
+            depth += 1
+            i += 2
+        } else if masked[i] == '>' && masked[i + 1] == '>' {
+            depth -= 1
+            if depth == 0 { return .Some((open + 2, i)) }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// The body of the first array opening at or after `from` in `masked` — the
+/// bytes between its `[` and its matching `]`.
+pub fn pdf_array_body(masked: [u8], from: u64) -> Option<(u64, u64)> {
+    if from > masked.len() { return .None }
+    let open = std.bytes.find(masked, from, masked.len(), b"[")
+    if open >= masked.len() { return .None }
+    let depth: u64 = 0
+    let i = open
+    while i < masked.len() {
+        let b = masked[i]
+        if b == '[' {
+            depth += 1
+        } else if b == ']' {
+            depth -= 1
+            if depth == 0 { return .Some((open + 1, i)) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The position of the key `name` (with its leading slash) at the top level
+/// of the dictionary body `body`, as a whole token: the keys of nested
+/// dictionaries and the names inside arrays are passed over.
+pub fn find_dict_key_in_body(body: [u8], name: [u8]) -> Option<u64> {
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < body.len() {
+        let b = body[i]
+        if b == '<' && i + 1 < body.len() && body[i + 1] == '<' {
+            depth += 1
+            i += 2
+            continue
+        }
+        if b == '>' && i + 1 < body.len() && body[i + 1] == '>' {
+            if depth > 0 { depth -= 1 }
+            i += 2
+            continue
+        }
+        if b == '[' {
+            depth += 1
+        } else if b == ']' {
+            if depth > 0 { depth -= 1 }
+        } else if b == '/' && depth == 0 && xr_starts_with_at(body, i, name)
+            && !(i + name.len() < body.len() && is_pdf_regular(body[i + name.len()]))
+        {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn xr_count_digits(buf: [u8], from: u64, to: u64) -> u64 {
+    let p = from
+    while p < to && p < buf.len() && xr_is_digit(buf[p]) { p += 1 }
+    p - from
+}
+
+priv fn xr_count_ws(buf: [u8], from: u64, to: u64) -> u64 {
+    let p = from
+    while p < to && p < buf.len() && xr_is_ascii_ws(buf[p]) { p += 1 }
+    p - from
+}
+
+/// The indirect reference `<number> <generation> R` that opens `masked` at
+/// `pos`, read no further than `end`.
+pub fn pdf_reference_at(masked: [u8], pos0: u64, end: u64) -> Option<(u32, u16)> {
+    if pos0 > end || end > masked.len() { return .None }
+    let pos = pos0
+    let digits = xr_count_digits(masked, pos, end)
+    if digits == 0 || pos + digits > end { return .None }
+    let .Some((number, _)) = xr_parse_uint_u32(masked, pos) else { return .None }
+    pos += digits
+    let space = xr_count_ws(masked, pos, end)
+    if space == 0 { return .None }
+    pos += space
+    let gdigits = xr_count_digits(masked, pos, end)
+    if gdigits == 0 || pos + gdigits > end { return .None }
+    let .Some((generation, _)) = xr_parse_uint_u32(masked, pos) else { return .None }
+    if generation > 65535u32 { return .None }
+    pos += gdigits
+    pos += xr_count_ws(masked, pos, end)
+    if pos < masked.len() && masked[pos] == 'R'
+        && !(pos + 1 < masked.len() && is_pdf_regular(masked[pos + 1]))
+    {
+        .Some((number, generation.to_u16()))
+    } else {
+        .None
+    }
+}
+
+/// The length of the `<id> <generation> obj` header that opens `span`,
+/// after any leading white space, when `span` holds object `id`.
+pub fn object_header_len(span: [u8], id: u32) -> Option<u64> {
+    let pos: u64 = 0
+    while pos < span.len() && xr_is_ascii_ws(span[pos]) { pos += 1 }
+    if pos >= span.len() { return .None }
+    let expected = "$id"
+    let eb = std.bytes.of_str(expected)
+    if !xr_starts_with_at(span, pos, eb) { return .None }
+    pos += eb.len()
+    let after_id = pos
+    while pos < span.len() && xr_is_ascii_ws(span[pos]) { pos += 1 }
+    if pos == after_id { return .None }
+    let gen_start = pos
+    while pos < span.len() && xr_is_digit(span[pos]) { pos += 1 }
+    if pos == gen_start { return .None }
+    while pos < span.len() && xr_is_ascii_ws(span[pos]) { pos += 1 }
+    if xr_starts_with_at(span, pos, b"obj") { .Some(pos + 3) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-reference entry collection (classic tables and xref streams)
+// ---------------------------------------------------------------------------
+
+/// One in-use or compressed cross-reference entry.
+@derive(Copy, Eq, Show)
+pub struct XrefObjectEntry {
+    pub obj_num: u32
+    /// Byte offset for a normal entry; 0 for a compressed entry.
+    pub offset: u64
+    pub generation: u16
+    /// Container object stream number for a compressed entry.
+    pub compressed_container: Option<u32>
+}
+
+priv fn xr_parse_i64(buf: [u8], pos0: u64) -> Option<(i64, u64)> {
+    let pos = xr_skip_ws(buf, pos0)
+    if pos >= buf.len() { return .None }
+    let neg = buf[pos] == '-'
+    if neg { pos += 1 }
+    let .Some((mag, end)) = xr_parse_uint_u64(buf, pos) else { return .None }
+    if neg {
+        if mag > 9_223_372_036_854_775_808u64 { return .None }
+        if mag == 9_223_372_036_854_775_808u64 {
+            return .Some((-9_223_372_036_854_775_807i64 - 1i64, end))
+        }
+        .Some((0i64 - mag.to_i64(), end))
+    } else {
+        if mag > 9_223_372_036_854_775_807u64 { return .None }
+        .Some((mag.to_i64(), end))
+    }
+}
+
+priv fn xr_parse_int_array(buf: [u8], pos0: u64) -> Option<(Vec<i64>, u64)> {
+    let pos = xr_skip_ws(buf, pos0)
+    if pos >= buf.len() || buf[pos] != '[' { return .None }
+    pos += 1
+    let out: Vec<i64> = []
+    while true {
+        pos = xr_skip_ws(buf, pos)
+        if pos >= buf.len() { return .None }
+        if buf[pos] == ']' { return .Some((out, pos + 1)) }
+        let .Some((v, np)) = xr_parse_i64(buf, pos) else { return .None }
+        out.push(v)
+        pos = np
+    }
+    .None
+}
+
+priv fn xr_parse_name_at(buf: [u8], pos0: u64) -> Option<(str, u64)> {
+    let pos = xr_skip_ws(buf, pos0)
+    if pos >= buf.len() || buf[pos] != '/' { return .None }
+    let end = xr_token_end(buf, pos + 1)
+    let name = std.bytes.to_str_ascii(buf[(pos + 1)..end]) catch { std.Malformed { .. } => return .None }
+    .Some((name, end))
+}
+
+priv fn xr_read_be(buf: [u8], at: u64, width: u64) -> u64 {
+    let acc: u64 = 0
+    for k in 0..width {
+        if at + k >= buf.len() { return acc }
+        acc = (acc << 8u64) | buf[at + k].to_u64()
+    }
+    acc
+}
+
+priv fn xr_parse_xref_stream_at(buf: [u8], off: u64) -> Option<(Vec<XrefObjectEntry>, Option<u64>)> {
+    let pos = xr_skip_ws(buf, off)
+    let .Some((_num, p1)) = xr_parse_uint_u64(buf, pos) else { return .None }
+    let p2 = xr_skip_ws(buf, p1)
+    let .Some((_gen, p3)) = xr_parse_uint_u64(buf, p2) else { return .None }
+    let p4 = xr_skip_ws(buf, p3)
+    if !xr_starts_with_at(buf, p4, b"obj") { return .None }
+    let p5 = xr_skip_ws(buf, p4 + 3)
+    let .Some((dict_start, dict_end)) = pdf_dictionary_span(buf, p5) else { return .None }
+    let dict = buf[dict_start..dict_end]
+    let .Some(w_pos) = find_dict_key(dict, b"/W") else { return .None }
+    let .Some((w_vals, _)) = xr_parse_int_array(dict, w_pos) else { return .None }
+    if w_vals.len() != 3 { return .None }
+    if w_vals[0] < 0 || w_vals[1] < 0 || w_vals[2] < 0 { return .None }
+    if w_vals[0] > 8 || w_vals[1] > 8 || w_vals[2] > 8 { return .None }
+    let w1 = w_vals[0].to_u64()
+    let w2 = w_vals[1].to_u64()
+    let w3 = w_vals[2].to_u64()
+    let stride = w1 + w2 + w3
+    if stride == 0 { return .None }
+    let .Some(size_pos) = find_dict_key(dict, b"/Size") else { return .None }
+    let .Some((size, _)) = xr_parse_uint_u64(dict, size_pos) else { return .None }
+    let ranges: Vec<(u64, u64)> = []
+    if find_dict_key(dict, b"/Index") is .Some(idx_pos) {
+        let .Some((idx_vals, _)) = xr_parse_int_array(dict, idx_pos) else { return .None }
+        if idx_vals.len() == 0 || idx_vals.len() % 2 != 0 { return .None }
+        let k: u64 = 0
+        while k < idx_vals.len() {
+            if idx_vals[k] < 0 || idx_vals[k + 1] < 0 { return .None }
+            ranges.push((idx_vals[k].to_u64(), idx_vals[k + 1].to_u64()))
+            k += 2
+        }
+    } else {
+        ranges.push((0, size))
+    }
+    let prev: Option<u64> = .None
+    if find_dict_key(dict, b"/Prev") is .Some(prev_pos) {
+        let .Some((pv, _)) = xr_parse_uint_u64(dict, prev_pos) else { return .None }
+        prev = .Some(pv)
+    }
+    let filter: Option<str> = .None
+    if find_dict_key(dict, b"/Filter") is .Some(f_pos) {
+        let .Some((fname, _)) = xr_parse_name_at(dict, f_pos) else { return .None }
+        filter = .Some(fname)
+    }
+    let length: Option<u64> = .None
+    if find_dict_key(dict, b"/Length") is .Some(len_pos) {
+        if xr_parse_uint_u64(dict, len_pos) is .Some((lv, _)) { length = .Some(lv) }
+    }
+    let sp = xr_skip_ws(buf, dict_end)
+    if !xr_starts_with_at(buf, sp, b"stream") { return .None }
+    let ds0 = sp + 6
+    let ds1 = if ds0 < buf.len() && buf[ds0] == '\r' { ds0 + 1 } else { ds0 }
+    let ds = if ds1 < buf.len() && buf[ds1] == '\n' { ds1 + 1 } else { ds1 }
+    let de: u64 = if length is .Some(lv) && ds + lv <= buf.len() {
+        ds + lv
+    } else {
+        let rel = std.bytes.find(buf, ds, buf.len(), b"endstream")
+        if rel >= buf.len() { return .None }
+        rel
+    }
+    if de < ds || de > buf.len() { return .None }
+    let raw = buf[ds..de]
+    let decoded: Vec<u8> = if filter is .Some(fname) {
+        if fname == "FlateDecode" || fname == "Fl" {
+            let opts = std.compress.deflate.Options {
+                max_out: 67_108_864,
+                max_blocks: 1_000_000,
+                size_hint: std.num.min<u64>(67_108_864, std.num.max<u64>(raw.len() * 5, 256)),
+            }
+            let zres: Result<Vec<u8>, std.compress.deflate.Error> = try { .Ok(std.compress.deflate.inflate_zlib(raw, opts)?) } catch { e => .Err(e) }
+            match zres {
+                .Ok(v) => v,
+                .Err(_) => {
+                    if raw.len() > 2 && (raw[0] & 0x0Fu8) == 8u8 {
+                        let rres: Result<Vec<u8>, std.compress.deflate.Error> = try { .Ok(std.compress.deflate.inflate_raw(raw[2..], 67_108_864)?) } catch { e => .Err(e) }
+                        match rres {
+                            .Ok(v) => v,
+                            .Err(_) => return .None,
+                        }
+                    } else {
+                        return .None
+                    }
+                },
+            }
+        } else {
+            return .None
+        }
+    } else {
+        raw.to_vec()
+    }
+    let entries: Vec<XrefObjectEntry> = []
+    let pos2: u64 = 0
+    for ri in 0..ranges.len() {
+        let first = ranges[ri].0
+        let count = ranges[ri].1
+        for i in 0..count {
+            if pos2 + stride > decoded.len() { return .None }
+            let f1 = xr_read_be(decoded, pos2, w1)
+            let f2 = xr_read_be(decoded, pos2 + w1, w2)
+            let f3 = xr_read_be(decoded, pos2 + w1 + w2, w3)
+            pos2 += stride
+            let kind = if w1 == 0 { 1u64 } else { f1 }
+            let obj_num = first + i
+            if obj_num > 4_294_967_295u64 { continue }
+            if kind == 1u64 {
+                entries.push(XrefObjectEntry {
+                    obj_num: obj_num.to_u32(),
+                    offset: f2,
+                    generation: (f3 & 0xFFFFu64).to_u16(),
+                    compressed_container: .None,
+                })
+            } else if kind == 2u64 {
+                if f2 <= 4_294_967_295u64 {
+                    entries.push(XrefObjectEntry {
+                        obj_num: obj_num.to_u32(),
+                        offset: 0,
+                        generation: 0,
+                        compressed_container: .Some(f2.to_u32()),
+                    })
+                }
+            }
+        }
+    }
+    .Some((entries, prev))
+}
+
+priv fn xr_collect_chain(buf: [u8], start: u64) -> Option<Vec<XrefObjectEntry>> {
+    let map: Map<u32, XrefObjectEntry> = Map.new()
+    let seen: Vec<u64> = []
+    let next: Option<u64> = .Some(start)
+    let sections: u64 = 0
+    while true {
+        let .Some(off) = next else { break }
+        if sections >= XR_MAX_CHAIN_TABLES { return .None }
+        let dup = for i in 0..seen.len() {
+            if seen[i] == off { break true }
+        } else { false }
+        if dup { return .None }
+        seen.push(off)
+        let parsed: Option<(Vec<XrefObjectEntry>, Option<u64>)> = .None
+        let p = xr_skip_ws(buf, off)
+        if xr_starts_with_at(buf, p, b"xref") {
+            let .Some(table) = parse_classic_xref_table_at(buf, off) else { return .None }
+            let ents: Vec<XrefObjectEntry> = []
+            for si in 0..table.sections.len() {
+                let section = table.sections[si]
+                for ei in 0..section.entries.len() {
+                    let e = section.entries[ei]
+                    if e.in_use {
+                        let num = section.start + ei
+                        if num <= 4_294_967_295u64 {
+                            ents.push(XrefObjectEntry {
+                                obj_num: num.to_u32(),
+                                offset: e.offset,
+                                generation: e.generation.to_u16(),
+                                compressed_container: .None,
+                            })
+                        }
+                    }
+                }
+            }
+            parsed = .Some((ents, table.prev))
+        } else {
+            parsed = xr_parse_xref_stream_at(buf, off)
+        }
+        let .Some((ents, prev)) = parsed else { return .None }
+        for i in 0..ents.len() {
+            let e = ents[i]
+            if !map.contains(e.obj_num) { map.insert(e.obj_num, e) }
+        }
+        sections += 1
+        next = prev
+    }
+    if sections == 0 { return .None }
+    let keys = map.keys_view()
+    let sorted: Vec<u32> = []
+    for i in 0..keys.len() { sorted.push(keys[i]) }
+    sorted.sort()
+    let out: Vec<XrefObjectEntry> = Vec.with_capacity(sorted.len())
+    for i in 0..sorted.len() {
+        if map.lookup(sorted[i]) is .Some(e) { out.push(e) }
+    }
+    .Some(out)
+}
+
+/// Collect the in-use and compressed cross-reference entries of `buf` by
+/// walking the `startxref` -> `/Prev` chain (classic tables and xref
+/// streams). Newest entries win; the result is sorted by object number.
+/// Returns an empty vector when no xref section parses.
+pub fn collect_xref_entries(buf: [u8]) -> Vec<XrefObjectEntry> {
+    let candidates = startxref_candidates(buf)
+    for ci in 0..candidates.len() {
+        let start = candidates[ci]
+        let entries = xr_collect_chain(buf, start)
+        if entries is .Some(e) { return e }
+    }
+    []
+}
+
+priv fn xr_xref_stream_dict_span(buf: [u8], off: u64) -> Option<(u64, u64)> {
+    let pos = xr_skip_ws(buf, off)
+    let .Some((_num, p1)) = xr_parse_uint_u64(buf, pos) else { return .None }
+    let p2 = xr_skip_ws(buf, p1)
+    let .Some((_gen, p3)) = xr_parse_uint_u64(buf, p2) else { return .None }
+    let p4 = xr_skip_ws(buf, p3)
+    if !xr_starts_with_at(buf, p4, b"obj") { return .None }
+    let p5 = xr_skip_ws(buf, p4 + 3)
+    pdf_dictionary_span(buf, p5)
+}
+
+priv fn xr_root_value_bytes(dict: [u8]) -> Option<Vec<u8>> {
+    let .Some(value_pos) = find_dict_key(dict, b"/Root") else { return .None }
+    let p = xr_skip_ws(dict, value_pos)
+    let .Some((_num, p1)) = xr_parse_uint_u64(dict, p) else { return .None }
+    let p2 = xr_skip_ws(dict, p1)
+    let .Some((_gen, p3)) = xr_parse_uint_u64(dict, p2) else { return .None }
+    let p4 = xr_skip_ws(dict, p3)
+    if p4 >= dict.len() || dict[p4] != 'R' { return .None }
+    .Some(dict[value_pos..(p4 + 1)].to_vec())
+}
+
+/// Whether an xref section (classic table or xref stream) parses at `off`.
+pub fn xref_section_parses(buf: [u8], off: u64) -> bool {
+    let p = xr_skip_ws(buf, off)
+    if xr_starts_with_at(buf, p, b"xref") {
+        return parse_classic_xref_table_at(buf, off) is .Some(_)
+    }
+    xr_parse_xref_stream_at(buf, off) is .Some(_)
+}
+
+/// Raw bytes of the `/Root` value in the trailer dictionary at `off`
+/// (classic table or xref stream), e.g. `1 0 R`.
+pub fn xref_trailer_root_ref(buf: [u8], off: u64) -> Option<Vec<u8>> {
+    let p = xr_skip_ws(buf, off)
+    if xr_starts_with_at(buf, p, b"xref") {
+        let .Some(table) = parse_classic_xref_table_at(buf, off) else { return .None }
+        let trailer = buf[table.trailer_start..table.trailer_end]
+        return xr_root_value_bytes(trailer)
+    }
+    let .Some((dict_start, dict_end)) = xr_xref_stream_dict_span(buf, off) else { return .None }
+    let dict = buf[dict_start..dict_end]
+    xr_root_value_bytes(dict)
+}
+
+/// `/Size` from the trailer dictionary at `off` (classic table or xref
+/// stream), when present.
+pub fn xref_trailer_size(buf: [u8], off: u64) -> Option<u64> {
+    let p = xr_skip_ws(buf, off)
+    if xr_starts_with_at(buf, p, b"xref") {
+        let .Some(table) = parse_classic_xref_table_at(buf, off) else { return .None }
+        let trailer = buf[table.trailer_start..table.trailer_end]
+        let .Some(vp) = find_dict_key(trailer, b"/Size") else { return .None }
+        let .Some((v, _)) = xr_parse_uint_u64(trailer, vp) else { return .None }
+        return .Some(v)
+    }
+    let .Some((dict_start, dict_end)) = xr_xref_stream_dict_span(buf, off) else { return .None }
+    let dict = buf[dict_start..dict_end]
+    let .Some(vp) = find_dict_key(dict, b"/Size") else { return .None }
+    let .Some((v, _)) = xr_parse_uint_u64(dict, vp) else { return .None }
+    .Some(v)
+}
