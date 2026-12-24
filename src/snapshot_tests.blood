@@ -118,3 +118,23 @@ test "api: detect_pdf_mem reports scanned page reason" {
         }
     }
 }
+
+test "api: shinagawa_identity_h drops garbled page markdown" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/shinagawa_identity_h.pdf")?
+        let res = process_pdf_mem(data)
+        match res {
+            .Ok(r) => {
+                assert r.pdf_type is .TextBased
+                assert r.pages_needing_ocr.len() == 1u64
+                assert r.pages_needing_ocr[0] == 1u32
+                assert r.ocr_reasons_by_page[0].reasons.contains("suspected_garbled_text")
+                match r.markdown {
+                    .Some(m) => assert m.len() == 0u64,
+                    .None => assert false,
+                }
+            },
+            .Err(_) => assert false,
+        }
+    }
+}

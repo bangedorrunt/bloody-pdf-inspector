@@ -55,3 +55,18 @@ test "markdown: to_markdown fences code-like lines" {
     assert out.contains("```")
     assert out.contains("plain text")
 }
+
+test "markdown: format_urls handles multibyte prefix" {
+    let out = format_urls("café http://example.com/a.")
+    assert out == "café [http://example.com/a](http://example.com/a)."
+}
+
+test "markdown: format_urls leaves existing links alone" {
+    let out = format_urls("see [x](http://example.com/a) now")
+    assert out == "see [x](http://example.com/a) now"
+}
+
+test "markdown: format_urls trims trailing punctuation" {
+    let out = format_urls("go https://example.com/p;")
+    assert out == "go [https://example.com/p](https://example.com/p);"
+}
