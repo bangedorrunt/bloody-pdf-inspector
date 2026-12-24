@@ -27,7 +27,6 @@ pub fn group_single_column(items: Vec<TextItem>, adaptive_threshold: f32, page_r
     let ordered: Vec<TextItem> = []
     if use_y_sorting {
         for i in 0..items.len() { ordered.push(items[i].clone()) }
-        // sort by line_y desc, then x asc
         for a in 1..ordered.len() {
             let key = ordered[a].clone()
             let b = a
@@ -77,7 +76,7 @@ pub fn group_single_column(items: Vec<TextItem>, adaptive_threshold: f32, page_r
                             }
                             let line_wordy = line_text.split_whitespace().len() >= 2u64 && count_alpha_cps(line_text) >= 8u64
                             let starts_lower = false
-                            for c in item.text.trim().chars() { starts_lower = is_lower_cp(c); break }
+                            for c in item.text.trim().chars() { starts_lower = layout_is_lowercase(c); break }
                             let all_bold = last_line.items.len() > 0
                             for k in 0..last_line.items.len() { if !last_line.items[k].is_bold { all_bold = false; break } }
                             let style_mismatch = all_bold && !item.is_bold
@@ -115,73 +114,626 @@ priv fn count_alpha_cps(s: str) -> u64 {
     n
 }
 
-priv fn layout_is_newspaper(per_column_lines: Vec<Vec<TextLine>>, cols: Vec<(f32, f32)>) -> bool {
-    if per_column_lines.len() < 2 { return false }
-    let min_lines: u64 = per_column_lines[0].len()
-    let max_lines: u64 = per_column_lines[0].len()
-    for c in 0..per_column_lines.len() {
-        let n = per_column_lines[c].len()
-        if n < min_lines { min_lines = n }
-        if n > max_lines { max_lines = n }
+priv fn layout_is_lowercase(c: u32) -> bool {
+    (c >= 97u32 && c <= 122u32)
+        || (c >= 0xDFu32 && c <= 0xFFu32 && c != 0xF7u32)
+        || (c >= 0x3B1u32 && c <= 0x3C9u32)
+        || (c >= 0x430u32 && c <= 0x44Fu32)
+}
+
+priv fn layout_is_uppercase(c: u32) -> bool {
+    (c >= 65u32 && c <= 90u32)
+        || (c >= 0xC0u32 && c <= 0xDEu32 && c != 0xD7u32)
+        || (c >= 0x391u32 && c <= 0x3A9u32)
+        || (c >= 0x410u32 && c <= 0x42Fu32)
+}
+
+priv fn layout_is_numeric(c: u32) -> bool {
+    (c >= 48u32 && c <= 57u32)
+        || (c >= 0x660u32 && c <= 0x669u32)
+        || (c >= 0x6F0u32 && c <= 0x6F9u32)
+        || (c >= 0x966u32 && c <= 0x96Fu32)
+        || (c >= 0xFF10u32 && c <= 0xFF19u32)
+}
+
+// ---------------------------------------------------------------------------
+// Page-number (folio) filtering
+// ---------------------------------------------------------------------------
+
+pub fn layout_page_number_value(item: TextItem) -> Option<u32> {
+    if !(item.item_type is .Text || item.item_type is .FormField) { return .None }
+    let text = item.text.trim()
+    if text.len() == 0 || text.len() > 4 { return .None }
+    for c in text.chars() {
+        if !(c >= 48u32 && c <= 57u32) { return .None }
     }
-    if min_lines < 5 { return false }
-    if min_lines < 15 {
-        if cols.len() == 2 && per_column_lines.len() == 2 {
-            let w0 = cols[0].1 - cols[0].0
-            let w1 = cols[1].1 - cols[1].0
-            let width_ratio = std.f32.min(w0, w1) / std.f32.max(w0, w1)
-            let line_balance = if max_lines > 0 { min_lines.to_f32() / max_lines.to_f32() } else { 1.0 }
-            let narrow_width = std.f32.min(w0, w1)
-            if width_ratio < 0.50 && line_balance < 0.35 && max_lines >= 20 && narrow_width >= 160.0 {
-                let narrower_idx = if w0 < w1 { 0u64 } else { 1u64 }
-                let fewest_idx = if per_column_lines[0].len() <= per_column_lines[1].len() { 0u64 } else { 1u64 }
-                if narrower_idx == fewest_idx {
-                    let narrow = per_column_lines[narrower_idx].clone()
-                    let wide = per_column_lines[1u64 - narrower_idx].clone()
-                    let narrow_gap = layout_avg_y_gap(narrow)
-                    let wide_gap = layout_avg_y_gap(wide)
-                    if wide_gap > 0.0 && narrow_gap / wide_gap >= 2.5 { return true }
+    if item.y <= 720.0 && item.y >= 100.0 { return .None }
+    let v: u32 = 0u32
+    for c in text.chars() { v = v * 10u32 + (c - 48u32) }
+    .Some(v)
+}
+
+priv fn layout_eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn layout_ascii_lower(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            out.push(std.text.from_scalar((c + 32u8).to_u32()))
+        } else {
+            out.push(std.text.from_scalar(c.to_u32()))
+        }
+    }
+    out
+}
+
+priv fn layout_join_trimmed(items: [TextItem], indices: [u64], skip_candidates: bool, candidate_values: [Option<u32>]) -> str {
+    let out = ""
+    for k in 0..indices.len() {
+        let idx = indices[k]
+        if skip_candidates && candidate_values[idx] is .Some(_) { continue }
+        let t = items[idx].text.trim()
+        if t.len() == 0 { continue }
+        if out.len() > 0u64 { out.push(" ") }
+        out.push(t)
+    }
+    out
+}
+
+priv fn layout_mark_repeated_folio_candidates(
+    occurrences_by_signature: Map<str, Vec<(u32, f32, Vec<(u64, u32)>)>>,
+    document_page_count: u64,
+    mut explicit_folio: Vec<bool>,
+) {
+    let min_pages = std.num.max<u64>(4u64, (document_page_count * 30u64 + 99u64) / 100u64)
+    for signature in occurrences_by_signature.keys_view().to_vec() {
+        let occurrences = occurrences_by_signature.lookup(signature) ?? []
+        if occurrences.len() < min_pages { continue }
+        let distinct_pages: Vec<u32> = []
+        for oi in 0..occurrences.len() {
+            let p = occurrences[oi].0
+            let seen = false
+            for k in 0..distinct_pages.len() { if distinct_pages[k] == p { seen = true; break } }
+            if !seen { distinct_pages.push(p) }
+        }
+        if distinct_pages.len() != occurrences.len() || distinct_pages.len() < min_pages { continue }
+        let min_y: f32 = std.f32.INFINITY
+        let max_y: f32 = std.f32.NEG_INFINITY
+        for oi in 0..occurrences.len() {
+            let y = occurrences[oi].1
+            if y < min_y { min_y = y }
+            if y > max_y { max_y = y }
+        }
+        if max_y - min_y >= 3.0 { continue }
+        let slot_count = occurrences[0].2.len()
+        if slot_count == 0u64 { continue }
+        let slot_ok = true
+        for oi in 0..occurrences.len() {
+            if occurrences[oi].2.len() != slot_count { slot_ok = false; break }
+        }
+        if !slot_ok { continue }
+        for slot in 0..slot_count {
+            let values: Vec<(u32, u32, u64)> = []
+            for oi in 0..occurrences.len() {
+                let (index, value) = occurrences[oi].2[slot]
+                values.push((occurrences[oi].0, value, index))
+            }
+            values.sort_by { a, b =>
+                if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+            }
+            let unique_values: Vec<u32> = []
+            for vi in 0..values.len() {
+                let v = values[vi].1
+                let seen = false
+                for k in 0..unique_values.len() { if unique_values[k] == v { seen = true; break } }
+                if !seen { unique_values.push(v) }
+            }
+            let mostly_unique = unique_values.len() * 5u64 >= values.len() * 4u64
+            let page_tracking_pairs: u64 = 0u64
+            for vi in 1..values.len() {
+                let page_delta = values[vi].0 - values[vi - 1u64].0
+                let value_delta = if values[vi].1 >= values[vi - 1u64].1 { values[vi].1 - values[vi - 1u64].1 } else { 0u32 }
+                if value_delta == page_delta || value_delta == page_delta * 2u32 { page_tracking_pairs += 1u64 }
+            }
+            let mostly_tracks = page_tracking_pairs * 5u64 >= (values.len() - 1u64) * 4u64
+            let max_plausible_folio = std.num.max<u32>(document_page_count.to_u32() * 4u32, 100u32)
+            let plausible = true
+            for vi in 0..values.len() {
+                if values[vi].1 > max_plausible_folio { plausible = false; break }
+            }
+            if mostly_unique && mostly_tracks && plausible {
+                for vi in 0..values.len() {
+                    let idx = values[vi].2
+                    if idx < explicit_folio.len() { explicit_folio[idx] = true }
                 }
             }
         }
-        return false
     }
-    let balance_ratio = min_lines.to_f32() / max_lines.to_f32()
-    if balance_ratio > 0.7 { return true }
-    let smallest_idx = if per_column_lines[0].len() <= per_column_lines[1].len() { 0u64 } else { 1u64 }
-    let smallest = per_column_lines[smallest_idx].clone()
-    let collisions: u64 = 0
-    for li in 0..smallest.len() {
-        let y = smallest[li].y
-        let hit = false
-        for ci in 0..per_column_lines.len() {
-            if ci == smallest_idx { continue }
-            for oi in 0..per_column_lines[ci].len() {
-                if std.f32.abs(per_column_lines[ci][oi].y - y) < 5.0 { hit = true; break }
-            }
-            if hit { break }
+}
+
+priv fn layout_edge_side(items: [TextItem], index: u64, page_bounds: Map<u32, (f32, f32)>, min_width_em: f32) -> Option<bool> {
+    let page = items[index].page
+    let .Some(bounds) = page_bounds.lookup(page) else { return .None }
+    let (page_left, page_right) = bounds
+    let page_width = page_right - page_left
+    if page_width < items[index].font_size * min_width_em { return .None }
+    let center = items[index].x + effective_width(items[index]) / 2.0
+    let left_edge = page_left + page_width * 0.25
+    let right_edge = page_right - page_width * 0.25
+    if center <= left_edge { .Some(false) }
+    else if center >= right_edge { .Some(true) }
+    else { .None }
+}
+
+priv fn layout_mark_spread_folio_pairs(
+    items: [TextItem],
+    candidate_values: [Option<u32>],
+    contextual: [bool],
+    mut explicit_folio: Vec<bool>,
+) {
+    let candidates_by_page: Map<u32, Vec<u64>> = Map.new()
+    let page_bounds: Map<u32, (f32, f32)> = Map.new()
+    for index in 0..candidate_values.len() {
+        if candidate_values[index] is .Some(_) {
+            let page = items[index].page
+            let cur = candidates_by_page.lookup(page) ?? []
+            cur.push(index)
+            candidates_by_page.insert(page, cur)
         }
-        if hit { collisions += 1 }
     }
-    collisions.to_f32() / smallest.len().to_f32() > 0.5
+    for item in items {
+        if item.text.trim().len() == 0 { continue }
+        let page = item.page
+        let right = item.x + effective_width(item)
+        if page_bounds.lookup(page) is .Some(b) {
+            let (lo, hi) = b
+            page_bounds.insert(page, (std.f32.min(lo, item.x), std.f32.max(hi, right)))
+        } else {
+            page_bounds.insert(page, (item.x, right))
+        }
+    }
+    for page in candidates_by_page.keys_view().to_vec() {
+        let page_candidates = candidates_by_page.lookup(page) ?? []
+        let .Some(bounds) = page_bounds.lookup(page) else { continue }
+        let (page_left, page_right) = bounds
+        let page_width = page_right - page_left
+        if page_width <= 0.0 { continue }
+        let left_edge = page_left + page_width * 0.25
+        let right_edge = page_right - page_width * 0.25
+        let max_pair_font_size = page_width / 40.0
+        let known_baselines: Map<(u32, bool), Vec<f32>> = Map.new()
+        for ci in 0..page_candidates.len() {
+            let index = page_candidates[ci]
+            if (contextual[index] && !explicit_folio[index]) || items[index].font_size >= max_pair_font_size { continue }
+            let center = items[index].x + effective_width(items[index]) / 2.0
+            let side: Option<bool> = if center <= left_edge { .Some(false) } else if center >= right_edge { .Some(true) } else { .None }
+            let .Some(side_val) = side else { continue }
+            let .Some(value) = candidate_values[index] else { continue }
+            let key = (value, side_val)
+            let cur = known_baselines.lookup(key) ?? []
+            cur.push(items[index].y)
+            known_baselines.insert(key, cur)
+        }
+        for key in known_baselines.keys_view().to_vec() {
+            let baselines = known_baselines.lookup(key) ?? []
+            baselines.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+            known_baselines.insert(key, baselines)
+        }
+        for ci in 0..page_candidates.len() {
+            let index = page_candidates[ci]
+            if !contextual[index] || explicit_folio[index] || items[index].font_size >= max_pair_font_size { continue }
+            let .Some(value) = candidate_values[index] else { continue }
+            let center = items[index].x + effective_width(items[index]) / 2.0
+            let side: Option<bool> = if center <= left_edge { .Some(false) } else if center >= right_edge { .Some(true) } else { .None }
+            let .Some(side_val) = side else { continue }
+            let y = items[index].y
+            let paired = false
+            if value > 0u32 {
+                let other = (value - 1u32, !side_val)
+                if known_baselines.lookup(other) is .Some(baselines) {
+                    for b in baselines {
+                        if b > y - 3.0 && b < y + 3.0 { paired = true; break }
+                    }
+                }
+            }
+            if !paired {
+                let other = (value + 1u32, !side_val)
+                if known_baselines.lookup(other) is .Some(baselines) {
+                    for b in baselines {
+                        if b > y - 3.0 && b < y + 3.0 { paired = true; break }
+                    }
+                }
+            }
+            if paired { explicit_folio[index] = true }
+        }
+    }
 }
 
-priv fn layout_avg_y_gap(lines: Vec<TextLine>) -> f32 {
-    if lines.len() < 2 { return 0.0 }
-    let ys: Vec<f32> = []
-    for i in 0..lines.len() { ys.push(lines[i].y) }
-    ys.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
-    (ys[ys.len() - 1] - ys[0]) / (lines.len() - 1u64).to_f32()
+priv fn layout_mark_adjacent_page_folio_pairs(
+    items: [TextItem],
+    candidate_values: [Option<u32>],
+    contextual: [bool],
+    document_page_count: u64,
+    mut explicit_folio: Vec<bool>,
+) {
+    let max_plausible_folio = std.num.max<u32>(document_page_count.to_u32() * 4u32, 100u32)
+    let strong_folio_evidence = explicit_folio.clone()
+    let page_bounds: Map<u32, (f32, f32)> = Map.new()
+    for item in items {
+        if item.text.trim().len() == 0 { continue }
+        let page = item.page
+        let right = item.x + effective_width(item)
+        if page_bounds.lookup(page) is .Some(b) {
+            let (lo, hi) = b
+            page_bounds.insert(page, (std.f32.min(lo, item.x), std.f32.max(hi, right)))
+        } else {
+            page_bounds.insert(page, (item.x, right))
+        }
+    }
+    let anchors_by_page: Map<(u32, bool, i64), Vec<u64>> = Map.new()
+    let anchors_by_sequence: Map<(bool, i64), Vec<u64>> = Map.new()
+    for index in 0..candidate_values.len() {
+        let .Some(value) = candidate_values[index] else { continue }
+        if value > max_plausible_folio || (contextual[index] && !strong_folio_evidence[index]) { continue }
+        let .Some(side) = layout_edge_side(items, index, page_bounds, 26.0) else { continue }
+        let page = items[index].page
+        let offset = value.to_i64() - page.to_i64()
+        let pkey = (page, side, offset)
+        let cur = anchors_by_page.lookup(pkey) ?? []
+        cur.push(index)
+        anchors_by_page.insert(pkey, cur)
+        let skey = (side, offset)
+        let scur = anchors_by_sequence.lookup(skey) ?? []
+        scur.push(index)
+        anchors_by_sequence.insert(skey, scur)
+    }
+    for key in anchors_by_sequence.keys_view().to_vec() {
+        let anchors = anchors_by_sequence.lookup(key) ?? []
+        anchors.sort_by { a, b =>
+            let ya = items[a].y
+            let yb = items[b].y
+            if ya < yb { .Less } else if ya > yb { .Greater } else { .Equal }
+        }
+        anchors_by_sequence.insert(key, anchors)
+    }
+    for index in 0..candidate_values.len() {
+        let .Some(value) = candidate_values[index] else { continue }
+        if !contextual[index] || explicit_folio[index] || value > max_plausible_folio { continue }
+        let .Some(side) = layout_edge_side(items, index, page_bounds, 26.0) else { continue }
+        let page = items[index].page
+        let offset = value.to_i64() - page.to_i64()
+        let .Some(sequence_anchors) = anchors_by_sequence.lookup((!side, offset)) else { continue }
+        let neighbor: Option<u64> = .None
+        if page > 0u32 {
+            if anchors_by_page.lookup((page - 1u32, !side, offset)) is .Some(list) {
+                for ni in list {
+                    if std.f32.abs(items[index].y - items[ni].y) < 3.0
+                        && std.f32.abs(items[index].font_size - items[ni].font_size) < 1.0
+                    {
+                        neighbor = .Some(ni)
+                        break
+                    }
+                }
+            }
+        }
+        if neighbor is .None {
+            if anchors_by_page.lookup((page + 1u32, !side, offset)) is .Some(list) {
+                for ni in list {
+                    if std.f32.abs(items[index].y - items[ni].y) < 3.0
+                        && std.f32.abs(items[index].font_size - items[ni].font_size) < 1.0
+                    {
+                        neighbor = .Some(ni)
+                        break
+                    }
+                }
+            }
+        }
+        let .Some(neighbor_index) = neighbor else { continue }
+        let has_second_anchor = false
+        for ai in 0..sequence_anchors.len() {
+            let anchor_index = sequence_anchors[ai]
+            let ay = items[anchor_index].y
+            if ay <= items[index].y - 3.0 { continue }
+            if ay >= items[index].y + 3.0 { break }
+            if items[anchor_index].page != page
+                && items[anchor_index].page != items[neighbor_index].page
+                && std.f32.abs(items[index].font_size - items[anchor_index].font_size) < 1.0
+            {
+                has_second_anchor = true
+                break
+            }
+        }
+        if has_second_anchor { explicit_folio[index] = true }
+    }
 }
 
-priv fn layout_short_prose_columns(per_column_lines: Vec<Vec<TextLine>>, cols: Vec<(f32, f32)>) -> bool {
-    if per_column_lines.len() != cols.len() || cols.len() < 2 { return false }
+pub fn layout_page_number_context_masks(
+    items: [TextItem],
+    candidate_values: [Option<u32>],
+    document_page_count: u64,
+) -> (Vec<bool>, Vec<bool>) {
+    let n = items.len()
+    let contextual: Vec<bool> = Vec.filled(n, false)
+    let explicit_folio: Vec<bool> = Vec.filled(n, false)
+    let occurrences_by_signature: Map<str, Vec<(u32, f32, Vec<(u64, u32)>)>> = Map.new()
+    let indices_by_page: Map<u32, Vec<u64>> = Map.new()
+    for index in 0..n {
+        let item = items[index]
+        if (item.item_type is .Text || item.item_type is .FormField) && item.text.trim().len() > 0 {
+            let page = item.page
+            let cur = indices_by_page.lookup(page) ?? []
+            cur.push(index)
+            indices_by_page.insert(page, cur)
+        }
+    }
+    for page in indices_by_page.keys_view().to_vec() {
+        let page_indices = indices_by_page.lookup(page) ?? []
+        page_indices.sort_by { left, right =>
+            if items[left].y > items[right].y { .Less }
+            else if items[left].y < items[right].y { .Greater }
+            else if items[left].x < items[right].x { .Less }
+            else if items[left].x > items[right].x { .Greater }
+            else { .Equal }
+        }
+        let rows: Vec<Vec<u64>> = []
+        for index in page_indices {
+            let placed = false
+            if rows.len() > 0 {
+                let last = rows.len() - 1u64
+                if std.f32.abs(items[rows[last][0]].y - items[index].y) < 3.0 {
+                    rows[last].push(index)
+                    placed = true
+                }
+            }
+            if !placed { rows.push([index]) }
+        }
+        for row_in in rows {
+            let row = row_in.clone()
+            row.sort_by { left, right =>
+                if items[left].x < items[right].x { .Less } else if items[left].x > items[right].x { .Greater } else { .Equal }
+            }
+            let start: u64 = 0u64
+            while start < row.len() {
+                let end = start + 1u64
+                let first = items[row[start]]
+                let group_right = first.x + effective_width(first)
+                let group_font_size = first.font_size
+                while end < row.len() {
+                    let item = items[row[end]]
+                    let gap = item.x - group_right
+                    if gap > std.f32.max(group_font_size, item.font_size) * 1.5 { break }
+                    let ir = item.x + effective_width(item)
+                    if ir > group_right { group_right = ir }
+                    if item.font_size > group_font_size { group_font_size = item.font_size }
+                    end += 1u64
+                }
+                let group: Vec<u64> = []
+                for k in start..end { group.push(row[k]) }
+                let has_lexical_context = false
+                for k in 0..group.len() {
+                    let idx = group[k]
+                    if candidate_values[idx] is .None {
+                        for c in items[idx].text.chars() {
+                            if std.text.is_alphabetic(c) { has_lexical_context = true; break }
+                        }
+                    }
+                    if has_lexical_context { break }
+                }
+                let has_structured_numeric_context = false
+                for k in 0..group.len() {
+                    let idx = group[k]
+                    if candidate_values[idx] is .Some(_) { continue }
+                    let text = items[idx].text.trim()
+                    let numeric_like = false
+                    let has_alpha = false
+                    let has_other = false
+                    for c in text.chars() {
+                        if layout_is_numeric(c) { numeric_like = true }
+                        if std.text.is_alphabetic(c) { has_alpha = true }
+                        if !layout_is_numeric(c) && !std.text.is_whitespace(c) { has_other = true }
+                    }
+                    if numeric_like && !has_alpha && has_other {
+                        has_structured_numeric_context = true
+                        break
+                    }
+                }
+                let numeric_item_count: u64 = 0u64
+                for k in 0..group.len() {
+                    let text = items[group[k]].text.trim()
+                    let numeric_like = false
+                    let has_alpha = false
+                    for c in text.chars() {
+                        if layout_is_numeric(c) { numeric_like = true }
+                        if std.text.is_alphabetic(c) { has_alpha = true }
+                    }
+                    if numeric_like && !has_alpha { numeric_item_count += 1u64 }
+                }
+                let has_long_integer = false
+                for k in 0..group.len() {
+                    let idx = group[k]
+                    if candidate_values[idx] is .Some(_) { continue }
+                    let text = items[idx].text.trim()
+                    if text.len() == 0 { continue }
+                    let all_numeric = true
+                    for c in text.chars() { if !layout_is_numeric(c) { all_numeric = false; break } }
+                    if all_numeric { has_long_integer = true; break }
+                }
+                let has_dense_numeric_context = numeric_item_count >= 3u64 && has_long_integer
+                let has_context = has_lexical_context || has_structured_numeric_context || has_dense_numeric_context
+                let has_candidate = false
+                for k in 0..group.len() { if candidate_values[group[k]] is .Some(_) { has_candidate = true; break } }
+                if group.len() == 3u64
+                    && items[group[0]].text.trim() == "-"
+                    && candidate_values[group[1]] is .Some(_)
+                    && items[group[2]].text.trim() == "-"
+                {
+                    for k in 0..group.len() { explicit_folio[group[k]] = true }
+                }
+                if has_context && has_candidate {
+                    let group_text = layout_join_trimmed(items, group, false, candidate_values)
+                    let group_is_folio = is_explicit_page_number_expression(group_text)
+                    let context_text = layout_join_trimmed(items, group, true, candidate_values)
+                    let candidates: Vec<(u64, u32)> = []
+                    for k in 0..group.len() {
+                        let idx = group[k]
+                        if candidate_values[idx] is .Some(v) { candidates.push((idx, v)) }
+                    }
+                    let recurrence_candidates: Vec<(u64, u32)> = []
+                    for k in 0..candidates.len() {
+                        let (idx, v) = candidates[k]
+                        if idx == group[0] || idx == group[group.len() - 1u64] {
+                            recurrence_candidates.push((idx, v))
+                        }
+                    }
+                    let in_deep_margin = true
+                    for k in 0..candidates.len() {
+                        let y = items[candidates[k].0].y
+                        if !(y < 100.0 || y > 720.0) { in_deep_margin = false; break }
+                    }
+                    let context_alnum: u64 = 0u64
+                    for c in context_text.chars() { if std.text.is_alphanumeric(c) { context_alnum += 1u64 } }
+                    if in_deep_margin && recurrence_candidates.len() > 0 && context_alnum >= 8u64 {
+                        let signature = ""
+                        for k in 0..group.len() {
+                            if k > 0u64 { signature.push(" ") }
+                            let idx = group[k]
+                            if candidate_values[idx] is .Some(_) {
+                                signature.push("{number}")
+                            } else {
+                                let norm = ""
+                                let words = items[idx].text.split_whitespace()
+                                for wi in 0..words.len() {
+                                    if wi > 0u64 { norm.push(" ") }
+                                    norm.push(words[wi])
+                                }
+                                signature.push(layout_ascii_lower(norm))
+                            }
+                        }
+                        let cur = occurrences_by_signature.lookup(signature) ?? []
+                        cur.push((items[group[0]].page, items[group[0]].y, recurrence_candidates.clone()))
+                        occurrences_by_signature.insert(signature, cur)
+                    }
+                    let max_plausible_folio = std.num.max<u32>(document_page_count.to_u32() * 4u32, 100u32)
+                    for position in 0..group.len() {
+                        let index = group[position]
+                        let .Some(value) = candidate_values[index] else { continue }
+                        let adjacent_context = false
+                        if position > 0u64 {
+                            let adj = group[position - 1u64]
+                            if candidate_values[adj] is .None {
+                                for c in items[adj].text.chars() {
+                                    if !layout_is_numeric(c) && !std.text.is_whitespace(c) { adjacent_context = true; break }
+                                }
+                            }
+                        }
+                        if !adjacent_context && position + 1u64 < group.len() {
+                            let adj = group[position + 1u64]
+                            if candidate_values[adj] is .None {
+                                for c in items[adj].text.chars() {
+                                    if !layout_is_numeric(c) && !std.text.is_whitespace(c) { adjacent_context = true; break }
+                                }
+                            }
+                        }
+                        let implausible = value > max_plausible_folio && has_lexical_context
+                        contextual[index] = adjacent_context || has_dense_numeric_context || implausible
+                        let previous: Option<str> = if position > 0u64 { .Some(items[group[position - 1u64]].text.trim()) } else { .None }
+                        let next: Option<str> = if position + 1u64 < group.len() { .Some(items[group[position + 1u64]].text.trim()) } else { .None }
+                        let follows_page_label = match previous { .Some(t) => layout_eq_ignore_ascii_case(t, "page"), .None => false }
+                        let starts_of_expression = match next { .Some(t) => layout_eq_ignore_ascii_case(t, "of"), .None => false }
+                        let is_centered_folio = match previous { .Some(p) => p == "-" && match next { .Some(n) => n == "-", .None => false }, .None => false }
+                        if group_is_folio && (follows_page_label || starts_of_expression || is_centered_folio) {
+                            explicit_folio[index] = true
+                        }
+                    }
+                    if group_is_folio && group.len() >= 4u64
+                        && layout_eq_ignore_ascii_case(items[group[0]].text.trim(), "page")
+                        && candidate_values[group[1]] is .Some(_)
+                        && layout_eq_ignore_ascii_case(items[group[2]].text.trim(), "of")
+                    {
+                        let all_digits = items[group[3]].text.trim().len() > 0
+                        for c in items[group[3]].text.trim().chars() {
+                            if !(c >= 48u32 && c <= 57u32) { all_digits = false; break }
+                        }
+                        if all_digits {
+                            for k in 0..4u64 { explicit_folio[group[k]] = true }
+                        }
+                    }
+                }
+                start = end
+            }
+        }
+    }
+    layout_mark_repeated_folio_candidates(occurrences_by_signature, document_page_count, mut explicit_folio)
+    layout_mark_spread_folio_pairs(items, candidate_values, contextual, mut explicit_folio)
+    layout_mark_adjacent_page_folio_pairs(items, candidate_values, contextual, document_page_count, mut explicit_folio)
+    (contextual, explicit_folio)
+}
+
+pub fn layout_page_number_removal_mask(items: Vec<TextItem>, document_page_count: u64) -> Vec<bool> {
+    let candidate_values: Vec<Option<u32>> = []
+    for i in 0..items.len() { candidate_values.push(layout_page_number_value(items[i])) }
+    let (contextual, explicit_folio) = layout_page_number_context_masks(items, candidate_values.clone(), document_page_count)
+    let out: Vec<bool> = []
+    for i in 0..items.len() {
+        let remove = explicit_folio[i] || (candidate_values[i] is .Some(_) && !contextual[i])
+        out.push(remove)
+    }
+    out
+}
+
+pub fn filter_markdown_page_numbers_with_removed_pages(
+    items: Vec<TextItem>,
+    document_page_count: u32,
+) -> (Vec<TextItem>, Vec<u32>, Vec<bool>) {
+    let remove = layout_page_number_removal_mask(items.clone(), document_page_count.to_u64())
+    let removed_pages: Vec<u32> = []
+    let kept: Vec<TextItem> = []
+    for i in 0..items.len() {
+        if remove[i] {
+            let p = items[i].page
+            if !layout_contains_u32(removed_pages, p) { removed_pages.push(p) }
+        } else {
+            kept.push(items[i].clone())
+        }
+    }
+    (kept, removed_pages, remove)
+}
+
+pub fn filter_markdown_page_numbers(items: Vec<TextItem>, document_page_count: u32) -> Vec<TextItem> {
+    let (kept, _pages, _mask) = filter_markdown_page_numbers_with_removed_pages(items, document_page_count)
+    kept
+}
+
+priv fn layout_contains_u32(v: Vec<u32>, x: u32) -> bool {
+    for i in 0..v.len() { if v[i] == x { return true } }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Column ordering
+// ---------------------------------------------------------------------------
+
+pub fn short_prose_columns(per_column_lines: [Vec<TextLine>], columns: [ColumnRegion]) -> bool {
+    if per_column_lines.len() != columns.len() || columns.len() < 2u64 { return false }
     let min_lines: u64 = per_column_lines[0].len()
-    for c in 0..per_column_lines.len() { if per_column_lines[c].len() < min_lines { min_lines = per_column_lines[c].len() } }
-    if min_lines < 5 || min_lines >= 15 { return false }
+    for c in 1..per_column_lines.len() {
+        if per_column_lines[c].len() < min_lines { min_lines = per_column_lines[c].len() }
+    }
+    if !(min_lines >= 5u64 && min_lines < 15u64) { return false }
     for c in 0..per_column_lines.len() {
-        let col_width = std.f32.max(cols[c].1 - cols[c].0, 1.0)
-        let full: u64 = 0
+        let col_width = std.f32.max(columns[c].x_max - columns[c].x_min, 1.0)
+        let full: u64 = 0u64
         for li in 0..per_column_lines[c].len() {
             let line = per_column_lines[c][li]
             let left: f32 = std.f32.INFINITY
@@ -189,172 +741,36 @@ priv fn layout_short_prose_columns(per_column_lines: Vec<Vec<TextLine>>, cols: V
             for k in 0..line.items.len() {
                 let it = line.items[k]
                 if it.x < left { left = it.x }
-                if it.x + it.width > right { right = it.x + it.width }
+                let r = it.x + effective_width(it)
+                if r > right { right = r }
             }
-            if right - left >= col_width * 0.60 { full += 1 }
+            if right - left >= col_width * 0.60 { full += 1u64 }
         }
-        if full * 10 < per_column_lines[c].len() * 6 { return false }
+        if full * 10u64 < per_column_lines[c].len() * 6u64 { return false }
     }
     true
 }
 
-priv fn layout_detect_columns(items: Vec<TextItem>, page: u32) -> Vec<(f32, f32)> {
-    let page_items: Vec<TextItem> = []
-    for i in 0..items.len() {
-        if items[i].page == page && items[i].item_type is .Text { page_items.push(items[i].clone()) }
-    }
-    if page_items.len() < 20 { return [] }
-    let x_min: f32 = std.f32.INFINITY
-    let x_max: f32 = std.f32.NEG_INFINITY
-    for i in 0..page_items.len() {
-        let it = page_items[i]
-        if it.x < x_min { x_min = it.x }
-        if it.x + it.width > x_max { x_max = it.x + it.width }
-    }
-    let page_width = x_max - x_min
-    if !(page_width >= 200.0) { return [] }
-    let bin_width: f32 = 2.0
-    let num_bins = (page_width / bin_width).ceil().to_u64()
-    if num_bins == 0 || num_bins > 65536 { return [] }
-    let hist: Vec<u32> = []
-    for _ in 0..num_bins { hist.push(0u32) }
-    let wide_threshold = page_width * 0.6
-    for i in 0..page_items.len() {
-        let it = page_items[i]
-        if it.width > wide_threshold { continue }
-        let left = ((it.x - x_min) / bin_width).floor().to_u64()
-        let right = (((it.x + it.width) - x_min) / bin_width).ceil().to_u64()
-        let l = if left < num_bins { left } else { num_bins }
-        let r = if right < num_bins { right } else { num_bins }
-        for b in l..r { hist[b] += 1u32 }
-    }
-    let max_count: u32 = 0
-    for i in 0..hist.len() { if hist[i] > max_count { max_count = hist[i] } }
-    let noise = (max_count.to_f32() * 0.15).to_u32()
-    let valleys: Vec<(u64, u64)> = []
-    let valley_start: Option<u64> = .None
-    for i in 0..hist.len() {
-        if hist[i] <= noise {
-            if valley_start is .None { valley_start = .Some(i) }
-        } else if valley_start is .Some(start) {
-            valleys.push((start, i))
-            valley_start = .None
-        }
-    }
-    if valley_start is .Some(start) { valleys.push((start, num_bins)) }
-    let margin = page_width * 0.05
-    let boundaries: Vec<f32> = []
-    for v in valleys {
-        let width_pts = (v.1 - v.0).to_f32() * bin_width
-        if width_pts < 8.0 { continue }
-        let center_pts = ((v.0 + v.1).to_f32() / 2.0) * bin_width
-        if center_pts <= margin || center_pts >= page_width - margin { continue }
-        boundaries.push(x_min + center_pts)
-    }
-    if boundaries.len() == 0 { return [] }
-    boundaries.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
-    let edges: Vec<f32> = []
-    edges.push(x_min)
-    for b in boundaries { edges.push(b) }
-    edges.push(x_max)
-    let cols: Vec<(f32, f32)> = []
-    for c in 0..(edges.len() - 1) { cols.push((edges[c], edges[c + 1u64])) }
-    let counts: Vec<u64> = []
-    for _ in 0..cols.len() { counts.push(0u64) }
-    for i in 0..page_items.len() {
-        let cx = page_items[i].x + page_items[i].width / 2.0
-        for c in 0..cols.len() {
-            if cx >= cols[c].0 && cx < cols[c].1 { counts[c] += 1; break }
-        }
-    }
-    // Validate each boundary: asymmetric columns allowed (smaller >= 3, larger >= 10),
-    // with vertical overlap >= 30% of the narrow-item Y range.
-    let narrow_items: Vec<TextItem> = []
-    for i in 0..page_items.len() {
-        if page_items[i].width <= page_width * 0.6 { narrow_items.push(page_items[i].clone()) }
-    }
-    let y_min: f32 = std.f32.INFINITY
-    let y_max: f32 = std.f32.NEG_INFINITY
-    for i in 0..narrow_items.len() {
-        if narrow_items[i].y < y_min { y_min = narrow_items[i].y }
-        if narrow_items[i].y > y_max { y_max = narrow_items[i].y }
-    }
-    let y_range = y_max - y_min
-    let valid: Vec<f32> = []
-    for bi in 0..boundaries.len() {
-        let b = boundaries[bi]
-        let left_count: u64 = 0
-        let right_count: u64 = 0
-        let left_y_min: f32 = std.f32.INFINITY
-        let left_y_max: f32 = std.f32.NEG_INFINITY
-        let right_y_min: f32 = std.f32.INFINITY
-        let right_y_max: f32 = std.f32.NEG_INFINITY
-        for i in 0..page_items.len() {
-            let it = page_items[i]
-            let cx = it.x + it.width / 2.0
-            if cx <= b {
-                left_count += 1
-                if it.y < left_y_min { left_y_min = it.y }
-                if it.y > left_y_max { left_y_max = it.y }
-            } else {
-                right_count += 1
-                if it.y < right_y_min { right_y_min = it.y }
-                if it.y > right_y_max { right_y_max = it.y }
-            }
-        }
-        let smaller = std.f32.min(left_count.to_f32(), right_count.to_f32())
-        let larger = std.f32.max(left_count.to_f32(), right_count.to_f32())
-        if larger < 10.0 || smaller < 3.0 { continue }
-        if y_range > 0.0 {
-            let overlap_min = std.f32.max(left_y_min, right_y_min)
-            let overlap_max = std.f32.min(left_y_max, right_y_max)
-            let overlap = std.f32.max(overlap_max - overlap_min, 0.0)
-            if overlap / y_range < 0.30 { continue }
-        }
-        valid.push(b)
-    }
-    if valid.len() == 0 { return [] }
-    if valid.len() > 3 {
-        valid.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
-        if valid.len() > 3 { valid = valid.slice(0, 3) }
-    }
-    let out: Vec<(f32, f32)> = []
-    let start = x_min
-    for bi in 0..valid.len() {
-        out.push((start, valid[bi]))
-        start = valid[bi]
-    }
-    out.push((start, x_max))
-    out
-}
-
-priv fn layout_line_before(a: TextLine, b: TextLine) -> bool {
-    if a.y != b.y { return a.y > b.y }
-    let ax = if a.items.len() > 0 { a.items[0].x } else { 0.0 }
-    let bx = if b.items.len() > 0 { b.items[0].x } else { 0.0 }
-    ax < bx
-}
-
-priv fn layout_split_stragglers(lines: Vec<TextLine>) -> (Vec<TextLine>, Vec<TextLine>) {
-    if lines.len() < 3 { return (lines.clone(), []) }
+pub fn split_column_stragglers(lines: Vec<TextLine>) -> (Vec<TextLine>, Vec<TextLine>) {
+    if lines.len() < 3u64 { return (lines.clone(), []) }
     let gaps: Vec<f32> = []
-    for i in 0..(lines.len() - 1) { gaps.push(lines[i].y - lines[i + 1u64].y) }
+    for i in 0..(lines.len() - 1u64) { gaps.push(lines[i].y - lines[i + 1u64].y) }
     let sorted_gaps = gaps.clone()
     sorted_gaps.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
-    let median_gap = sorted_gaps[sorted_gaps.len() / 2]
+    let median_gap = sorted_gaps[sorted_gaps.len() / 2u64]
     let threshold = std.f32.max(median_gap * 3.0, 30.0)
     let split_indices: Vec<u64> = []
     for i in 0..gaps.len() { if gaps[i] > threshold { split_indices.push(i) } }
     if split_indices.len() == 0 { return (lines.clone(), []) }
     let segments: Vec<(u64, u64)> = []
-    let start: u64 = 0
+    let start: u64 = 0u64
     for si in split_indices {
         segments.push((start, si + 1u64))
         start = si + 1u64
     }
     segments.push((start, lines.len()))
-    let core_seg: u64 = 0
-    let best_len: u64 = 0
+    let core_seg: u64 = 0u64
+    let best_len: u64 = 0u64
     for i in 0..segments.len() {
         let len = segments[i].1 - segments[i].0
         if len > best_len { best_len = len; core_seg = i }
@@ -369,138 +785,276 @@ priv fn layout_split_stragglers(lines: Vec<TextLine>) -> (Vec<TextLine>, Vec<Tex
     (core, stragglers)
 }
 
-priv fn layout_order_columns(page_items: Vec<TextItem>, cols: Vec<(f32, f32)>, page_rtl: bool) -> Vec<TextLine> {
-    let out: Vec<TextLine> = []
-    let col_lines: Vec<Vec<TextLine>> = []
-    for c in 0..cols.len() {
-        let col_items: Vec<TextItem> = []
-        for i in 0..page_items.len() {
-            let cx = page_items[i].x + page_items[i].width / 2.0
-            if cx >= cols[c].0 && cx < cols[c].1 { col_items.push(page_items[i].clone()) }
-        }
-        col_lines.push(group_single_column(col_items, 0.10, page_rtl))
+pub fn identify_spanning_lines(items: [TextItem], columns: [ColumnRegion]) -> Vec<bool> {
+    let n = items.len()
+    let mask: Vec<bool> = Vec.filled(n, false)
+    if n < 3u64 || columns.len() < 2u64 { return mask }
+    let max_col_width: f32 = 0.0
+    for c in columns {
+        let w = c.x_max - c.x_min
+        if w > max_col_width { max_col_width = w }
     }
-    let is_newspaper = layout_is_newspaper(col_lines.clone(), cols.clone()) || layout_short_prose_columns(col_lines.clone(), cols.clone())
+    let span_threshold = max_col_width * 1.3
+    let gutters: Vec<f32> = []
+    for c in 0..(columns.len() - 1u64) { gutters.push(columns[c].x_max) }
+    let gutter_tol: f32 = 15.0
+    let y_tol: f32 = 5.0
+    let indexed: Vec<(u64, f32)> = []
+    for i in 0..n { indexed.push((i, items[i].y)) }
+    indexed.sort_by { a, b => if b.1 > a.1 { .Less } else if b.1 < a.1 { .Greater } else { .Equal } }
+    let groups: Vec<Vec<u64>> = []
+    let current_group: Vec<u64> = []
+    let current_y: f32 = 0.0
+    let has_current = false
+    for pair in indexed {
+        let (idx, y) = pair
+        if !has_current || std.f32.abs(current_y - y) < y_tol {
+            if !has_current { current_y = y; has_current = true }
+            current_group.push(idx)
+        } else {
+            groups.push(current_group.clone())
+            current_group.clear()
+            current_y = y
+            current_group.push(idx)
+        }
+    }
+    if current_group.len() > 0 { groups.push(current_group.clone()) }
+    for group in groups {
+        if group.len() < 2u64 { continue }
+        let sorted_by_x = group.clone()
+        sorted_by_x.sort_by { a, b =>
+            if items[a].x < items[b].x { .Less } else if items[a].x > items[b].x { .Greater } else { .Equal }
+        }
+        let line_left = items[sorted_by_x[0]].x
+        let last = sorted_by_x[sorted_by_x.len() - 1u64]
+        let line_right = items[last].x + effective_width(items[last])
+        let span = line_right - line_left
+        if span <= span_threshold { continue }
+        let has_gutter_gap = false
+        for k in 0..(sorted_by_x.len() - 1u64) {
+            let left_end = items[sorted_by_x[k]].x + effective_width(items[sorted_by_x[k]])
+            let right_start = items[sorted_by_x[k + 1u64]].x
+            let gap = right_start - left_end
+            if gap < 5.0 { continue }
+            for g in gutters {
+                if g > left_end - gutter_tol && g < right_start + gutter_tol {
+                    has_gutter_gap = true
+                    break
+                }
+            }
+            if has_gutter_gap { break }
+        }
+        if !has_gutter_gap {
+            for idx in sorted_by_x { mask[idx] = true }
+        }
+    }
+    mask
+}
+
+pub fn spans_multiple_columns(item: TextItem, columns: [ColumnRegion]) -> bool {
+    let w = effective_width(item)
+    let item_right = item.x + w
+    let overlap_count: u64 = 0u64
+    for col in columns {
+        let overlap_start = std.f32.max(item.x, col.x_min)
+        let overlap_end = std.f32.min(item_right, col.x_max)
+        let overlap = std.f32.max(overlap_end - overlap_start, 0.0)
+        if overlap > (col.x_max - col.x_min) * 0.10 || overlap > 20.0 { overlap_count += 1u64 }
+    }
+    overlap_count >= 2u64
+}
+
+pub fn order_columns_with_policy(
+    page_items: Vec<TextItem>,
+    columns: [ColumnRegion],
+    adaptive_threshold: f32,
+    page: u32,
+    band_validated: bool,
+    page_rtl: bool,
+) -> Vec<TextLine> {
+    let all_lines: Vec<TextLine> = []
+    let spanning_mask = identify_spanning_lines(page_items, columns)
+    let spanning_items: Vec<TextItem> = []
+    let column_items: Vec<TextItem> = []
+    for i in 0..page_items.len() {
+        let item = page_items[i]
+        if spanning_mask[i] || spans_multiple_columns(item, columns) {
+            spanning_items.push(item.clone())
+        } else {
+            column_items.push(item.clone())
+        }
+    }
+    let col_buckets: Vec<Vec<TextItem>> = []
+    for _ in 0..columns.len() { col_buckets.push([]) }
+    for item in column_items {
+        let item_left = item.x
+        let item_right = item.x + effective_width(item)
+        let best_col: u64 = 0u64
+        let best_overlap: f32 = std.f32.NEG_INFINITY
+        for ci in 0..columns.len() {
+            let col = columns[ci]
+            let overlap = std.f32.max(std.f32.min(item_right, col.x_max) - std.f32.max(item_left, col.x_min), 0.0)
+            if overlap > best_overlap {
+                best_overlap = overlap
+                best_col = ci
+            }
+        }
+        col_buckets[best_col].push(item.clone())
+    }
+    let per_column_lines: Vec<Vec<TextLine>> = []
+    for ci in 0..col_buckets.len() {
+        per_column_lines.push(group_single_column(col_buckets[ci].clone(), adaptive_threshold, page_rtl))
+    }
+    let spanning_lines = group_single_column(spanning_items, adaptive_threshold, page_rtl)
+    let is_newspaper = band_validated
+        || is_newspaper_layout(per_column_lines.clone(), columns)
+        || short_prose_columns(per_column_lines.clone(), columns)
     if is_newspaper {
         let core_columns: Vec<Vec<TextLine>> = []
         let col_stragglers: Vec<Vec<TextLine>> = []
-        for c in 0..col_lines.len() {
-            let (core, stragglers) = layout_split_stragglers(col_lines[c].clone())
+        for ci in 0..per_column_lines.len() {
+            if band_validated {
+                core_columns.push(per_column_lines[ci].clone())
+                col_stragglers.push([])
+                continue
+            }
+            let (core, stragglers) = split_column_stragglers(per_column_lines[ci].clone())
             core_columns.push(core)
             col_stragglers.push(stragglers)
         }
         let col_top: f32 = std.f32.INFINITY
-        for c in 0..core_columns.len() {
-            if core_columns[c].len() == 0 { continue }
+        for ci in 0..core_columns.len() {
+            if core_columns[ci].len() == 0 { continue }
             let max_y: f32 = std.f32.NEG_INFINITY
-            for li in 0..core_columns[c].len() { if core_columns[c][li].y > max_y { max_y = core_columns[c][li].y } }
+            for li in 0..core_columns[ci].len() {
+                if core_columns[ci][li].y > max_y { max_y = core_columns[ci][li].y }
+            }
             if max_y < col_top { col_top = max_y }
         }
         let margin: f32 = 5.0
         let above: Vec<TextLine> = []
+        let below_spanning: Vec<TextLine> = []
+        for line in spanning_lines {
+            if line.y > col_top + margin { above.push(line.clone()) } else { below_spanning.push(line.clone()) }
+        }
         let col_below: Vec<Vec<TextLine>> = []
-        for c in 0..col_stragglers.len() {
-            let below: Vec<TextLine> = []
-            for li in 0..col_stragglers[c].len() {
-                let line = col_stragglers[c][li].clone()
-                if line.y > col_top + margin { above.push(line) } else { below.push(line) }
-            }
-            col_below.push(below)
-        }
-        for a in 1..above.len() {
-            let key = above[a].clone()
-            let b = a
-            while b > 0 && above[b - 1u64].y < key.y {
-                above[b] = above[b - 1u64].clone()
-                b -= 1
-            }
-            above[b] = key
-        }
-        for li in 0..above.len() { out.push(above[li].clone()) }
-        if page_rtl {
-            for c in 0..core_columns.len() {
-                let idx = core_columns.len() - 1u64 - c
-                for li in 0..core_columns[idx].len() { out.push(core_columns[idx][li].clone()) }
-            }
-            for c in 0..col_below.len() {
-                let idx = col_below.len() - 1u64 - c
-                for li in 0..col_below[idx].len() { out.push(col_below[idx][li].clone()) }
-            }
-        } else {
-            for c in 0..core_columns.len() {
-                for li in 0..core_columns[c].len() { out.push(core_columns[c][li].clone()) }
-            }
-            for c in 0..col_below.len() {
-                for li in 0..col_below[c].len() { out.push(col_below[c][li].clone()) }
+        for _ in 0..core_columns.len() { col_below.push([]) }
+        for ci in 0..col_stragglers.len() {
+            for line in col_stragglers[ci].clone() {
+                if line.y > col_top + margin { above.push(line.clone()) } else { col_below[ci].push(line.clone()) }
             }
         }
+        above.sort_by { a, b => if a.y > b.y { .Less } else if a.y < b.y { .Greater } else { .Equal } }
+        below_spanning.sort_by { a, b => if a.y > b.y { .Less } else if a.y < b.y { .Greater } else { .Equal } }
+        for line in above { all_lines.push(line.clone()) }
+        for ci in 0..core_columns.len() {
+            for line in core_columns[ci].clone() { all_lines.push(line.clone()) }
+        }
+        for ci in 0..col_below.len() {
+            for line in col_below[ci].clone() { all_lines.push(line.clone()) }
+        }
+        for line in below_spanning { all_lines.push(line.clone()) }
     } else {
-        let merged_lines: Vec<TextLine> = []
-        for c in 0..col_lines.len() {
-            for li in 0..col_lines[c].len() { merged_lines.push(col_lines[c][li].clone()) }
+        let all_page_lines: Vec<TextLine> = []
+        for line in spanning_lines { all_page_lines.push(line.clone()) }
+        for ci in 0..per_column_lines.len() {
+            for line in per_column_lines[ci].clone() { all_page_lines.push(line.clone()) }
         }
-        for a in 1..merged_lines.len() {
-            let key = merged_lines[a].clone()
-            let b = a
-            while b > 0 && layout_line_before(key.clone(), merged_lines[b - 1u64].clone()) {
-                merged_lines[b] = merged_lines[b - 1u64].clone()
-                b -= 1
+        all_page_lines.sort_by { a, b =>
+            if a.y > b.y { .Less }
+            else if a.y < b.y { .Greater }
+            else {
+                let ax = if a.items.len() > 0 { a.items[0].x } else { 0.0 }
+                let bx = if b.items.len() > 0 { b.items[0].x } else { 0.0 }
+                if ax < bx { .Less } else if ax > bx { .Greater } else { .Equal }
             }
-            merged_lines[b] = key
         }
+        let y_tol: f32 = 3.0
         let merged: Vec<TextLine> = []
-        for li in 0..merged_lines.len() {
-            let line = merged_lines[li].clone()
-            if merged.len() > 0 && std.f32.abs(merged[merged.len() - 1u64].y - line.y) < 3.0 {
+        for line in all_page_lines {
+            let did_merge = false
+            if merged.len() > 0 {
                 let last = merged.len() - 1u64
-                for k in 0..line.items.len() { merged[last].items.push(line.items[k].clone()) }
-                merged[last].items = sort_line_items(merged[last].items, page_rtl)
-            } else {
-                merged.push(line)
+                if merged[last].page == line.page && std.f32.abs(merged[last].y - line.y) < y_tol {
+                    for k in 0..line.items.len() { merged[last].items.push(line.items[k].clone()) }
+                    merged[last].items = sort_line_items(merged[last].items, page_rtl)
+                    did_merge = true
+                }
             }
+            if !did_merge { merged.push(line.clone()) }
         }
-        for li in 0..merged.len() { out.push(merged[li].clone()) }
+        for line in merged { all_lines.push(line.clone()) }
     }
-    out
+    all_lines
 }
 
-priv fn layout_split_y_bands(items: Vec<TextItem>) -> Vec<Vec<TextItem>> {
+pub fn order_multi_column_region(
+    page_items: Vec<TextItem>,
+    columns: [ColumnRegion],
+    adaptive_threshold: f32,
+    page: u32,
+    page_rtl: bool,
+) -> Vec<TextLine> {
+    order_columns_with_policy(page_items, columns, adaptive_threshold, page, false, page_rtl)
+}
+
+pub fn order_validated_band(
+    page_items: Vec<TextItem>,
+    columns: [ColumnRegion],
+    adaptive_threshold: f32,
+    page: u32,
+    page_rtl: bool,
+) -> Vec<TextLine> {
+    order_columns_with_policy(page_items, columns, adaptive_threshold, page, true, page_rtl)
+}
+
+// ---------------------------------------------------------------------------
+// Banded layout
+// ---------------------------------------------------------------------------
+
+pub fn split_into_y_bands(detection_items: [TextItem]) -> (Vec<(f32, f32)>, Vec<(f32, f32)>) {
+    let min_gap: f32 = 14.0
+    let leading_factor: f32 = 1.4
+    let wide_fraction: f32 = 0.6
     let text_items: Vec<TextItem> = []
-    for i in 0..items.len() { if items[i].item_type is .Text { text_items.push(items[i].clone()) } }
-    if text_items.len() < 10 { return [] }
+    for item in detection_items {
+        if is_text_layout_item(item) { text_items.push(item.clone()) }
+    }
     let x_min: f32 = std.f32.INFINITY
     let x_max: f32 = std.f32.NEG_INFINITY
-    for i in 0..text_items.len() {
-        let it = text_items[i]
-        if it.x < x_min { x_min = it.x }
-        if it.x + it.width > x_max { x_max = it.x + it.width }
+    for item in text_items {
+        if item.x < x_min { x_min = item.x }
+        let r = item.x + effective_width(item)
+        if r > x_max { x_max = r }
     }
-    let wide_threshold = (x_max - x_min) * 0.6
+    if !std.f32.is_finite(x_max - x_min) { return ([], []) }
+    let wide_threshold = (x_max - x_min) * wide_fraction
     let intervals: Vec<(f32, f32)> = []
-    for i in 0..text_items.len() {
-        let it = text_items[i]
-        if it.width <= wide_threshold {
-            intervals.push((it.y + std.f32.max(it.height, 0.0), it.y))
+    for item in text_items {
+        if effective_width(item) <= wide_threshold {
+            let top = item.y + std.f32.max(cross_extent(item), 0.0)
+            if std.f32.is_finite(top) && std.f32.is_finite(item.y) {
+                intervals.push((top, item.y))
+            }
         }
     }
-    if intervals.len() < 10 { return [] }
+    if intervals.len() < 10u64 { return ([], []) }
     intervals.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
     let baselines: Vec<f32> = []
-    for i in 0..intervals.len() { baselines.push(intervals[i].1) }
-    baselines.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    for pair in intervals { baselines.push(pair.1) }
+    baselines.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
     let steps: Vec<f32> = []
-    for i in 0..(baselines.len() - 1) {
+    for i in 0..(baselines.len() - 1u64) {
         let d = baselines[i] - baselines[i + 1u64]
         if d > 1.0 { steps.push(d) }
     }
     steps.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
-    let median_leading = if steps.len() > 0 { steps[steps.len() / 2] } else { 12.0 }
-    let gap_threshold = std.f32.max(median_leading * 1.4, 14.0)
+    let median_leading = if steps.len() > 0u64 { steps[steps.len() / 2u64] } else { 12.0 }
+    let gap_threshold = std.f32.max(median_leading * leading_factor, min_gap)
     let cuts: Vec<(f32, f32)> = []
     let run_bottom: f32 = intervals[0].1
     for i in 1..intervals.len() {
-        let top = intervals[i].0
-        let bottom = intervals[i].1
+        let (top, bottom) = intervals[i]
         if run_bottom - top >= gap_threshold {
             cuts.push((run_bottom, top))
             run_bottom = bottom
@@ -508,25 +1062,287 @@ priv fn layout_split_y_bands(items: Vec<TextItem>) -> Vec<Vec<TextItem>> {
             run_bottom = std.f32.min(run_bottom, bottom)
         }
     }
-    if cuts.len() == 0 { return [] }
-    let bounds: Vec<(f32, f32)> = []
+    if cuts.len() == 0 { return ([], []) }
+    let bands: Vec<(f32, f32)> = []
     let top: f32 = std.f32.INFINITY
-    for c in 0..cuts.len() {
-        let mid = (cuts[c].0 + cuts[c].1) / 2.0
-        bounds.push((top, mid))
+    for cut in cuts {
+        let mid = (cut.0 + cut.1) / 2.0
+        bands.push((top, mid))
         top = mid
     }
-    bounds.push((top, std.f32.NEG_INFINITY))
-    let bands: Vec<Vec<TextItem>> = []
-    for b in 0..bounds.len() {
-        let band: Vec<TextItem> = []
-        for i in 0..items.len() {
-            let it = items[i]
-            if it.y <= bounds[b].0 && it.y > bounds[b].1 { band.push(it.clone()) }
-        }
-        if band.len() > 0 { bands.push(band) }
+    bands.push((top, std.f32.NEG_INFINITY))
+    (bands, cuts)
+}
+
+pub fn columns_match(a: [ColumnRegion], b: [ColumnRegion]) -> bool {
+    if a.len() != b.len() || a.len() < 2u64 { return false }
+    for i in 0..(a.len() - 1u64) {
+        let gutter_a = (a[i].x_max + a[i + 1u64].x_min) / 2.0
+        let gutter_b = (b[i].x_max + b[i + 1u64].x_min) / 2.0
+        if std.f32.abs(gutter_a - gutter_b) > 25.0 { return false }
     }
-    bands
+    true
+}
+
+pub fn try_banded_layout(
+    page_items: [TextItem],
+    detection_items: [TextItem],
+    page_columns: [ColumnRegion],
+    page: u32,
+    page_has_table: bool,
+    adaptive_threshold: f32,
+) -> Option<Vec<TextLine>> {
+    if page_has_table || detection_items.len() < 40u64 { return .None }
+    for item in page_items {
+        if !std.f32.is_finite(item.y) { return .None }
+    }
+    let joined = ""
+    for item in page_items { joined.push(item.text) }
+    let page_rtl = is_rtl_text(joined)
+    let (bands, gaps) = split_into_y_bands(detection_items)
+    if bands.len() < 2u64 { return .None }
+
+    let plan_bands: Vec<(f32, f32)> = []
+    let plan_columns: Vec<Vec<ColumnRegion>> = []
+    let plan_anchors: Vec<Vec<ColumnRegion>> = []
+    for band in bands {
+        let band_detection: Vec<TextItem> = []
+        for item in detection_items {
+            if item.y <= band.0 && item.y > band.1 { band_detection.push(item.clone()) }
+        }
+        let cols = detect_columns(band_detection, page, false)
+        let identity: Vec<u64> = []
+        for i in 0..band_detection.len() { identity.push(i) }
+        let chosen: Vec<ColumnRegion> = []
+        if cols.len() > 1u64 && columns_have_prose(cols, band_detection, identity) {
+            chosen = cols.clone()
+        }
+        plan_bands.push(band)
+        plan_columns.push(chosen.clone())
+        plan_anchors.push(chosen)
+    }
+    let page_count = std.num.max<u64>(page_columns.len(), 1u64)
+    let contradicts = false
+    for pi in 0..plan_columns.len() {
+        if plan_columns[pi].len() > 1u64 && plan_columns[pi].len() != page_count { contradicts = true; break }
+    }
+    if !contradicts { return .None }
+
+    let sorted_ys: Vec<f32> = []
+    for item in page_items {
+        if is_text_layout_item(item) { sorted_ys.push(item.y) }
+    }
+    sorted_ys.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+
+    let merged_bands: Vec<(f32, f32)> = []
+    let merged_columns: Vec<Vec<ColumnRegion>> = []
+    let merged_anchors: Vec<Vec<ColumnRegion>> = []
+    for idx in 0..plan_bands.len() {
+        let did_merge = false
+        if idx > 0u64 && merged_bands.len() > 0 {
+            let prev = merged_bands.len() - 1u64
+            if columns_match(merged_anchors[prev], plan_columns[idx]) {
+                let gap = gaps[idx - 1u64]
+                let gap_has_content = false
+                for y in sorted_ys {
+                    if y < gap.0 && y > gap.1 { gap_has_content = true; break }
+                }
+                if !gap_has_content {
+                    merged_bands[prev].1 = plan_bands[idx].1
+                    for ci in 0..merged_columns[prev].len() {
+                        if ci < plan_columns[idx].len() {
+                            let nc = plan_columns[idx][ci]
+                            merged_columns[prev][ci].x_min = std.f32.min(merged_columns[prev][ci].x_min, nc.x_min)
+                            merged_columns[prev][ci].x_max = std.f32.max(merged_columns[prev][ci].x_max, nc.x_max)
+                        }
+                    }
+                    did_merge = true
+                }
+            }
+        }
+        if !did_merge {
+            merged_bands.push(plan_bands[idx])
+            merged_columns.push(plan_columns[idx].clone())
+            merged_anchors.push(plan_anchors[idx].clone())
+        }
+    }
+
+    let band_items: Vec<Vec<TextItem>> = []
+    for _ in 0..merged_bands.len() { band_items.push([]) }
+    for item in page_items {
+        let idx: u64 = 0u64
+        while idx < merged_bands.len() && merged_bands[idx].1 >= item.y { idx += 1u64 }
+        if idx >= merged_bands.len() { idx = merged_bands.len() - 1u64 }
+        band_items[idx].push(item.clone())
+    }
+    let out: Vec<TextLine> = []
+    for bi in 0..merged_bands.len() {
+        let items = band_items[bi].clone()
+        if items.len() == 0 { continue }
+        if merged_columns[bi].len() > 1u64 {
+            let lines = order_validated_band(items, merged_columns[bi], adaptive_threshold, page, page_rtl)
+            for line in lines { out.push(line.clone()) }
+        } else if page_count > 1u64 {
+            let lines = order_multi_column_region(items, page_columns, adaptive_threshold, page, page_rtl)
+            for line in lines { out.push(line.clone()) }
+        } else {
+            let lines = group_single_column(items, adaptive_threshold, page_rtl)
+            for line in lines { out.push(line.clone()) }
+        }
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Line grouping entry points
+// ---------------------------------------------------------------------------
+
+pub fn group_into_lines_with_thresholds_and_regions_impl(
+    items: Vec<TextItem>,
+    page_thresholds: Map<u32, f32>,
+    table_pages: Vec<u32>,
+    chart_regions: Map<u32, Vec<(f32, f32, f32, f32)>>,
+    image_regions: Map<u32, Vec<(f32, f32, f32, f32)>>,
+    filter_page_numbers: bool,
+) -> Vec<TextLine> {
+    if items.len() == 0 { return [] }
+    let filtered_items: Vec<TextItem> = []
+    if filter_page_numbers {
+        let observed_page_count: u64 = 0u64
+        for item in items {
+            if item.page.to_u64() > observed_page_count { observed_page_count = item.page.to_u64() }
+        }
+        let remove = layout_page_number_removal_mask(items.clone(), observed_page_count)
+        for i in 0..items.len() {
+            if !remove[i] { filtered_items.push(items[i].clone()) }
+        }
+    } else {
+        for item in items { filtered_items.push(item.clone()) }
+    }
+
+    let pages: Vec<u32> = []
+    for item in filtered_items {
+        if !layout_contains_u32(pages, item.page) { pages.push(item.page) }
+    }
+    pages.sort()
+
+    let all_lines: Vec<TextLine> = []
+    for page in pages {
+        let page_items: Vec<TextItem> = []
+        for item in filtered_items {
+            if item.page == page { page_items.push(item.clone()) }
+        }
+        let joined = ""
+        for item in page_items { joined.push(item.text) }
+        let page_rtl = is_rtl_text(joined)
+        let column_detection_items: Vec<TextItem> = []
+        for item in page_items {
+            if layout_page_number_value(item) is .None { column_detection_items.push(item.clone()) }
+        }
+        let adaptive_threshold = page_thresholds.lookup(page) ?? 0.10
+        let page_has_table = layout_contains_u32(table_pages, page)
+
+        let has_chart = chart_regions.lookup(page) is .Some(_)
+        if !has_chart {
+            let preliminary_columns = detect_columns(column_detection_items, page, page_has_table)
+            let detected_split: Option<f32> = if preliminary_columns.len() == 2u64 {
+                .Some(preliminary_columns[0].x_max)
+            } else { .None }
+            if image_regions.lookup(page) is .Some(regions) {
+                if infer_image_anchored_flow(page_items, regions, detected_split) is .Some(band) {
+                    let nodes = build_region_graph(page_items.clone(), band)
+                    for node in nodes {
+                        let lines = group_single_column(node.items, adaptive_threshold, page_rtl)
+                        for line in lines { all_lines.push(line.clone()) }
+                    }
+                    continue
+                }
+            }
+        }
+
+        let columns: Vec<ColumnRegion> = match chart_regions.lookup(page) {
+            .Some(regions) => {
+                if regions.len() > 0 {
+                    let col_input: Vec<TextItem> = []
+                    for it in page_items {
+                        if layout_page_number_value(it) is .Some(_) { continue }
+                        let cx = it.x + it.width / 2.0
+                        let in_chart = false
+                        for reg in regions {
+                            if cx >= reg.0 - 2.0 && cx <= reg.2 + 2.0 && it.y >= reg.1 - 2.0 && it.y <= reg.3 + 2.0 {
+                                in_chart = true
+                                break
+                            }
+                        }
+                        if !in_chart { col_input.push(it.clone()) }
+                    }
+                    detect_columns(col_input, page, page_has_table)
+                } else {
+                    detect_columns(column_detection_items, page, page_has_table)
+                }
+            },
+            .None => detect_columns(column_detection_items, page, page_has_table),
+        }
+
+        let banded: Option<Vec<TextLine>> = if has_chart {
+            .None
+        } else {
+            try_banded_layout(page_items, column_detection_items, columns, page, page_has_table, adaptive_threshold)
+        }
+        match banded {
+            .Some(lines) => {
+                for line in lines { all_lines.push(line.clone()) }
+            },
+            .None => {
+                if columns.len() <= 1u64 {
+                    let lines = group_single_column(page_items, adaptive_threshold, page_rtl)
+                    for line in lines { all_lines.push(line.clone()) }
+                } else {
+                    let lines = order_multi_column_region(page_items, columns, adaptive_threshold, page, page_rtl)
+                    for line in lines { all_lines.push(line.clone()) }
+                }
+            },
+        }
+    }
+    all_lines
+}
+
+pub fn group_into_lines_with_thresholds_and_charts(
+    items: Vec<TextItem>,
+    page_thresholds: Map<u32, f32>,
+    table_pages: Vec<u32>,
+    chart_regions: Map<u32, Vec<(f32, f32, f32, f32)>>,
+) -> Vec<TextLine> {
+    group_into_lines_with_thresholds_and_regions_impl(items, page_thresholds, table_pages, chart_regions, Map.new(), false)
+}
+
+pub fn group_prefiltered_items_into_lines_with_thresholds_and_charts(
+    items: Vec<TextItem>,
+    page_thresholds: Map<u32, f32>,
+    table_pages: Vec<u32>,
+    chart_regions: Map<u32, Vec<(f32, f32, f32, f32)>>,
+) -> Vec<TextLine> {
+    group_into_lines_with_thresholds_and_regions_impl(items, page_thresholds, table_pages, chart_regions, Map.new(), false)
+}
+
+pub fn group_into_lines_with_thresholds_and_regions(
+    items: Vec<TextItem>,
+    page_thresholds: Map<u32, f32>,
+    table_pages: Vec<u32>,
+    chart_regions: Map<u32, Vec<(f32, f32, f32, f32)>>,
+    image_regions: Map<u32, Vec<(f32, f32, f32, f32)>>,
+) -> Vec<TextLine> {
+    group_into_lines_with_thresholds_and_regions_impl(items, page_thresholds, table_pages, chart_regions, image_regions, true)
+}
+
+pub fn group_prefiltered_items_into_lines_with_thresholds_and_regions(
+    items: Vec<TextItem>,
+    page_thresholds: Map<u32, f32>,
+    table_pages: Vec<u32>,
+    chart_regions: Map<u32, Vec<(f32, f32, f32, f32)>>,
+    image_regions: Map<u32, Vec<(f32, f32, f32, f32)>>,
+) -> Vec<TextLine> {
+    group_into_lines_with_thresholds_and_regions_impl(items, page_thresholds, table_pages, chart_regions, image_regions, false)
 }
 
 pub fn group_into_lines_layout(items: Vec<TextItem>) -> Vec<TextLine> {
@@ -534,54 +1350,5 @@ pub fn group_into_lines_layout(items: Vec<TextItem>) -> Vec<TextLine> {
 }
 
 pub fn group_into_lines_layout_with_tables(items: Vec<TextItem>, table_pages: Vec<u32>) -> Vec<TextLine> {
-    if items.len() == 0 { return [] }
-    let pages: Vec<u32> = []
-    for i in 0..items.len() {
-        let p = items[i].page
-        let seen = false
-        for k in 0..pages.len() { if pages[k] == p { seen = true; break } }
-        if !seen { pages.push(p) }
-    }
-    pages.sort()
-    let all_lines: Vec<TextLine> = []
-    for pi in 0..pages.len() {
-        let page = pages[pi]
-        let page_items: Vec<TextItem> = []
-        for i in 0..items.len() { if items[i].page == page { page_items.push(items[i].clone()) } }
-        let page_text = ""
-        for i in 0..page_items.len() { page_text.push(page_items[i].text) }
-        let page_rtl = is_rtl_text(page_text)
-        let cols = layout_detect_columns(page_items.clone(), page)
-        let has_table = false
-        for tp in table_pages { if tp == page { has_table = true; break } }
-        if cols.len() > 1 {
-            let ordered = layout_order_columns(page_items, cols, page_rtl)
-            for li in 0..ordered.len() { all_lines.push(ordered[li].clone()) }
-        } else if !has_table {
-            let bands = layout_split_y_bands(page_items.clone())
-            let banded: Vec<TextLine> = []
-            let any_band_columns = false
-            for b in 0..bands.len() {
-                let bcols = layout_detect_columns(bands[b].clone(), page)
-                if bcols.len() > 1 {
-                    any_band_columns = true
-                    let ordered = layout_order_columns(bands[b].clone(), bcols, page_rtl)
-                    for li in 0..ordered.len() { banded.push(ordered[li].clone()) }
-                } else {
-                    let lines = group_single_column(bands[b].clone(), 0.10, page_rtl)
-                    for li in 0..lines.len() { banded.push(lines[li].clone()) }
-                }
-            }
-            if any_band_columns {
-                for li in 0..banded.len() { all_lines.push(banded[li].clone()) }
-            } else {
-                let lines = group_single_column(page_items, 0.10, page_rtl)
-                for li in 0..lines.len() { all_lines.push(lines[li].clone()) }
-            }
-        } else {
-            let lines = group_single_column(page_items, 0.10, page_rtl)
-            for li in 0..lines.len() { all_lines.push(lines[li].clone()) }
-        }
-    }
-    all_lines
+    group_into_lines_with_thresholds_and_regions_impl(items, Map.new(), table_pages, Map.new(), Map.new(), false)
 }
