@@ -24,3 +24,75 @@ test "content_stream: extracts text from base_encoding fixture" {
         assert ex.items.len() == 4
     }
 }
+
+priv fn cs_item(text: str, x: f32, y: f32, width: f32, height: f32) -> TextItem {
+    TextItem {
+        text: text.clone(), x, y, width, height, rotation: 0.0, advance_known: true,
+        font: "F1", font_tag: "", legacy_symbol_rewrite: false, font_size: height, page: 1u32,
+        is_bold: false, is_italic: false, font_weight: .None, bold_source: .None,
+        fixed_pitch: .None, fill_color: .None, stroke_color: .None, render_mode: .None,
+        is_underline: false, is_strikeout: false, layout_strikeout: false,
+        item_type: .Text, mcid: .None, baseline_shift: 0.0,
+    }
+}
+
+test "content_stream: tokenizer stops at malformed operator suffix like lopdf" {
+    let data: Vec<u8> = std.bytes.of_str("[5(.)-3(0)-5(0)] TJ.1 .l86 202.01 808.32 10.56 re")
+    let ops = tokenize(data)
+    assert ops.len() == 1u64
+    assert ops[0].operator == "TJ"
+    assert ops[0].operands.len() == 1u64
+}
+
+test "content_stream: clip rect from path transforms and excludes runs" {
+    let ops: Vec<Operand> = [.Num(10.0), .Num(20.0), .Num(100.0), .Num(50.0)]
+    let ctm: [f32; 6] = [2.0, 0.0, 0.0, 2.0, 5.0, 7.0]
+    let .Some(rect) = ClipRect.from_path(ops, ctm) else { assert false; return }
+    assert rect.left == 25.0 && rect.bottom == 47.0 && rect.right == 225.0 && rect.top == 147.0
+    let inside = cs_item("in", 40.0, 60.0, 30.0, 12.0)
+    assert !excluded_by_clip(inside, .Some(rect))
+    let outside = cs_item("out", 300.0, 60.0, 30.0, 12.0)
+    assert excluded_by_clip(outside, .Some(rect))
+    let rotated = cs_item("rot", 300.0, 60.0, 30.0, 12.0)
+    rotated.rotation = 90.0
+    assert !excluded_by_clip(rotated, .Some(rect))
+    let unknown = cs_item("unk", 300.0, 60.0, 30.0, 12.0)
+    unknown.advance_known = false
+    assert !excluded_by_clip(unknown, .Some(rect))
+}
+
+test "content_stream: separated runs require disjoint clips containing advances" {
+    let a = cs_item("a", 10.0, 100.0, 20.0, 12.0)
+    let b = cs_item("b", 60.0, 100.0, 20.0, 12.0)
+    let left = ClipRect { left: 0.0, bottom: 90.0, right: 40.0, top: 120.0 }
+    let right = ClipRect { left: 50.0, bottom: 90.0, right: 90.0, top: 120.0 }
+    assert separated_runs(a, .Some(left), b, .Some(right))
+    assert !separated_runs(a, .Some(left), b, .Some(left))
+    assert !separated_runs(a, .None, b, .Some(right))
+    let outside = cs_item("x", 45.0, 100.0, 20.0, 12.0)
+    assert !separated_runs(a, .Some(left), outside, .Some(right))
+}
+
+test "content_stream: clip tracker intersects, restores, and abstains on text clip" {
+    let st = InterpState.default()
+    let re_ops: Vec<Operand> = [.Num(0.0), .Num(0.0), .Num(100.0), .Num(100.0)]
+    observe_clip(mut st, "re", re_ops.clone())
+    observe_clip(mut st, "W", [])
+    observe_clip(mut st, "n", [])
+    let .Some(r1) = clip_rect_of(st) else { assert false; return }
+    assert r1.left == 0.0 && r1.right == 100.0 && r1.top == 100.0
+    observe_clip(mut st, "q", [])
+    let narrow: Vec<Operand> = [.Num(50.0), .Num(0.0), .Num(100.0), .Num(100.0)]
+    observe_clip(mut st, "re", narrow)
+    observe_clip(mut st, "W*", [])
+    observe_clip(mut st, "n", [])
+    let .Some(r2) = clip_rect_of(st) else { assert false; return }
+    assert r2.left == 50.0 && r2.right == 100.0
+    observe_clip(mut st, "Q", [])
+    let .Some(r3) = clip_rect_of(st) else { assert false; return }
+    assert r3.left == 0.0 && r3.right == 100.0
+    observe_clip(mut st, "Tr", [.Num(4.0)])
+    assert clip_rect_of(st) is .None
+    observe_clip(mut st, "ET", [])
+    assert clip_rect_of(st) is .None
+}
