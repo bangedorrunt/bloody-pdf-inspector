@@ -192,9 +192,11 @@ pub fn io_error_message(fallback_path: str, e: std.sys.IoError) -> str needs { s
     let shown = if epath.len() > 0 { epath.clone() } else { fallback_path.clone() }
     let is_abs = (shown.len() > 0 && shown.byte(0) == '/') || (shown.len() >= 2 && shown.byte(1) == ':')
     if is_abs { return "${shown}: ${kind_msg}" }
-    let cwd = std.sys.Fs.resolve(".") catch { _ => "" }
-    if cwd.len() > 0 { return "${shown} (working directory ${cwd}): ${kind_msg}" }
-    "${shown}: ${kind_msg}"
+    let cwd_res: Result<str, std.sys.IoError> = try { .Ok(std.sys.Fs.resolve(".")?) } catch { e => .Err(e) }
+    match cwd_res {
+        .Ok(cwd) => if cwd.len() > 0 { "${shown} (working directory ${cwd}): ${kind_msg}" } else { "${shown}: ${kind_msg}" },
+        .Err(_) => "${shown}: ${kind_msg}",
+    }
 }
 
 priv fn read_file_bytes(path: str) -> Result<Vec<u8>, PdfError> needs { std.sys.Fs } {

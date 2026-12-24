@@ -62,7 +62,7 @@ test "to_markdown_from_items_with_rects_and_page_count matches the lines wrapper
         let d = load_pdf_mem(data)?
         let ex = extract_document(mut d, .None)
         let opts = MarkdownOptions.default()
-        let a = to_markdown_from_items_with_rects(ex.items.clone(), opts.clone(), ex.rects.clone())
+        let a = to_markdown_from_items_with_rects(ex.items.clone(), opts, ex.rects.clone())
         let b = to_markdown_from_items_with_rects_and_page_count(ex.items, opts, ex.rects, 1u32)
         assert a == b
     }
