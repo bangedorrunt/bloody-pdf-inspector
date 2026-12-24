@@ -1,0 +1,2494 @@
+namespace pdf_inspector
+
+// ---------------------------------------------------------------------------
+// PDF standard security handler: crypto primitives and key derivation
+// ---------------------------------------------------------------------------
+
+const PAD_BYTES: [u8; 32] = [
+    0x28u8, 0xBFu8, 0x4Eu8, 0x5Eu8, 0x4Eu8, 0x75u8, 0x8Au8, 0x41u8,
+    0x64u8, 0x00u8, 0x4Eu8, 0x56u8, 0xFFu8, 0xFAu8, 0x01u8, 0x08u8,
+    0x2Eu8, 0x2Eu8, 0x00u8, 0xB6u8, 0xD0u8, 0x68u8, 0x3Eu8, 0x80u8,
+    0x2Fu8, 0x0Cu8, 0xA9u8, 0xFEu8, 0x64u8, 0x53u8, 0x69u8, 0x7Au8,
+]
+
+const AES_SBOX: [u8; 256] = [
+    99u8, 124u8, 119u8, 123u8, 242u8, 107u8, 111u8, 197u8, 48u8, 1u8, 103u8, 43u8, 254u8, 215u8, 171u8, 118u8,
+    202u8, 130u8, 201u8, 125u8, 250u8, 89u8, 71u8, 240u8, 173u8, 212u8, 162u8, 175u8, 156u8, 164u8, 114u8, 192u8,
+    183u8, 253u8, 147u8, 38u8, 54u8, 63u8, 247u8, 204u8, 52u8, 165u8, 229u8, 241u8, 113u8, 216u8, 49u8, 21u8,
+    4u8, 199u8, 35u8, 195u8, 24u8, 150u8, 5u8, 154u8, 7u8, 18u8, 128u8, 226u8, 235u8, 39u8, 178u8, 117u8,
+    9u8, 131u8, 44u8, 26u8, 27u8, 110u8, 90u8, 160u8, 82u8, 59u8, 214u8, 179u8, 41u8, 227u8, 47u8, 132u8,
+    83u8, 209u8, 0u8, 237u8, 32u8, 252u8, 177u8, 91u8, 106u8, 203u8, 190u8, 57u8, 74u8, 76u8, 88u8, 207u8,
+    208u8, 239u8, 170u8, 251u8, 67u8, 77u8, 51u8, 133u8, 69u8, 249u8, 2u8, 127u8, 80u8, 60u8, 159u8, 168u8,
+    81u8, 163u8, 64u8, 143u8, 146u8, 157u8, 56u8, 245u8, 188u8, 182u8, 218u8, 33u8, 16u8, 255u8, 243u8, 210u8,
+    205u8, 12u8, 19u8, 236u8, 95u8, 151u8, 68u8, 23u8, 196u8, 167u8, 126u8, 61u8, 100u8, 93u8, 25u8, 115u8,
+    96u8, 129u8, 79u8, 220u8, 34u8, 42u8, 144u8, 136u8, 70u8, 238u8, 184u8, 20u8, 222u8, 94u8, 11u8, 219u8,
+    224u8, 50u8, 58u8, 10u8, 73u8, 6u8, 36u8, 92u8, 194u8, 211u8, 172u8, 98u8, 145u8, 149u8, 228u8, 121u8,
+    231u8, 200u8, 55u8, 109u8, 141u8, 213u8, 78u8, 169u8, 108u8, 86u8, 244u8, 234u8, 101u8, 122u8, 174u8, 8u8,
+    186u8, 120u8, 37u8, 46u8, 28u8, 166u8, 180u8, 198u8, 232u8, 221u8, 116u8, 31u8, 75u8, 189u8, 139u8, 138u8,
+    112u8, 62u8, 181u8, 102u8, 72u8, 3u8, 246u8, 14u8, 97u8, 53u8, 87u8, 185u8, 134u8, 193u8, 29u8, 158u8,
+    225u8, 248u8, 152u8, 17u8, 105u8, 217u8, 142u8, 148u8, 155u8, 30u8, 135u8, 233u8, 206u8, 85u8, 40u8, 223u8,
+    140u8, 161u8, 137u8, 13u8, 191u8, 230u8, 66u8, 104u8, 65u8, 153u8, 45u8, 15u8, 176u8, 84u8, 187u8, 22u8,
+]
+
+const AES_INV_SBOX: [u8; 256] = [
+    82u8, 9u8, 106u8, 213u8, 48u8, 54u8, 165u8, 56u8, 191u8, 64u8, 163u8, 158u8, 129u8, 243u8, 215u8, 251u8,
+    124u8, 227u8, 57u8, 130u8, 155u8, 47u8, 255u8, 135u8, 52u8, 142u8, 67u8, 68u8, 196u8, 222u8, 233u8, 203u8,
+    84u8, 123u8, 148u8, 50u8, 166u8, 194u8, 35u8, 61u8, 238u8, 76u8, 149u8, 11u8, 66u8, 250u8, 195u8, 78u8,
+    8u8, 46u8, 161u8, 102u8, 40u8, 217u8, 36u8, 178u8, 118u8, 91u8, 162u8, 73u8, 109u8, 139u8, 209u8, 37u8,
+    114u8, 248u8, 246u8, 100u8, 134u8, 104u8, 152u8, 22u8, 212u8, 164u8, 92u8, 204u8, 93u8, 101u8, 182u8, 146u8,
+    108u8, 112u8, 72u8, 80u8, 253u8, 237u8, 185u8, 218u8, 94u8, 21u8, 70u8, 87u8, 167u8, 141u8, 157u8, 132u8,
+    144u8, 216u8, 171u8, 0u8, 140u8, 188u8, 211u8, 10u8, 247u8, 228u8, 88u8, 5u8, 184u8, 179u8, 69u8, 6u8,
+    208u8, 44u8, 30u8, 143u8, 202u8, 63u8, 15u8, 2u8, 193u8, 175u8, 189u8, 3u8, 1u8, 19u8, 138u8, 107u8,
+    58u8, 145u8, 17u8, 65u8, 79u8, 103u8, 220u8, 234u8, 151u8, 242u8, 207u8, 206u8, 240u8, 180u8, 230u8, 115u8,
+    150u8, 172u8, 116u8, 34u8, 231u8, 173u8, 53u8, 133u8, 226u8, 249u8, 55u8, 232u8, 28u8, 117u8, 223u8, 110u8,
+    71u8, 241u8, 26u8, 113u8, 29u8, 41u8, 197u8, 137u8, 111u8, 183u8, 98u8, 14u8, 170u8, 24u8, 190u8, 27u8,
+    252u8, 86u8, 62u8, 75u8, 198u8, 210u8, 121u8, 32u8, 154u8, 219u8, 192u8, 254u8, 120u8, 205u8, 90u8, 244u8,
+    31u8, 221u8, 168u8, 51u8, 136u8, 7u8, 199u8, 49u8, 177u8, 18u8, 16u8, 89u8, 39u8, 128u8, 236u8, 95u8,
+    96u8, 81u8, 127u8, 169u8, 25u8, 181u8, 74u8, 13u8, 45u8, 229u8, 122u8, 159u8, 147u8, 201u8, 156u8, 239u8,
+    160u8, 224u8, 59u8, 77u8, 174u8, 42u8, 245u8, 176u8, 200u8, 235u8, 187u8, 60u8, 131u8, 83u8, 153u8, 97u8,
+    23u8, 43u8, 4u8, 126u8, 186u8, 119u8, 214u8, 38u8, 225u8, 105u8, 20u8, 99u8, 85u8, 33u8, 12u8, 125u8,
+]
+
+const RCON: [u8; 15] = [
+    0u8, 1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8, 27u8, 54u8, 108u8, 216u8, 171u8, 77u8,
+]
+
+// PDFDocEncoding: byte index -> Unicode code point (0xFFFF_FFFF = unmapped).
+const PDF_DOC_ENC: [u32; 256] = [
+    0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32,
+    0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0x2D8u32, 0x2C7u32, 0x2C6u32, 0x2D9u32, 0x2DDu32, 0x2DBu32, 0x2DAu32, 0x2DCu32,
+    0x20u32, 0x21u32, 0x22u32, 0x23u32, 0x24u32, 0x25u32, 0x26u32, 0x27u32, 0x28u32, 0x29u32, 0x2Au32, 0x2Bu32, 0x2Cu32, 0x2Du32, 0x2Eu32, 0x2Fu32,
+    0x30u32, 0x31u32, 0x32u32, 0x33u32, 0x34u32, 0x35u32, 0x36u32, 0x37u32, 0x38u32, 0x39u32, 0x3Au32, 0x3Bu32, 0x3Cu32, 0x3Du32, 0x3Eu32, 0x3Fu32,
+    0x40u32, 0x41u32, 0x42u32, 0x43u32, 0x44u32, 0x45u32, 0x46u32, 0x47u32, 0x48u32, 0x49u32, 0x4Au32, 0x4Bu32, 0x4Cu32, 0x4Du32, 0x4Eu32, 0x4Fu32,
+    0x50u32, 0x51u32, 0x52u32, 0x53u32, 0x54u32, 0x55u32, 0x56u32, 0x57u32, 0x58u32, 0x59u32, 0x5Au32, 0x5Bu32, 0x5Cu32, 0x5Du32, 0x5Eu32, 0x5Fu32,
+    0x60u32, 0x61u32, 0x62u32, 0x63u32, 0x64u32, 0x65u32, 0x66u32, 0x67u32, 0x68u32, 0x69u32, 0x6Au32, 0x6Bu32, 0x6Cu32, 0x6Du32, 0x6Eu32, 0x6Fu32,
+    0x70u32, 0x71u32, 0x72u32, 0x73u32, 0x74u32, 0x75u32, 0x76u32, 0x77u32, 0x78u32, 0x79u32, 0x7Au32, 0x7Bu32, 0x7Cu32, 0x7Du32, 0x7Eu32, 0xFFFF_FFFFu32,
+    0x2022u32, 0x2020u32, 0x2021u32, 0x2026u32, 0x2014u32, 0x2013u32, 0x192u32, 0x2044u32, 0x2039u32, 0x203Au32, 0x2212u32, 0x2030u32, 0x201Eu32, 0x201Cu32, 0x201Du32, 0x2018u32,
+    0x2019u32, 0x201Au32, 0x2122u32, 0xFB01u32, 0xFB02u32, 0x141u32, 0x152u32, 0x160u32, 0x178u32, 0x17Du32, 0x131u32, 0x142u32, 0x153u32, 0x161u32, 0x17Eu32, 0xFFFF_FFFFu32,
+    0x20ACu32, 0xA1u32, 0xA2u32, 0xA3u32, 0xA4u32, 0xA5u32, 0xA6u32, 0xA7u32, 0xA8u32, 0xA9u32, 0xAAu32, 0xABu32, 0xACu32, 0xFFFF_FFFFu32, 0xAEu32, 0xAFu32,
+    0xB0u32, 0xB1u32, 0xB2u32, 0xB3u32, 0xB4u32, 0xB5u32, 0xB6u32, 0xB7u32, 0xB8u32, 0xB9u32, 0xBAu32, 0xBBu32, 0xBCu32, 0xBDu32, 0xBEu32, 0xBFu32,
+    0xC0u32, 0xC1u32, 0xC2u32, 0xC3u32, 0xC4u32, 0xC5u32, 0xC6u32, 0xC7u32, 0xC8u32, 0xC9u32, 0xCAu32, 0xCBu32, 0xCCu32, 0xCDu32, 0xCEu32, 0xCFu32,
+    0xD0u32, 0xD1u32, 0xD2u32, 0xD3u32, 0xD4u32, 0xD5u32, 0xD6u32, 0xD7u32, 0xD8u32, 0xD9u32, 0xDAu32, 0xDBu32, 0xDCu32, 0xDDu32, 0xDEu32, 0xDFu32,
+    0xE0u32, 0xE1u32, 0xE2u32, 0xE3u32, 0xE4u32, 0xE5u32, 0xE6u32, 0xE7u32, 0xE8u32, 0xE9u32, 0xEAu32, 0xEBu32, 0xECu32, 0xEDu32, 0xEEu32, 0xEFu32,
+    0xF0u32, 0xF1u32, 0xF2u32, 0xF3u32, 0xF4u32, 0xF5u32, 0xF6u32, 0xF7u32, 0xF8u32, 0xF9u32, 0xFAu32, 0xFBu32, 0xFCu32, 0xFDu32, 0xFEu32, 0xFFu32,
+]
+
+priv fn vec_from_slice(xs: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() { out.push(xs[i]) }
+    out
+}
+
+priv fn concat2(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(a.len() + b.len())
+    for i in 0..a.len() { out.push(a[i]) }
+    for i in 0..b.len() { out.push(b[i]) }
+    out
+}
+
+priv fn concat3(a: [u8], b: [u8], c: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(a.len() + b.len() + c.len())
+    for i in 0..a.len() { out.push(a[i]) }
+    for i in 0..b.len() { out.push(b[i]) }
+    for i in 0..c.len() { out.push(c[i]) }
+    out
+}
+
+priv fn xor_key(key: [u8], x: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(key.len())
+    for i in 0..key.len() { out.push(key[i] ^ x) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// RC4
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn rc4_apply(key: [u8], data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    if key.len() == 0u64 {
+        for i in 0..data.len() { out.push(data[i]) }
+        return out
+    }
+    let s: Vec<u8> = Vec.with_capacity(256)
+    for i in 0..256u64 { s.push(i.to_u8()) }
+    let j: u8 = 0
+    for i in 0..256u64 {
+        j = j + s[i] + key[i % key.len()]
+        let tmp = s[i]
+        s[i] = s[j.to_u64()]
+        s[j.to_u64()] = tmp
+    }
+    let i: u8 = 0
+    j = 0
+    for k in 0..data.len() {
+        i = i + 1u8
+        j = j + s[i.to_u64()]
+        let tmp = s[i.to_u64()]
+        s[i.to_u64()] = s[j.to_u64()]
+        s[j.to_u64()] = tmp
+        let idx = s[i.to_u64()] + s[j.to_u64()]
+        out.push(data[k] ^ s[idx.to_u64()])
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// AES-128 / AES-256 block cipher, CBC, PKCS#7
+// ---------------------------------------------------------------------------
+
+struct AesKey {
+    rounds: u8
+    rk: Vec<u8>
+}
+
+@overflow(wrap)
+priv fn aes_xtime(x: u8) -> u8 {
+    let v = x.to_u32()
+    let r = ((v << 1u32) ^ (if (v & 0x80u32) != 0u32 { 0x1Bu32 } else { 0u32 })) & 0xFFu32
+    r.to_u8()
+}
+
+priv fn aes_gf_mul(a: u8, b: u8) -> u8 {
+    let aa = a.to_u32()
+    let bb = b.to_u32()
+    let res: u32 = 0
+    let i: u64 = 0
+    while i < 8u64 {
+        if (bb & (1u32 << i.to_u32())) != 0u32 { res ^= aa }
+        let hi = aa & 0x80u32
+        aa = (aa << 1u32) & 0xFFu32
+        if hi != 0u32 { aa ^= 0x1Bu32 }
+        i += 1u64
+    }
+    res.to_u8()
+}
+
+priv fn aes_expand_key(key: [u8]) -> AesKey {
+    let nk = key.len() / 4u64
+    let nr = nk + 6u64
+    let rk: Vec<u8> = Vec.with_capacity(16u64 * (nr + 1u64))
+    for i in 0..key.len() { rk.push(key[i]) }
+    let total_words = 4u64 * (nr + 1u64)
+    let i = nk
+    while i < total_words {
+        let p = (i - 1u64) * 4u64
+        let t0 = rk[p]
+        let t1 = rk[p + 1u64]
+        let t2 = rk[p + 2u64]
+        let t3 = rk[p + 3u64]
+        let w0 = t0
+        if i % nk == 0u64 {
+            let r = RCON[i / nk]
+            t0 = AES_SBOX[t1.to_u64()] ^ r
+            t1 = AES_SBOX[t2.to_u64()]
+            t2 = AES_SBOX[t3.to_u64()]
+            t3 = AES_SBOX[w0.to_u64()]
+        } else if nk > 6u64 && i % nk == 4u64 {
+            t0 = AES_SBOX[t0.to_u64()]
+            t1 = AES_SBOX[t1.to_u64()]
+            t2 = AES_SBOX[t2.to_u64()]
+            t3 = AES_SBOX[t3.to_u64()]
+        }
+        let prev = (i - nk) * 4u64
+        let v0 = rk[prev] ^ t0
+        let v1 = rk[prev + 1u64] ^ t1
+        let v2 = rk[prev + 2u64] ^ t2
+        let v3 = rk[prev + 3u64] ^ t3
+        rk.push(v0)
+        rk.push(v1)
+        rk.push(v2)
+        rk.push(v3)
+        i += 1u64
+    }
+    AesKey { rounds: nr.to_u8(), rk }
+}
+
+priv fn aes_add_round_key(mut s: [u8; 16], rk: [u8], round: u64) {
+    let base = round * 16u64
+    for i in 0..16u64 { s[i] = s[i] ^ rk[base + i] }
+}
+
+priv fn aes_sub_bytes(mut s: [u8; 16]) {
+    for i in 0..16u64 { s[i] = AES_SBOX[s[i].to_u64()] }
+}
+
+priv fn aes_inv_sub_bytes(mut s: [u8; 16]) {
+    for i in 0..16u64 { s[i] = AES_INV_SBOX[s[i].to_u64()] }
+}
+
+priv fn aes_shift_rows(mut s: [u8; 16]) {
+    let t: [u8; 16] = [0u8; 16]
+    for r in 0..4u64 {
+        for c in 0..4u64 {
+            let src_c = (c + r) % 4u64
+            t[r + 4u64 * c] = s[r + 4u64 * src_c]
+        }
+    }
+    for i in 0..16u64 { s[i] = t[i] }
+}
+
+priv fn aes_inv_shift_rows(mut s: [u8; 16]) {
+    let t: [u8; 16] = [0u8; 16]
+    for r in 0..4u64 {
+        for c in 0..4u64 {
+            let dst_c = (c + r) % 4u64
+            t[r + 4u64 * dst_c] = s[r + 4u64 * c]
+        }
+    }
+    for i in 0..16u64 { s[i] = t[i] }
+}
+
+priv fn aes_mix_columns(mut s: [u8; 16]) {
+    for c in 0..4u64 {
+        let b = 4u64 * c
+        let a0 = s[b]
+        let a1 = s[b + 1u64]
+        let a2 = s[b + 2u64]
+        let a3 = s[b + 3u64]
+        let t = a0 ^ a1 ^ a2 ^ a3
+        s[b] = a0 ^ t ^ aes_xtime(a0 ^ a1)
+        s[b + 1u64] = a1 ^ t ^ aes_xtime(a1 ^ a2)
+        s[b + 2u64] = a2 ^ t ^ aes_xtime(a2 ^ a3)
+        s[b + 3u64] = a3 ^ t ^ aes_xtime(a3 ^ a0)
+    }
+}
+
+priv fn aes_inv_mix_columns(mut s: [u8; 16]) {
+    for c in 0..4u64 {
+        let b = 4u64 * c
+        let a0 = s[b]
+        let a1 = s[b + 1u64]
+        let a2 = s[b + 2u64]
+        let a3 = s[b + 3u64]
+        s[b] = aes_gf_mul(a0, 0x0Eu8) ^ aes_gf_mul(a1, 0x0Bu8) ^ aes_gf_mul(a2, 0x0Du8) ^ aes_gf_mul(a3, 0x09u8)
+        s[b + 1u64] = aes_gf_mul(a0, 0x09u8) ^ aes_gf_mul(a1, 0x0Eu8) ^ aes_gf_mul(a2, 0x0Bu8) ^ aes_gf_mul(a3, 0x0Du8)
+        s[b + 2u64] = aes_gf_mul(a0, 0x0Du8) ^ aes_gf_mul(a1, 0x09u8) ^ aes_gf_mul(a2, 0x0Eu8) ^ aes_gf_mul(a3, 0x0Bu8)
+        s[b + 3u64] = aes_gf_mul(a0, 0x0Bu8) ^ aes_gf_mul(a1, 0x0Du8) ^ aes_gf_mul(a2, 0x09u8) ^ aes_gf_mul(a3, 0x0Eu8)
+    }
+}
+
+priv fn aes_encrypt_block_keyed(k: AesKey, block: [u8; 16]) -> [u8; 16] {
+    let s: [u8; 16] = block
+    let nr = k.rounds.to_u64()
+    aes_add_round_key(mut s, k.rk, 0u64)
+    let r: u64 = 1
+    while r <= nr {
+        aes_sub_bytes(mut s)
+        aes_shift_rows(mut s)
+        if r < nr { aes_mix_columns(mut s) }
+        aes_add_round_key(mut s, k.rk, r)
+        r += 1u64
+    }
+    s
+}
+
+priv fn aes_decrypt_block_keyed(k: AesKey, block: [u8; 16]) -> [u8; 16] {
+    let s: [u8; 16] = block
+    let nr = k.rounds.to_u64()
+    aes_add_round_key(mut s, k.rk, nr)
+    let r = nr
+    while r > 1u64 {
+        r -= 1u64
+        aes_inv_shift_rows(mut s)
+        aes_inv_sub_bytes(mut s)
+        aes_add_round_key(mut s, k.rk, r)
+        aes_inv_mix_columns(mut s)
+    }
+    aes_inv_shift_rows(mut s)
+    aes_inv_sub_bytes(mut s)
+    aes_add_round_key(mut s, k.rk, 0u64)
+    s
+}
+
+pub fn aes_encrypt_block(key: [u8], block: [u8; 16]) -> [u8; 16] {
+    let k = aes_expand_key(key)
+    aes_encrypt_block_keyed(k, block)
+}
+
+pub fn aes_decrypt_block(key: [u8], block: [u8; 16]) -> [u8; 16] {
+    let k = aes_expand_key(key)
+    aes_decrypt_block_keyed(k, block)
+}
+
+pub fn aes_cbc_encrypt_nopad(key: [u8], iv: [u8], data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    let k = aes_expand_key(key)
+    let prev: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { prev[i] = if i < iv.len() { iv[i] } else { 0u8 } }
+    let blocks = data.len() / 16u64
+    for b in 0..blocks {
+        let blk: [u8; 16] = [0u8; 16]
+        for i in 0..16u64 { blk[i] = data[b * 16u64 + i] ^ prev[i] }
+        let enc = aes_encrypt_block_keyed(k, blk)
+        for i in 0..16u64 { out.push(enc[i]) }
+        for i in 0..16u64 { prev[i] = enc[i] }
+    }
+    out
+}
+
+pub fn aes_cbc_decrypt_nopad(key: [u8], iv: [u8], data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    let k = aes_expand_key(key)
+    let prev: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { prev[i] = if i < iv.len() { iv[i] } else { 0u8 } }
+    let blocks = data.len() / 16u64
+    for b in 0..blocks {
+        let blk: [u8; 16] = [0u8; 16]
+        for i in 0..16u64 { blk[i] = data[b * 16u64 + i] }
+        let dec = aes_decrypt_block_keyed(k, blk)
+        for i in 0..16u64 { out.push(dec[i] ^ prev[i]) }
+        for i in 0..16u64 { prev[i] = blk[i] }
+    }
+    out
+}
+
+pub fn aes_cbc_encrypt_pkcs7(key: [u8], iv: [u8], plain: [u8]) -> Vec<u8> {
+    let pad = 16u64 - (plain.len() % 16u64)
+    let padded: Vec<u8> = Vec.with_capacity(plain.len() + pad)
+    for i in 0..plain.len() { padded.push(plain[i]) }
+    for _ in 0..pad { padded.push(pad.to_u8()) }
+    aes_cbc_encrypt_nopad(key, iv, padded)
+}
+
+pub fn aes_cbc_decrypt_pkcs7(key: [u8], iv: [u8], cipher: [u8]) -> Option<Vec<u8>> {
+    if cipher.len() == 0u64 { return .Some([]) }
+    if cipher.len() % 16u64 != 0u64 { return .None }
+    let dec = aes_cbc_decrypt_nopad(key, iv, cipher)
+    if dec.len() == 0u64 { return .None }
+    let n = dec[dec.len() - 1u64].to_u64()
+    if n == 0u64 || n > 16u64 || n > dec.len() { return .None }
+    let start = dec.len() - n
+    for i in start..dec.len() {
+        if dec[i].to_u64() != n { return .None }
+    }
+    .Some(dec[0..start].to_vec())
+}
+
+pub fn aes_pdf_decrypt(key: [u8], data: [u8]) -> Option<Vec<u8>> {
+    if data.len() == 0u64 { return .Some([]) }
+    if data.len() < 16u64 || data.len() % 16u64 != 0u64 { return .None }
+    let iv = data[0..16u64]
+    let cipher = data[16u64..]
+    aes_cbc_decrypt_pkcs7(key, iv, cipher)
+}
+
+pub fn aes_pdf_encrypt(key: [u8], iv: [u8], plain: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(16u64 + plain.len() + 16u64)
+    for i in 0..16u64 { out.push(if i < iv.len() { iv[i] } else { 0u8 }) }
+    let enc = aes_cbc_encrypt_pkcs7(key, iv, plain)
+    for i in 0..enc.len() { out.push(enc[i]) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Password encoding and key derivation
+// ---------------------------------------------------------------------------
+
+pub fn encode_pdfdoc_password(pw: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in pw.chars() {
+        let idx: u64 = 0
+        while idx < 256u64 {
+            if PDF_DOC_ENC[idx] == c {
+                out.push(idx.to_u8())
+                break
+            }
+            idx += 1u64
+        }
+    }
+    out
+}
+
+pub fn pad_password(password: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let n = std.num.min<u64>(password.len(), 32u64)
+    for i in 0..n { out[i] = password[i] }
+    for i in n..32u64 { out[i] = PAD_BYTES[i - n] }
+    out
+}
+
+pub fn compute_file_key_r4(password: [u8], owner_value: [u8], permissions: u32, id0: [u8], revision: i64, key_len_bits: u64, encrypt_metadata: bool) -> Option<Vec<u8>> {
+    let padded = pad_password(password)
+    let input: Vec<u8> = Vec.with_capacity(32u64 + owner_value.len() + 4u64 + id0.len() + 4u64)
+    for i in 0..32u64 { input.push(padded[i]) }
+    for i in 0..owner_value.len() { input.push(owner_value[i]) }
+    input.push((permissions & 0xFFu32).to_u8())
+    input.push(((permissions >> 8u32) & 0xFFu32).to_u8())
+    input.push(((permissions >> 16u32) & 0xFFu32).to_u8())
+    input.push(((permissions >> 24u32) & 0xFFu32).to_u8())
+    for i in 0..id0.len() { input.push(id0[i]) }
+    if revision >= 4i64 && !encrypt_metadata {
+        input.push(0xFFu8)
+        input.push(0xFFu8)
+        input.push(0xFFu8)
+        input.push(0xFFu8)
+    }
+    let h = std.crypto.md5(input)
+    let n = if revision >= 3i64 { key_len_bits / 8u64 } else { 5u64 }
+    if n > 16u64 { return .None }
+    let cur: Vec<u8> = vec_from_slice(h)
+    if revision >= 3i64 {
+        let iter: u64 = 0
+        while iter < 50u64 {
+            let nh = std.crypto.md5(cur[0..n])
+            for i in 0..16u64 { cur[i] = nh[i] }
+            iter += 1u64
+        }
+    }
+    .Some(cur[0..n].to_vec())
+}
+
+pub fn compute_owner_key_r4(password: [u8], revision: i64, key_len_bits: u64) -> Option<Vec<u8>> {
+    let padded = pad_password(password)
+    let h = std.crypto.md5(padded)
+    let cur: Vec<u8> = vec_from_slice(h)
+    if revision >= 3i64 {
+        let iter: u64 = 0
+        while iter < 50u64 {
+            let nh = std.crypto.md5(cur)
+            for i in 0..16u64 { cur[i] = nh[i] }
+            iter += 1u64
+        }
+    }
+    let n = if revision >= 3i64 { key_len_bits / 8u64 } else { 5u64 }
+    if n > 16u64 { return .None }
+    .Some(cur[0..n].to_vec())
+}
+
+pub fn compute_u_r2(file_key: [u8]) -> Vec<u8> {
+    rc4_apply(file_key, PAD_BYTES)
+}
+
+pub fn compute_u_r3_r4(file_key: [u8], id0: [u8]) -> Vec<u8> {
+    let input = concat2(PAD_BYTES, id0)
+    let h = std.crypto.md5(input)
+    let cur: Vec<u8> = rc4_apply(file_key, h)
+    let i: u64 = 1
+    while i <= 19u64 {
+        let key_i = xor_key(file_key, i.to_u8())
+        let next = rc4_apply(key_i, cur)
+        cur = next
+        i += 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    for k in 0..cur.len() { out.push(cur[k]) }
+    if out.len() < 32u64 { out.resize_u8(32u64, 0u8) }
+    out
+}
+
+pub fn compute_o_r4(owner_password: [u8], user_password: [u8], revision: i64, key_len_bits: u64) -> Option<Vec<u8>> {
+    let .Some(owner_key) = compute_owner_key_r4(owner_password, revision, key_len_bits) else { return .None }
+    let padded_user = pad_password(user_password)
+    let cur: Vec<u8> = rc4_apply(owner_key, padded_user)
+    if revision >= 3i64 {
+        let i: u64 = 1
+        while i <= 19u64 {
+            let key_i = xor_key(owner_key, i.to_u8())
+            let next = rc4_apply(key_i, cur)
+            cur = next
+            i += 1u64
+        }
+    }
+    .Some(cur)
+}
+
+pub fn decrypt_o_r4(owner_value: [u8], owner_key: [u8], revision: i64) -> Vec<u8> {
+    let cur: Vec<u8> = vec_from_slice(owner_value)
+    if revision >= 3i64 {
+        let i: u64 = 19
+        while i >= 1u64 {
+            let key_i = xor_key(owner_key, i.to_u8())
+            let next = rc4_apply(key_i, cur)
+            cur = next
+            if i == 1u64 { break }
+            i -= 1u64
+        }
+    }
+    rc4_apply(owner_key, cur)
+}
+
+pub fn r6_compute_hash(password: [u8], salt: [u8], user_key: [u8], revision: i64) -> Vec<u8> {
+    let input = concat3(password, salt, user_key)
+    let h = std.crypto.sha256(input)
+    let k: Vec<u8> = vec_from_slice(h)
+    if revision == 5i64 { return k }
+    let round: u64 = 1
+    let cur: Vec<u8> = k
+    loop {
+        let k0 = concat3(password, cur, user_key)
+        let k1: Vec<u8> = Vec.with_capacity(64u64 * k0.len())
+        for _ in 0..64u64 {
+            for i in 0..k0.len() { k1.push(k0[i]) }
+        }
+        let key: [u8; 16] = [0u8; 16]
+        for i in 0..16u64 { key[i] = cur[i] }
+        let iv: [u8; 16] = [0u8; 16]
+        for i in 0..16u64 { iv[i] = cur[16u64 + i] }
+        let e = aes_cbc_encrypt_nopad(key, iv, k1)
+        let sum: u32 = 0
+        for i in 0..16u64 { sum += e[i].to_u32() }
+        let next: Vec<u8> = match sum % 3u32 {
+            0u32 => vec_from_slice(std.crypto.sha256(e)),
+            1u32 => vec_from_slice(std.crypto.sha384(e)),
+            _ => vec_from_slice(std.crypto.sha512(e)),
+        }
+        let last = e[e.len() - 1u64].to_u64()
+        if round >= 64u64 && last <= round - 32u64 {
+            cur = next
+            break
+        }
+        cur = next
+        round += 1u64
+    }
+    cur[0..32u64].to_vec()
+}
+
+pub fn validate_perms(file_key: [u8], perms: [u8], permissions: u32, encrypt_metadata: bool) -> bool {
+    if file_key.len() != 32u64 || perms.len() != 16u64 { return false }
+    let blk: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { blk[i] = perms[i] }
+    let dec = aes_decrypt_block(file_key, blk)
+    if dec[9u64] != 'a' || dec[10u64] != 'd' || dec[11u64] != 'b' { return false }
+    if dec[0u64] != (permissions & 0xFFu32).to_u8() { return false }
+    if dec[1u64] != ((permissions >> 8u32) & 0xFFu32).to_u8() { return false }
+    if dec[2u64] != ((permissions >> 16u32) & 0xFFu32).to_u8() { return false }
+    let want = if encrypt_metadata { 'T' } else { 'F' }
+    if dec[8u64] != want { return false }
+    true
+}
+
+pub fn compute_file_key_r6(password: [u8], o: [u8], u: [u8], oe: [u8], ue: [u8], perms: [u8], permissions: u32, encrypt_metadata: bool, revision: i64) -> Option<Vec<u8>> {
+    if o.len() < 48u64 || u.len() < 48u64 || oe.len() != 32u64 || ue.len() != 32u64 || perms.len() != 16u64 { return .None }
+    let pw = if password.len() > 127u64 { password[0..127u64] } else { password }
+    let o_hash = r6_compute_hash(pw, o[32u64..40u64], u[0..48u64], revision)
+    let o_match = true
+    for i in 0..32u64 {
+        if o_hash[i] != o[i] { o_match = false; break }
+    }
+    if o_match {
+        let hk = r6_compute_hash(pw, o[40u64..48u64], u[0..48u64], revision)
+        let key = hk[0..32u64]
+        let iv: [u8; 16] = [0u8; 16]
+        let fk = aes_cbc_decrypt_nopad(key, iv, oe[0..32u64])
+        if fk.len() == 32u64 { return .Some(fk) }
+        return .None
+    }
+    let u_hash = r6_compute_hash(pw, u[32u64..40u64], u[0..0u64], revision)
+    let u_match = true
+    for i in 0..32u64 {
+        if u_hash[i] != u[i] { u_match = false; break }
+    }
+    if u_match {
+        let hk = r6_compute_hash(pw, u[40u64..48u64], u[0..0u64], revision)
+        let key = hk[0..32u64]
+        let iv: [u8; 16] = [0u8; 16]
+        let fk = aes_cbc_decrypt_nopad(key, iv, ue[0..32u64])
+        if fk.len() != 32u64 { return .None }
+        if validate_perms(fk, perms, permissions, encrypt_metadata) { return .Some(fk) }
+        return .None
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Minimal PDF object model, parser, xref reader
+// ---------------------------------------------------------------------------
+
+pub enum EncObj {
+    Null
+    Bool(bool)
+    Int(i64)
+    Real(str)
+    Str(Vec<u8>)
+    Name(Vec<u8>)
+    Array(Vec<EncObj>)
+    Dict(Vec<EncDictEntry>)
+    Ref(u32, u16)
+    Stream(EncStream)
+}
+
+pub struct EncDictEntry {
+    pub key: Vec<u8>
+    pub val: EncObj
+}
+
+pub struct EncStream {
+    pub dict: Vec<EncDictEntry>
+    pub data: Vec<u8>
+}
+
+@derive(Copy)
+enum XrefKind {
+    Free
+    InUse
+    Compressed
+}
+
+@derive(Copy)
+struct XrefEntry {
+    kind: XrefKind
+    offset: u64
+    gen: u16
+    objstm: u32
+    index: u32
+}
+
+struct XrefTable {
+    entries: Vec<XrefEntry>
+    defined: Vec<bool>
+    visited: Vec<u64>
+    trailer: Vec<EncDictEntry>
+    root: Option<(u32, u16)>
+    info: Option<(u32, u16)>
+    id: Option<EncObj>
+    encrypt: Option<EncObj>
+    has_encrypt: bool
+}
+
+struct EncPdf {
+    objs: Vec<Option<EncObj>>
+    gens: Vec<u16>
+    from_objstm: Vec<bool>
+    xref: XrefTable
+    version_major: u8
+    version_minor: u8
+}
+
+struct IndirectObj {
+    num: u32
+    gen: u16
+    obj: EncObj
+    end_pos: u64
+}
+
+@derive(Copy)
+struct Cursor {
+    pos: u64
+}
+
+priv fn enc_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn enc_dict_idx(dict: [EncDictEntry], key: [u8]) -> Option<u64> {
+    for i in 0..dict.len() {
+        if enc_bytes_eq(dict[i].key, key) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn enc_dict_get_int(dict: [EncDictEntry], key: [u8]) -> Option<i64> {
+    let .Some(i) = enc_dict_idx(dict, key) else { return .None }
+    match dict[i].val {
+        .Int(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn enc_dict_get_bool(dict: [EncDictEntry], key: [u8]) -> Option<bool> {
+    let .Some(i) = enc_dict_idx(dict, key) else { return .None }
+    match dict[i].val {
+        .Bool(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn enc_dict_get_name(dict: [EncDictEntry], key: [u8]) -> Option<Vec<u8>> {
+    let .Some(i) = enc_dict_idx(dict, key) else { return .None }
+    match dict[i].val {
+        .Name(n) => .Some(n.clone()),
+        _ => .None,
+    }
+}
+
+priv fn enc_dict_get_str(dict: [EncDictEntry], key: [u8]) -> Option<Vec<u8>> {
+    let .Some(i) = enc_dict_idx(dict, key) else { return .None }
+    match dict[i].val {
+        .Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+priv fn enc_dict_get_ref(dict: [EncDictEntry], key: [u8]) -> Option<(u32, u16)> {
+    let .Some(i) = enc_dict_idx(dict, key) else { return .None }
+    match dict[i].val {
+        .Ref(num, gen) => .Some((num, gen)),
+        _ => .None,
+    }
+}
+
+priv fn enc_obj_to_u64(o: EncObj) -> Option<u64> {
+    match o {
+        .Int(v) => if v >= 0i64 { .Some(v.to_u64()) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn enc_is_ws(b: u8) -> bool {
+    b == 0u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8 || b == 32u8
+}
+
+priv fn enc_is_delim(b: u8) -> bool {
+    b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']'
+        || b == '{' || b == '}' || b == '/' || b == '%'
+}
+
+priv fn enc_skip_ws(data: [u8], mut c: Cursor) {
+    while c.pos < data.len() {
+        let b = data[c.pos]
+        if enc_is_ws(b) {
+            c.pos += 1u64
+        } else if b == '%' {
+            while c.pos < data.len() && data[c.pos] != '\n' && data[c.pos] != '\r' { c.pos += 1u64 }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn enc_match_kw(data: [u8], pos: u64, kw: [u8]) -> bool {
+    if pos + kw.len() > data.len() { return false }
+    for i in 0..kw.len() {
+        if data[pos + i] != kw[i] { return false }
+    }
+    if pos + kw.len() < data.len() {
+        let b = data[pos + kw.len()]
+        if !enc_is_ws(b) && !enc_is_delim(b) { return false }
+    }
+    true
+}
+
+priv fn enc_ascii_str(bytes: [u8]) -> str {
+    let out: str = ""
+    for i in 0..bytes.len() { std.text.push_scalar(mut out, bytes[i].to_u32()) }
+    out
+}
+
+priv fn enc_parse_i64_bytes(tok: [u8]) -> Option<i64> {
+    if tok.len() == 0u64 { return .None }
+    let i: u64 = 0
+    let neg = false
+    if tok[0] == '-' { neg = true; i = 1u64 }
+    else if tok[0] == '+' { i = 1u64 }
+    if i >= tok.len() { return .None }
+    let acc: i64 = 0
+    while i < tok.len() {
+        let b = tok[i]
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_i64()
+        if acc > 922337203685477580i64 || (acc == 922337203685477580i64 && d > 7i64) { return .None }
+        acc = acc * 10i64 + d
+        i += 1u64
+    }
+    if neg { return .Some(-acc) }
+    .Some(acc)
+}
+
+priv fn enc_parse_uint_token(data: [u8], mut c: Cursor) -> Option<u64> {
+    let save = c.pos
+    enc_skip_ws(data, mut c)
+    if c.pos >= data.len() { c.pos = save; return .None }
+    let start = c.pos
+    let acc: u64 = 0
+    while c.pos < data.len() && data[c.pos] >= '0' && data[c.pos] <= '9' {
+        let d = (data[c.pos] - '0').to_u64()
+        if acc > 1844674407370955161u64 || (acc == 1844674407370955161u64 && d > 5u64) {
+            c.pos = save
+            return .None
+        }
+        acc = acc * 10u64 + d
+        c.pos += 1u64
+    }
+    if c.pos == start { c.pos = save; return .None }
+    .Some(acc)
+}
+
+priv fn enc_parse_literal_string(data: [u8], mut c: Cursor) -> Vec<u8> {
+    let out: Vec<u8> = []
+    c.pos += 1u64
+    let depth: u64 = 1
+    while c.pos < data.len() && depth > 0u64 {
+        let b = data[c.pos]
+        if b == '\\' {
+            c.pos += 1u64
+            if c.pos >= data.len() { break }
+            let e = data[c.pos]
+            c.pos += 1u64
+            if e == 'n' { out.push(10u8) }
+            else if e == 'r' { out.push(13u8) }
+            else if e == 't' { out.push(9u8) }
+            else if e == 'b' { out.push(8u8) }
+            else if e == 'f' { out.push(12u8) }
+            else if e == '(' { out.push(40u8) }
+            else if e == ')' { out.push(41u8) }
+            else if e == '\\' { out.push(92u8) }
+            else if e == '\r' {
+                if c.pos < data.len() && data[c.pos] == '\n' { c.pos += 1u64 }
+            } else if e == '\n' {
+            } else if e >= '0' && e <= '7' {
+                let v: u32 = (e - '0').to_u32()
+                let k: u64 = 0
+                while k < 2u64 && c.pos < data.len() && data[c.pos] >= '0' && data[c.pos] <= '7' {
+                    v = v * 8u32 + (data[c.pos] - '0').to_u32()
+                    c.pos += 1u64
+                    k += 1u64
+                }
+                out.push((v & 0xFFu32).to_u8())
+            } else {
+                out.push(e)
+            }
+        } else if b == '(' {
+            depth += 1u64
+            out.push(b)
+            c.pos += 1u64
+        } else if b == ')' {
+            depth -= 1u64
+            c.pos += 1u64
+            if depth > 0u64 { out.push(b) }
+        } else if b == '\r' {
+            c.pos += 1u64
+            if c.pos < data.len() && data[c.pos] == '\n' { c.pos += 1u64 }
+            out.push(10u8)
+        } else {
+            out.push(b)
+            c.pos += 1u64
+        }
+    }
+    out
+}
+
+priv fn enc_parse_hex_string(data: [u8], mut c: Cursor) -> Vec<u8> {
+    let out: Vec<u8> = []
+    c.pos += 1u64
+    let hi: Option<u8> = .None
+    while c.pos < data.len() {
+        let b = data[c.pos]
+        c.pos += 1u64
+        if b == '>' { break }
+        if enc_is_ws(b) { continue }
+        let .Some(v) = hex_value(b) else { continue }
+        if hi is .Some(h) {
+            out.push(h * 16u8 + v.to_u8())
+            hi = .None
+        } else {
+            hi = .Some(v.to_u8())
+        }
+    }
+    if hi is .Some(h) { out.push(h * 16u8) }
+    out
+}
+
+priv fn enc_parse_name(data: [u8], mut c: Cursor) -> Vec<u8> {
+    let out: Vec<u8> = []
+    c.pos += 1u64
+    while c.pos < data.len() {
+        let b = data[c.pos]
+        if enc_is_ws(b) || enc_is_delim(b) { break }
+        if b == '#' && c.pos + 2u64 < data.len() {
+            let h = hex_value(data[c.pos + 1u64])
+            let l = hex_value(data[c.pos + 2u64])
+            if h is .Some(hv) {
+                if l is .Some(lv) {
+                    out.push((hv * 16u32 + lv).to_u8())
+                    c.pos += 3u64
+                    continue
+                }
+            }
+        }
+        out.push(b)
+        c.pos += 1u64
+    }
+    out
+}
+
+priv fn enc_parse_number_or_ref(data: [u8], mut c: Cursor) -> Result<EncObj, PdfError> {
+    let start = c.pos
+    while c.pos < data.len() && !enc_is_ws(data[c.pos]) && !enc_is_delim(data[c.pos]) { c.pos += 1u64 }
+    let tok = data[start..c.pos]
+    let is_real = false
+    for i in 0..tok.len() {
+        if tok[i] == '.' { is_real = true; break }
+    }
+    if is_real {
+        return .Ok(.Real(enc_ascii_str(tok)))
+    }
+    let .Some(v) = enc_parse_i64_bytes(tok) else { return .Err(.Parse { message: "invalid PDF number" }) }
+    let save = c.pos
+    let g = enc_parse_uint_token(data, mut c)
+    if g is .Some(gen) {
+        enc_skip_ws(data, mut c)
+        if enc_match_kw(data, c.pos, b"R") {
+            c.pos += 1u64
+            if v >= 0i64 && gen <= 65535u64 {
+                return .Ok(.Ref(v.to_u32(), gen.to_u16()))
+            }
+        }
+    }
+    c.pos = save
+    .Ok(.Int(v))
+}
+
+priv fn enc_parse_value(data: [u8], mut c: Cursor, depth: u64) -> Result<EncObj, PdfError> {
+    if depth > 64u64 { return .Err(.Parse { message: "PDF object nesting too deep" }) }
+    enc_skip_ws(data, mut c)
+    if c.pos >= data.len() { return .Err(.Parse { message: "unexpected end of PDF object" }) }
+    let b = data[c.pos]
+    if b == '<' {
+        if c.pos + 1u64 < data.len() && data[c.pos + 1u64] == '<' {
+            c.pos += 2u64
+            let entries: Vec<EncDictEntry> = []
+            loop {
+                enc_skip_ws(data, mut c)
+                if c.pos + 1u64 < data.len() && data[c.pos] == '>' && data[c.pos + 1u64] == '>' {
+                    c.pos += 2u64
+                    break
+                }
+                if c.pos >= data.len() { return .Err(.Parse { message: "unterminated PDF dictionary" }) }
+                if data[c.pos] != '/' { return .Err(.Parse { message: "PDF dictionary key is not a name" }) }
+                let key = enc_parse_name(data, mut c)
+                let val = enc_parse_value(data, mut c, depth + 1u64)?
+                entries.push(EncDictEntry { key, val })
+            }
+            return .Ok(.Dict(entries))
+        }
+        let bytes = enc_parse_hex_string(data, mut c)
+        return .Ok(.Str(bytes))
+    }
+    if b == '[' {
+        c.pos += 1u64
+        let items: Vec<EncObj> = []
+        loop {
+            enc_skip_ws(data, mut c)
+            if c.pos >= data.len() { return .Err(.Parse { message: "unterminated PDF array" }) }
+            if data[c.pos] == ']' { c.pos += 1u64; break }
+            let val = enc_parse_value(data, mut c, depth + 1u64)?
+            items.push(val)
+        }
+        return .Ok(.Array(items))
+    }
+    if b == '(' {
+        let bytes = enc_parse_literal_string(data, mut c)
+        return .Ok(.Str(bytes))
+    }
+    if b == '/' {
+        let name = enc_parse_name(data, mut c)
+        return .Ok(.Name(name))
+    }
+    if b == 't' {
+        if enc_match_kw(data, c.pos, b"true") { c.pos += 4u64; return .Ok(.Bool(true)) }
+        return .Err(.Parse { message: "unexpected PDF keyword" })
+    }
+    if b == 'f' {
+        if enc_match_kw(data, c.pos, b"false") { c.pos += 5u64; return .Ok(.Bool(false)) }
+        return .Err(.Parse { message: "unexpected PDF keyword" })
+    }
+    if b == 'n' {
+        if enc_match_kw(data, c.pos, b"null") { c.pos += 4u64; return .Ok(.Null) }
+        return .Err(.Parse { message: "unexpected PDF keyword" })
+    }
+    if b == '+' || b == '-' || b == '.' || (b >= '0' && b <= '9') {
+        return enc_parse_number_or_ref(data, mut c)
+    }
+    .Err(.Parse { message: "unexpected PDF token" })
+}
+
+priv fn enc_find_bytes_from(data: [u8], start: u64, needle: [u8]) -> Option<u64> {
+    if needle.len() == 0u64 { return .Some(start) }
+    if start + needle.len() > data.len() { return .None }
+    let i = start
+    while i + needle.len() <= data.len() {
+        let ok = true
+        for j in 0..needle.len() {
+            if data[i + j] != needle[j] { ok = false; break }
+        }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn enc_resolve_stream_length(data: [u8], dict: [EncDictEntry], entries: [XrefEntry], xref_ok: bool, stream_start: u64) -> u64 {
+    if enc_dict_idx(dict, b"Length") is .Some(li) {
+        match dict[li].val {
+            .Int(n) => {
+                if n >= 0i64 {
+                    let len = n.to_u64()
+                    if stream_start + len <= data.len() { return len }
+                }
+            },
+            .Ref(num, _gen) => {
+                if xref_ok && num.to_u64() < entries.len() {
+                    let e = entries[num.to_u64()]
+                    if e.kind is .InUse {
+                        let r = enc_parse_indirect_at(data, e.offset, [], false)
+                        if r is .Ok(io) {
+                            match io.obj {
+                                .Int(n) => {
+                                    if n >= 0i64 {
+                                        let len = n.to_u64()
+                                        if stream_start + len <= data.len() { return len }
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if enc_find_bytes_from(data, stream_start, b"endstream") is .Some(pos) {
+        let end = pos
+        if end > stream_start && data[end - 1u64] == '\n' {
+            end -= 1u64
+            if end > stream_start && data[end - 1u64] == '\r' { end -= 1u64 }
+        } else if end > stream_start && data[end - 1u64] == '\r' {
+            end -= 1u64
+        }
+        return end - stream_start
+    }
+    data.len() - stream_start
+}
+
+priv fn enc_parse_indirect_at(data: [u8], offset: u64, entries: [XrefEntry], xref_ok: bool) -> Result<IndirectObj, PdfError> {
+    let c = Cursor { pos: offset }
+    enc_skip_ws(data, mut c)
+    let .Some(num) = enc_parse_uint_token(data, mut c) else { return .Err(.Parse { message: "missing object number" }) }
+    let .Some(gen) = enc_parse_uint_token(data, mut c) else { return .Err(.Parse { message: "missing generation number" }) }
+    enc_skip_ws(data, mut c)
+    if !enc_match_kw(data, c.pos, b"obj") { return .Err(.Parse { message: "missing obj keyword" }) }
+    c.pos += 3u64
+    let val = enc_parse_value(data, mut c, 0u64)?
+    enc_skip_ws(data, mut c)
+    let is_dict = match val { .Dict(_) => true, _ => false }
+    if is_dict && enc_match_kw(data, c.pos, b"stream") {
+        let dict_entries = match move val { .Dict(e) => e, _ => [] }
+        c.pos += 6u64
+        if c.pos < data.len() && data[c.pos] == '\r' {
+            c.pos += 1u64
+            if c.pos < data.len() && data[c.pos] == '\n' { c.pos += 1u64 }
+        } else if c.pos < data.len() && data[c.pos] == '\n' {
+            c.pos += 1u64
+        } else {
+            enc_skip_ws(data, mut c)
+        }
+        let data_start = c.pos
+        let len = enc_resolve_stream_length(data, dict_entries, entries, xref_ok, data_start)
+        let data_end = std.num.min<u64>(data.len(), data_start + len)
+        let raw: Vec<u8> = data[data_start..data_end].to_vec()
+        c.pos = data_end
+        enc_skip_ws(data, mut c)
+        if enc_match_kw(data, c.pos, b"endstream") { c.pos += 9u64 }
+        enc_skip_ws(data, mut c)
+        if enc_match_kw(data, c.pos, b"endobj") { c.pos += 6u64 }
+        return .Ok(IndirectObj { num: num.to_u32(), gen: gen.to_u16(), obj: .Stream(EncStream { dict: dict_entries, data: raw }), end_pos: c.pos })
+    }
+    if enc_match_kw(data, c.pos, b"endobj") { c.pos += 6u64 }
+    .Ok(IndirectObj { num: num.to_u32(), gen: gen.to_u16(), obj: val, end_pos: c.pos })
+}
+
+// ---------------------------------------------------------------------------
+// Stream filter decoding (for XRef streams and object streams)
+// ---------------------------------------------------------------------------
+
+priv fn enc_parm_int(dict: [EncDictEntry], fi: u64, key: [u8]) -> Option<i64> {
+    let .Some(pi) = enc_dict_idx(dict, b"DecodeParms") else { return .None }
+    match dict[pi].val {
+        .Dict(entries) => if fi == 0u64 { enc_dict_get_int(entries, key) } else { .None },
+        .Array(items) => {
+            if fi < items.len() {
+                match items[fi] {
+                    .Dict(entries) => enc_dict_get_int(entries, key),
+                    _ => .None,
+                }
+            } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn enc_decode_ascii_hex(raw: [u8], limit: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let hi: Option<u8> = .None
+    while i < raw.len() {
+        let b = raw[i]
+        i += 1u64
+        if b == '>' { break }
+        if enc_is_ws(b) { continue }
+        let .Some(v) = hex_value(b) else { continue }
+        if hi is .Some(h) {
+            if out.len() < limit { out.push(h * 16u8 + v.to_u8()) }
+            hi = .None
+        } else {
+            hi = .Some(v.to_u8())
+        }
+    }
+    if hi is .Some(h) { if out.len() < limit { out.push(h * 16u8) } }
+    out
+}
+
+priv fn enc_paeth(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = (p - ai).abs()
+    let pb = (p - bi).abs()
+    let pc = (p - ci).abs()
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+@overflow(wrap)
+priv fn enc_apply_predictor(move data: Vec<u8>, predictor: i64, colors: i64, bpc: i64, columns: i64, limit: u64) -> Result<Vec<u8>, PdfError> {
+    if predictor <= 1i64 { return .Ok(data) }
+    if colors <= 0i64 || colors > 16i64 || columns <= 0i64 || columns > 1_000_000i64 {
+        return .Err(.Parse { message: "invalid predictor geometry" })
+    }
+    let bpp = ((colors * bpc + 7i64) / 8i64).to_u64()
+    let row_bytes = ((columns * colors * bpc + 7i64) / 8i64).to_u64()
+    if row_bytes == 0u64 || row_bytes > 16_777_216u64 {
+        return .Err(.Parse { message: "invalid predictor row width" })
+    }
+    if predictor == 2i64 {
+        if bpc != 8i64 || data.len() % row_bytes != 0u64 {
+            return .Err(.Parse { message: "unsupported TIFF predictor layout" })
+        }
+        let rows = data.len() / row_bytes
+        let out: Vec<u8> = Vec.filled(data.len(), 0u8)
+        for r in 0..rows {
+            let base = r * row_bytes
+            for c in 0..row_bytes {
+                let src = data[base + c]
+                let left: u8 = if c >= bpp { out[base + c - bpp] } else { 0u8 }
+                out[base + c] = src + left
+            }
+        }
+        return .Ok(out)
+    }
+    if predictor >= 10i64 && predictor <= 15i64 {
+        let stride = row_bytes + 1u64
+        if data.len() % stride != 0u64 {
+            return .Err(.Parse { message: "truncated PNG predictor stream" })
+        }
+        let rows = data.len() / stride
+        let out: Vec<u8> = Vec.filled(rows * row_bytes, 0u8)
+        for r in 0..rows {
+            let sb = r * stride
+            let db = r * row_bytes
+            let filter = data[sb]
+            for c in 0..row_bytes {
+                let raw = data[sb + 1u64 + c]
+                let left: u8 = if c >= bpp { out[db + c - bpp] } else { 0u8 }
+                let up: u8 = if r > 0u64 { out[db - row_bytes + c] } else { 0u8 }
+                let up_left: u8 = if r > 0u64 && c >= bpp { out[db - row_bytes + c - bpp] } else { 0u8 }
+                let val: u8 = match filter {
+                    0u8 => raw,
+                    1u8 => raw + left,
+                    2u8 => raw + up,
+                    3u8 => raw + ((left.to_u32() + up.to_u32()) / 2u32).to_u8(),
+                    4u8 => raw + enc_paeth(left, up, up_left),
+                    _ => raw,
+                }
+                out[db + c] = val
+            }
+        }
+        if out.len() > limit { return .Err(.Parse { message: "stream exceeds limit" }) }
+        return .Ok(out)
+    }
+    .Err(.Parse { message: "unsupported predictor" })
+}
+
+priv fn enc_decode_stream_filters(dict: [EncDictEntry], raw: [u8], limit: u64) -> Result<Vec<u8>, PdfError> {
+    let filters: Vec<Vec<u8>> = []
+    if enc_dict_idx(dict, b"Filter") is .Some(fi) {
+        match dict[fi].val {
+            .Name(n) => filters.push(n.clone()),
+            .Array(items) => {
+                for i in 0..items.len() {
+                    match items[i] {
+                        .Name(n) => filters.push(n.clone()),
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if filters.len() == 0u64 { return .Ok(raw.to_vec()) }
+    let cur: Vec<u8> = raw.to_vec()
+    for fi in 0..filters.len() {
+        let name = filters[fi]
+        if enc_bytes_eq(name, b"Crypt") { continue }
+        if enc_bytes_eq(name, b"FlateDecode") || enc_bytes_eq(name, b"Fl") {
+            let .Some(inflated) = inflate_stream_bytes(cur, limit) else { return .Err(.Parse { message: "FlateDecode failed" }) }
+            let pred = enc_parm_int(dict, fi, b"Predictor") ?? 1i64
+            let colors = enc_parm_int(dict, fi, b"Colors") ?? 1i64
+            let bpc = enc_parm_int(dict, fi, b"BitsPerComponent") ?? 8i64
+            let columns = enc_parm_int(dict, fi, b"Columns") ?? 1i64
+            cur = enc_apply_predictor(move inflated, pred, colors, bpc, columns, limit)?
+        } else if enc_bytes_eq(name, b"ASCIIHexDecode") || enc_bytes_eq(name, b"AHx") {
+            cur = enc_decode_ascii_hex(cur, limit)
+        } else if enc_bytes_eq(name, b"ASCII85Decode") || enc_bytes_eq(name, b"A85") {
+            cur = decode_ascii85(cur, limit)
+        } else if enc_bytes_eq(name, b"LZWDecode") || enc_bytes_eq(name, b"LZW") {
+            let early = enc_parm_int(dict, fi, b"EarlyChange") ?? 1i64
+            let dec = decode_lzw(cur, early != 0i64, limit)
+            let pred = enc_parm_int(dict, fi, b"Predictor") ?? 1i64
+            let colors = enc_parm_int(dict, fi, b"Colors") ?? 1i64
+            let bpc = enc_parm_int(dict, fi, b"BitsPerComponent") ?? 8i64
+            let columns = enc_parm_int(dict, fi, b"Columns") ?? 1i64
+            cur = enc_apply_predictor(move dec, pred, colors, bpc, columns, limit)?
+        } else if enc_bytes_eq(name, b"RunLengthDecode") || enc_bytes_eq(name, b"RL") {
+            cur = decode_run_length(cur, limit)
+        } else if enc_bytes_eq(name, b"DCTDecode") || enc_bytes_eq(name, b"DCT")
+            || enc_bytes_eq(name, b"JPXDecode") || enc_bytes_eq(name, b"CCITTFaxDecode")
+            || enc_bytes_eq(name, b"JBIG2Decode")
+        {
+        } else {
+            return .Err(.Parse { message: "unsupported stream filter" })
+        }
+    }
+    .Ok(cur)
+}
+
+// ---------------------------------------------------------------------------
+// XRef table parsing
+// ---------------------------------------------------------------------------
+
+priv fn enc_new_xref() -> XrefTable {
+    XrefTable {
+        entries: [],
+        defined: [],
+        visited: [],
+        trailer: [],
+        root: .None,
+        info: .None,
+        id: .None,
+        encrypt: .None,
+        has_encrypt: false,
+    }
+}
+
+priv fn enc_xref_ensure(mut x: XrefTable, idx: u64) {
+    if idx > 2_000_000u64 { return }
+    while x.entries.len() <= idx {
+        x.entries.push(XrefEntry { kind: .Free, offset: 0u64, gen: 0u16, objstm: 0u32, index: 0u32 })
+        x.defined.push(false)
+    }
+}
+
+priv fn enc_xref_set(mut x: XrefTable, idx: u64, e: XrefEntry, force: bool) {
+    if idx > 2_000_000u64 { return }
+    enc_xref_ensure(mut x, idx)
+    if force || !x.defined[idx] {
+        x.entries[idx] = e
+        x.defined[idx] = true
+    }
+}
+
+priv fn enc_xref_mark_visited(mut x: XrefTable, offset: u64) -> bool {
+    for i in 0..x.visited.len() {
+        if x.visited[i] == offset { return false }
+    }
+    x.visited.push(offset)
+    true
+}
+
+priv fn enc_merge_trailer_missing(mut dst: Vec<EncDictEntry>, src: [EncDictEntry]) {
+    for i in 0..src.len() {
+        if enc_dict_idx(dst, src[i].key) is .None {
+            dst.push(EncDictEntry { key: src[i].key.clone(), val: src[i].val.clone() })
+        }
+    }
+}
+
+priv fn enc_apply_trailer_fields(mut x: XrefTable, trailer: [EncDictEntry]) {
+    enc_merge_trailer_missing(mut x.trailer, trailer)
+    if x.root is .None {
+        let r = enc_dict_get_ref(trailer, b"Root")
+        if r is .Some(pair) { x.root = .Some(pair) }
+    }
+    if x.info is .None {
+        let r = enc_dict_get_ref(trailer, b"Info")
+        if r is .Some(pair) { x.info = .Some(pair) }
+    }
+    if x.id is .None {
+        if enc_dict_idx(trailer, b"ID") is .Some(i) { x.id = .Some(trailer[i].val.clone()) }
+    }
+    if x.encrypt is .None {
+        if enc_dict_idx(trailer, b"Encrypt") is .Some(i) {
+            x.encrypt = .Some(trailer[i].val.clone())
+            x.has_encrypt = true
+        }
+    }
+}
+
+priv fn enc_read_be_uint(data: [u8], pos: u64, width: u64) -> u64 {
+    let v: u64 = 0
+    let w = std.num.min<u64>(width, 8u64)
+    let i: u64 = 0
+    while i < w && pos + i < data.len() {
+        v = (v << 8u64) | data[pos + i].to_u64()
+        i += 1u64
+    }
+    v
+}
+
+priv fn enc_parse_classic_xref(data: [u8], offset: u64, mut x: XrefTable) -> Result<(), PdfError> {
+    let c = Cursor { pos: offset }
+    enc_skip_ws(data, mut c)
+    if !enc_match_kw(data, c.pos, b"xref") { return .Err(.Parse { message: "expected xref" }) }
+    c.pos += 4u64
+    loop {
+        enc_skip_ws(data, mut c)
+        if c.pos >= data.len() { return .Err(.Parse { message: "unterminated xref table" }) }
+        if enc_match_kw(data, c.pos, b"trailer") {
+            c.pos += 7u64
+            let tv = enc_parse_value(data, mut c, 0u64)?
+            match move tv {
+                .Dict(entries) => {
+                    enc_apply_trailer_fields(mut x, entries)
+                    if enc_dict_get_int(entries, b"XRefStm") is .Some(stm_off) {
+                        if stm_off >= 0i64 {
+                            let off = stm_off.to_u64()
+                            if enc_xref_mark_visited(mut x, off) {
+                                let _ = enc_parse_xref_stream_at(data, off, mut x, true)
+                            }
+                        }
+                    }
+                    if enc_dict_get_int(entries, b"Prev") is .Some(prev_off) {
+                        if prev_off >= 0i64 {
+                            let _ = enc_parse_xref_section_at(data, prev_off.to_u64(), mut x)
+                        }
+                    }
+                    return .Ok(())
+                },
+                _ => return .Err(.Parse { message: "trailer is not a dictionary" }),
+            }
+        }
+        let .Some(start) = enc_parse_uint_token(data, mut c) else { return .Err(.Parse { message: "invalid xref subsection" }) }
+        let .Some(count) = enc_parse_uint_token(data, mut c) else { return .Err(.Parse { message: "invalid xref subsection count" }) }
+        let i: u64 = 0
+        while i < count {
+            let .Some(off) = enc_parse_uint_token(data, mut c) else { return .Err(.Parse { message: "invalid xref entry offset" }) }
+            let .Some(gen) = enc_parse_uint_token(data, mut c) else { return .Err(.Parse { message: "invalid xref entry gen" }) }
+            enc_skip_ws(data, mut c)
+            if c.pos >= data.len() { return .Err(.Parse { message: "truncated xref entry" }) }
+            let kind_b = data[c.pos]
+            c.pos += 1u64
+            let idx = start + i
+            if kind_b == 'n' {
+                enc_xref_set(mut x, idx, XrefEntry { kind: .InUse, offset: off, gen: gen.to_u16(), objstm: 0u32, index: 0u32 }, false)
+            } else {
+                enc_xref_set(mut x, idx, XrefEntry { kind: .Free, offset: off, gen: gen.to_u16(), objstm: 0u32, index: 0u32 }, false)
+            }
+            i += 1u64
+        }
+    }
+}
+
+priv fn enc_parse_xref_section_at(data: [u8], offset: u64, mut x: XrefTable) -> Result<(), PdfError> {
+    if offset >= data.len() { return .Err(.Parse { message: "xref offset out of range" }) }
+    if !enc_xref_mark_visited(mut x, offset) { return .Ok(()) }
+    let c = Cursor { pos: offset }
+    enc_skip_ws(data, mut c)
+    if enc_match_kw(data, c.pos, b"xref") {
+        return enc_parse_classic_xref(data, offset, mut x)
+    }
+    enc_parse_xref_stream_at(data, offset, mut x, false)
+}
+
+priv fn enc_parse_xref_stream_at(data: [u8], offset: u64, mut x: XrefTable, merge_only_free: bool) -> Result<(), PdfError> {
+    let io = enc_parse_indirect_at(data, offset, [], false)?
+    let stream = match move io.obj {
+        .Stream(s) => s,
+        _ => return .Err(.Parse { message: "xref stream is not a stream" }),
+    }
+    let is_xref = enc_dict_get_name(stream.dict, b"Type") is .Some(t) && enc_bytes_eq(t, b"XRef")
+    if !is_xref { return .Err(.Parse { message: "object is not an XRef stream" }) }
+    let decoded = enc_decode_stream_filters(stream.dict, stream.data, 67_108_864u64)?
+    let .Some(w_idx) = enc_dict_idx(stream.dict, b"W") else { return .Err(.Parse { message: "XRef stream missing /W" }) }
+    let w_items = match stream.dict[w_idx].val {
+        .Array(items) => items.clone(),
+        _ => return .Err(.Parse { message: "XRef /W is not an array" }),
+    }
+    if w_items.len() < 3u64 { return .Err(.Parse { message: "XRef /W too short" }) }
+    let w1 = enc_obj_to_u64(w_items[0]) ?? 0u64
+    let w2 = enc_obj_to_u64(w_items[1]) ?? 0u64
+    let w3 = enc_obj_to_u64(w_items[2]) ?? 0u64
+    let row = w1 + w2 + w3
+    if row == 0u64 || row > 64u64 { return .Err(.Parse { message: "invalid XRef /W" }) }
+    let size = enc_dict_get_int(stream.dict, b"Size") ?? 0i64
+    let index_pairs: Vec<(u64, u64)> = []
+    if enc_dict_idx(stream.dict, b"Index") is .Some(ii) {
+        match stream.dict[ii].val {
+            .Array(items) => {
+                let k: u64 = 0
+                while k + 1u64 < items.len() {
+                    let a = enc_obj_to_u64(items[k]) ?? 0u64
+                    let b = enc_obj_to_u64(items[k + 1u64]) ?? 0u64
+                    index_pairs.push((a, b))
+                    k += 2u64
+                }
+            },
+            _ => {},
+        }
+    }
+    if index_pairs.len() == 0u64 && size > 0i64 {
+        index_pairs.push((0u64, size.to_u64()))
+    }
+    let pos: u64 = 0
+    for pi in 0..index_pairs.len() {
+        let start = index_pairs[pi].0
+        let count = index_pairs[pi].1
+        let j: u64 = 0
+        while j < count {
+            if pos + row > decoded.len() { break }
+            let typ = if w1 == 0u64 { 1u64 } else { enc_read_be_uint(decoded, pos, w1) }
+            let f2 = enc_read_be_uint(decoded, pos + w1, w2)
+            let f3 = enc_read_be_uint(decoded, pos + w1 + w2, w3)
+            let idx = start + j
+            if typ == 1u64 {
+                let e = XrefEntry { kind: .InUse, offset: f2, gen: (f3 & 0xFFFFu64).to_u16(), objstm: 0u32, index: 0u32 }
+                if merge_only_free {
+                    if idx < x.entries.len() && x.entries[idx].kind is .Free { enc_xref_set(mut x, idx, e, true) }
+                    else if idx >= x.entries.len() { enc_xref_set(mut x, idx, e, false) }
+                } else {
+                    enc_xref_set(mut x, idx, e, false)
+                }
+            } else if typ == 2u64 {
+                let e = XrefEntry { kind: .Compressed, offset: 0u64, gen: 0u16, objstm: f2.to_u32(), index: f3.to_u32() }
+                if merge_only_free {
+                    if idx < x.entries.len() && x.entries[idx].kind is .Free { enc_xref_set(mut x, idx, e, true) }
+                    else if idx >= x.entries.len() { enc_xref_set(mut x, idx, e, false) }
+                } else {
+                    enc_xref_set(mut x, idx, e, false)
+                }
+            } else {
+                let e = XrefEntry { kind: .Free, offset: f2, gen: (f3 & 0xFFFFu64).to_u16(), objstm: 0u32, index: 0u32 }
+                if !merge_only_free { enc_xref_set(mut x, idx, e, false) }
+            }
+            pos += row
+            j += 1u64
+        }
+    }
+    enc_apply_trailer_fields(mut x, stream.dict)
+    if enc_dict_get_int(stream.dict, b"Prev") is .Some(prev_off) {
+        if prev_off >= 0i64 {
+            let _ = enc_parse_xref_section_at(data, prev_off.to_u64(), mut x)
+        }
+    }
+    .Ok(())
+}
+
+priv fn enc_parse_version(data: [u8]) -> (u8, u8) {
+    let lim = std.num.min<u64>(data.len(), 1024u64)
+    let i: u64 = 0
+    while i + 8u64 <= lim {
+        if data[i] == '%' && data[i + 1u64] == 'P' && data[i + 2u64] == 'D'
+            && data[i + 3u64] == 'F' && data[i + 4u64] == '-'
+        {
+            let maj = data[i + 5u64] - '0'
+            let min = data[i + 7u64] - '0'
+            return (maj, min)
+        }
+        i += 1u64
+    }
+    (1u8, 7u8)
+}
+
+priv fn enc_find_startxref(data: [u8]) -> Option<u64> {
+    let needle = b"startxref"
+    if data.len() < needle.len() { return .None }
+    let i = data.len() - needle.len()
+    loop {
+        let ok = true
+        for j in 0..needle.len() {
+            if data[i + j] != needle[j] { ok = false; break }
+        }
+        if ok {
+            let c = Cursor { pos: i + needle.len() }
+            if enc_parse_uint_token(data, mut c) is .Some(off) { return .Some(off) }
+        }
+        if i == 0u64 { break }
+        i -= 1u64
+    }
+    .None
+}
+
+priv fn enc_find_obj_start_before(data: [u8], at: u64) -> Option<u64> {
+    if at < 3u64 { return .None }
+    let i = at - 3u64
+    loop {
+        if data[i] == 'o' && data[i + 1u64] == 'b' && data[i + 2u64] == 'j' {
+            let boundary = i == 0u64 || enc_is_ws(data[i - 1u64]) || enc_is_delim(data[i - 1u64])
+            if boundary {
+                let p = i
+                while p > 0u64 && enc_is_ws(data[p - 1u64]) { p -= 1u64 }
+                let gen_end = p
+                while p > 0u64 && data[p - 1u64] >= '0' && data[p - 1u64] <= '9' { p -= 1u64 }
+                let gen_start = p
+                if gen_start < gen_end {
+                    while p > 0u64 && enc_is_ws(data[p - 1u64]) { p -= 1u64 }
+                    let num_end = p
+                    while p > 0u64 && data[p - 1u64] >= '0' && data[p - 1u64] <= '9' { p -= 1u64 }
+                    let num_start = p
+                    if num_start < num_end { return .Some(num_start) }
+                }
+            }
+        }
+        if i == 0u64 { break }
+        i -= 1u64
+    }
+    .None
+}
+
+priv fn enc_scan_trailer_dicts(data: [u8], mut x: XrefTable) {
+    let needle = b"trailer"
+    let pos: u64 = 0
+    while pos + needle.len() <= data.len() {
+        if enc_find_bytes_from(data, pos, needle) is .Some(at) {
+            let c = Cursor { pos: at + needle.len() }
+            let r = enc_parse_value(data, mut c, 0u64)
+            if r is .Ok(v) {
+                match v {
+                    .Dict(entries) => enc_apply_trailer_fields(mut x, entries),
+                    _ => {},
+                }
+            }
+            pos = at + needle.len()
+        } else {
+            break
+        }
+    }
+    let type_needle = b"/Type"
+    let tp: u64 = 0
+    while tp + type_needle.len() <= data.len() {
+        if enc_find_bytes_from(data, tp, type_needle) is .Some(at) {
+            let c = Cursor { pos: at + type_needle.len() }
+            enc_skip_ws(data, mut c)
+            if c.pos < data.len() && data[c.pos] == '/' {
+                let name = enc_parse_name(data, mut c)
+                if enc_bytes_eq(name, b"XRef") {
+                    if enc_find_obj_start_before(data, at) is .Some(ostart) {
+                        let r = enc_parse_indirect_at(data, ostart, [], false)
+                        if r is .Ok(io) {
+                            match io.obj {
+                                .Stream(s) => enc_apply_trailer_fields(mut x, s.dict),
+                                _ => {},
+                            }
+                        }
+                    }
+                }
+            }
+            tp = at + type_needle.len()
+        } else {
+            break
+        }
+    }
+}
+
+priv fn enc_scan_objects(data: [u8], mut x: XrefTable) {
+    let i: u64 = 0
+    while i + 3u64 <= data.len() {
+        if data[i] == 'o' && data[i + 1u64] == 'b' && data[i + 2u64] == 'j' {
+            let boundary = i == 0u64 || enc_is_ws(data[i - 1u64]) || enc_is_delim(data[i - 1u64])
+            if boundary {
+                let p = i
+                while p > 0u64 && enc_is_ws(data[p - 1u64]) { p -= 1u64 }
+                let gen_end = p
+                while p > 0u64 && data[p - 1u64] >= '0' && data[p - 1u64] <= '9' { p -= 1u64 }
+                let gen_start = p
+                if gen_start < gen_end {
+                    while p > 0u64 && enc_is_ws(data[p - 1u64]) { p -= 1u64 }
+                    let num_end = p
+                    while p > 0u64 && data[p - 1u64] >= '0' && data[p - 1u64] <= '9' { p -= 1u64 }
+                    let num_start = p
+                    if num_start < num_end {
+                        let r = enc_parse_indirect_at(data, num_start, [], false)
+                        if r is .Ok(io) {
+                            enc_xref_set(mut x, io.num.to_u64(), XrefEntry { kind: .InUse, offset: num_start, gen: io.gen, objstm: 0u32, index: 0u32 }, false)
+                            if io.end_pos > i {
+                                i = io.end_pos
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    enc_scan_trailer_dicts(data, mut x)
+}
+
+priv fn enc_parse_pdf(data: [u8]) -> Result<EncPdf, PdfError> {
+    let (major, minor) = enc_parse_version(data)
+    let x = enc_new_xref()
+    let parsed_xref = false
+    if enc_find_startxref(data) is .Some(off) {
+        if off < data.len() {
+            let r = enc_parse_xref_section_at(data, off, mut x)
+            if r is .Ok(_) { parsed_xref = true }
+        }
+    }
+    if !parsed_xref {
+        enc_scan_objects(data, mut x)
+    }
+    let cap = std.num.max<u64>(x.entries.len(), 1u64)
+    let objs: Vec<Option<EncObj>> = Vec.with_capacity(cap)
+    let gens: Vec<u16> = Vec.with_capacity(cap)
+    let from_objstm: Vec<bool> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        objs.push(.None)
+        gens.push(0u16)
+        from_objstm.push(false)
+    }
+    {
+        let entries_view = x.entries.view_of()
+        for num in 1..entries_view.len() {
+            let e = entries_view[num]
+            if e.kind is .InUse {
+                let r = enc_parse_indirect_at(data, e.offset, entries_view, true)
+                if r is .Ok(io) {
+                    let idx = io.num.to_u64()
+                    if idx > 0u64 && idx <= 2_000_000u64 {
+                        while objs.len() <= idx {
+                            objs.push(.None)
+                            gens.push(0u16)
+                            from_objstm.push(false)
+                        }
+                        objs[idx] = .Some(io.obj)
+                        gens[idx] = io.gen
+                    }
+                }
+            }
+        }
+    }
+    .Ok(EncPdf { objs, gens, from_objstm, xref: x, version_major: major, version_minor: minor })
+}
+
+// ---------------------------------------------------------------------------
+// Encryption state, password authentication, object decryption
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+enum CryptMethod {
+    Identity
+    Rc4
+    Aes128
+    Aes256
+}
+
+struct CryptFilterEntry {
+    name: Vec<u8>
+    method: CryptMethod
+}
+
+struct EncState {
+    version: i64
+    revision: i64
+    key_len_bits: u64
+    encrypt_metadata: bool
+    file_key: Vec<u8>
+    stream_method: CryptMethod
+    string_method: CryptMethod
+    filters: Vec<CryptFilterEntry>
+    permissions: u32
+    o: Vec<u8>
+    u: Vec<u8>
+    oe: Vec<u8>
+    ue: Vec<u8>
+    perms: Vec<u8>
+    id0: Vec<u8>
+}
+
+priv fn enc_clone_entries(entries: [EncDictEntry]) -> Vec<EncDictEntry> {
+    let out: Vec<EncDictEntry> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        out.push(EncDictEntry { key: entries[i].key.clone(), val: entries[i].val.clone() })
+    }
+    out
+}
+
+priv fn enc_resolve_filter(filters: [CryptFilterEntry], name_opt: Option<Vec<u8>>) -> CryptMethod {
+    let .Some(name) = name_opt else { return .Identity }
+    if enc_bytes_eq(name, b"Identity") { return .Identity }
+    for i in 0..filters.len() {
+        if enc_bytes_eq(filters[i].name, name) { return filters[i].method }
+    }
+    .Identity
+}
+
+priv fn enc_build_state(pdf: EncPdf) -> Result<EncState, PdfError> {
+    let enc_entries: Vec<EncDictEntry> = []
+    if pdf.xref.encrypt is .Some(ev) {
+        match ev {
+            .Ref(num, _gen) => {
+                let idx = num.to_u64()
+                if idx < pdf.objs.len() {
+                    if pdf.objs[idx] is .Some(obj) {
+                        match obj {
+                            .Dict(entries) => {
+                                for i in 0..entries.len() {
+                                    enc_entries.push(EncDictEntry { key: entries[i].key.clone(), val: entries[i].val.clone() })
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            },
+            .Dict(entries) => {
+                for i in 0..entries.len() {
+                    enc_entries.push(EncDictEntry { key: entries[i].key.clone(), val: entries[i].val.clone() })
+                }
+            },
+            _ => {},
+        }
+    }
+    if enc_entries.len() == 0u64 { return .Err(.Encrypted) }
+    let filter = enc_dict_get_name(enc_entries, b"Filter")
+    if filter is .None { return .Err(.Encrypted) }
+    let .Some(fname) = filter else { return .Err(.Encrypted) }
+    if !enc_bytes_eq(fname, b"Standard") { return .Err(.Encrypted) }
+    let .Some(v) = enc_dict_get_int(enc_entries, b"V") else { return .Err(.Encrypted) }
+    let .Some(r) = enc_dict_get_int(enc_entries, b"R") else { return .Err(.Encrypted) }
+    if v == 1i64 {
+        if r != 2i64 { return .Err(.Encrypted) }
+    } else if v == 2i64 {
+        if r != 3i64 { return .Err(.Encrypted) }
+    } else if v == 4i64 {
+        if r != 4i64 { return .Err(.Encrypted) }
+    } else if v == 5i64 {
+        if r != 5i64 && r != 6i64 { return .Err(.Encrypted) }
+    } else {
+        return .Err(.Encrypted)
+    }
+    let len_opt = enc_dict_get_int(enc_entries, b"Length")
+    let key_len_bits = if len_opt is .Some(n) {
+        if n > 0i64 { n.to_u64() } else { 0u64 }
+    } else if v == 4i64 {
+        128u64
+    } else if v == 5i64 {
+        256u64
+    } else {
+        40u64
+    }
+    if v == 1i64 {
+        if key_len_bits != 40u64 { return .Err(.Encrypted) }
+    } else if v == 2i64 {
+        if key_len_bits < 40u64 || key_len_bits > 128u64 || key_len_bits % 8u64 != 0u64 { return .Err(.Encrypted) }
+    } else if v == 4i64 {
+        if key_len_bits != 128u64 { return .Err(.Encrypted) }
+    } else if v == 5i64 {
+        if key_len_bits != 256u64 { return .Err(.Encrypted) }
+    }
+    let .Some(o_raw) = enc_dict_get_str(enc_entries, b"O") else { return .Err(.Encrypted) }
+    let .Some(u_raw) = enc_dict_get_str(enc_entries, b"U") else { return .Err(.Encrypted) }
+    let o: Vec<u8> = []
+    let u: Vec<u8> = []
+    if r <= 4i64 {
+        if o_raw.len() != 32u64 || u_raw.len() != 32u64 { return .Err(.Encrypted) }
+        for i in 0..o_raw.len() { o.push(o_raw[i]) }
+        for i in 0..u_raw.len() { u.push(u_raw[i]) }
+    } else {
+        if o_raw.len() < 48u64 || u_raw.len() < 48u64 { return .Err(.Encrypted) }
+        for i in 0..48u64 { o.push(o_raw[i]) }
+        for i in 0..48u64 { u.push(u_raw[i]) }
+    }
+    let oe: Vec<u8> = []
+    let ue: Vec<u8> = []
+    let perms: Vec<u8> = []
+    if r >= 5i64 {
+        let .Some(oe_raw) = enc_dict_get_str(enc_entries, b"OE") else { return .Err(.Encrypted) }
+        let .Some(ue_raw) = enc_dict_get_str(enc_entries, b"UE") else { return .Err(.Encrypted) }
+        let .Some(perms_raw) = enc_dict_get_str(enc_entries, b"Perms") else { return .Err(.Encrypted) }
+        if oe_raw.len() != 32u64 || ue_raw.len() != 32u64 || perms_raw.len() != 16u64 { return .Err(.Encrypted) }
+        for i in 0..32u64 { oe.push(oe_raw[i]) }
+        for i in 0..32u64 { ue.push(ue_raw[i]) }
+        for i in 0..16u64 { perms.push(perms_raw[i]) }
+    }
+    let .Some(p_val) = enc_dict_get_int(enc_entries, b"P") else { return .Err(.Encrypted) }
+    let permissions = p_val.to_u32()
+    let encrypt_metadata = enc_dict_get_bool(enc_entries, b"EncryptMetadata") ?? true
+    let id0: Vec<u8> = []
+    if pdf.xref.id is .Some(idv) {
+        match idv {
+            .Array(items) => {
+                if items.len() > 0u64 {
+                    match items[0] {
+                        .Str(bytes) => {
+                            for i in 0..bytes.len() { id0.push(bytes[i]) }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if r <= 4i64 && id0.len() == 0u64 { return .Err(.Encrypted) }
+    let filters: Vec<CryptFilterEntry> = []
+    if enc_dict_idx(enc_entries, b"CF") is .Some(cfi) {
+        match enc_entries[cfi].val {
+            .Dict(cf_entries) => {
+                for i in 0..cf_entries.len() {
+                    let name = cf_entries[i].key.clone()
+                    let method = match cf_entries[i].val {
+                        .Dict(fd) => {
+                            let cfm = enc_dict_get_name(fd, b"CFM")
+                            if cfm is .Some(m) {
+                                if enc_bytes_eq(m, b"V2") { CryptMethod.Rc4 }
+                                else if enc_bytes_eq(m, b"AESV2") { CryptMethod.Aes128 }
+                                else if enc_bytes_eq(m, b"AESV3") { CryptMethod.Aes256 }
+                                else { CryptMethod.Identity }
+                            } else { CryptMethod.Identity }
+                        },
+                        _ => CryptMethod.Identity,
+                    }
+                    filters.push(CryptFilterEntry { name, method })
+                }
+            },
+            _ => {},
+        }
+    }
+    let stream_method = CryptMethod.Rc4
+    let string_method = CryptMethod.Rc4
+    if v >= 4i64 {
+        stream_method = enc_resolve_filter(filters, enc_dict_get_name(enc_entries, b"StmF"))
+        string_method = enc_resolve_filter(filters, enc_dict_get_name(enc_entries, b"StrF"))
+    }
+    .Ok(EncState {
+        version: v,
+        revision: r,
+        key_len_bits,
+        encrypt_metadata,
+        file_key: [],
+        stream_method,
+        string_method,
+        filters,
+        permissions,
+        o,
+        u,
+        oe,
+        ue,
+        perms,
+        id0,
+    })
+}
+
+priv fn enc_authenticate_user_r4(state: EncState, pw: [u8]) -> bool {
+    let .Some(fk) = compute_file_key_r4(pw, state.o, state.permissions, state.id0, state.revision, state.key_len_bits, state.encrypt_metadata) else { return false }
+    if state.revision == 2i64 {
+        let u = compute_u_r2(fk)
+        if u.len() != state.u.len() { return false }
+        for i in 0..u.len() {
+            if u[i] != state.u[i] { return false }
+        }
+        return true
+    }
+    let u = compute_u_r3_r4(fk, state.id0)
+    if state.u.len() < 16u64 || u.len() < 16u64 { return false }
+    for i in 0..16u64 {
+        if u[i] != state.u[i] { return false }
+    }
+    true
+}
+
+priv fn enc_try_password(state: EncState, password: str) -> Option<Vec<u8>> {
+    if state.revision >= 5i64 {
+        let pw = std.bytes.of_str(password)
+        return compute_file_key_r6(pw, state.o, state.u, state.oe, state.ue, state.perms, state.permissions, state.encrypt_metadata, state.revision)
+    }
+    let pw = encode_pdfdoc_password(password)
+    if compute_owner_key_r4(pw, state.revision, state.key_len_bits) is .Some(owner_key) {
+        let dec_o = decrypt_o_r4(state.o, owner_key, state.revision)
+        if enc_authenticate_user_r4(state, dec_o) {
+            let fk = compute_file_key_r4(dec_o, state.o, state.permissions, state.id0, state.revision, state.key_len_bits, state.encrypt_metadata)
+            if fk is .Some(v) { return .Some(v) }
+        }
+    }
+    if enc_authenticate_user_r4(state, pw) {
+        return compute_file_key_r4(pw, state.o, state.permissions, state.id0, state.revision, state.key_len_bits, state.encrypt_metadata)
+    }
+    .None
+}
+
+priv fn enc_object_key(state: EncState, method: CryptMethod, objnum: u32, gen: u16) -> Vec<u8> {
+    if method is .Identity { return [] }
+    if state.version >= 5i64 || method is .Aes256 {
+        return state.file_key.clone()
+    }
+    let input: Vec<u8> = Vec.with_capacity(state.file_key.len() + 9u64)
+    for i in 0..state.file_key.len() { input.push(state.file_key[i]) }
+    input.push((objnum & 0xFFu32).to_u8())
+    input.push(((objnum >> 8u32) & 0xFFu32).to_u8())
+    input.push(((objnum >> 16u32) & 0xFFu32).to_u8())
+    input.push((gen & 0xFFu16).to_u8())
+    input.push(((gen >> 8u16) & 0xFFu16).to_u8())
+    if method is .Aes128 {
+        input.push('s')
+        input.push('A')
+        input.push('l')
+        input.push('T')
+    }
+    let h = std.crypto.md5(input)
+    let n = std.num.min<u64>(state.key_len_bits / 8u64 + 5u64, 16u64)
+    vec_from_slice(h[0..n])
+}
+
+priv fn enc_decrypt_bytes(state: EncState, method: CryptMethod, objnum: u32, gen: u16, data: [u8]) -> Result<Vec<u8>, PdfError> {
+    if method is .Identity { return .Ok(data.to_vec()) }
+    let key = enc_object_key(state, method, objnum, gen)
+    if method is .Rc4 { return .Ok(rc4_apply(key, data)) }
+    let .Some(plain) = aes_pdf_decrypt(key, data) else { return .Err(.Encrypted) }
+    .Ok(plain)
+}
+
+priv fn enc_should_skip_decrypt(obj: EncObj, encrypt_metadata: bool) -> bool {
+    match obj {
+        .Stream(s) => {
+            let t = enc_dict_get_name(s.dict, b"Type")
+            if t is .Some(tn) {
+                if enc_bytes_eq(tn, b"XRef") { return true }
+                if enc_bytes_eq(tn, b"Metadata") && !encrypt_metadata { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn enc_stream_override_method(state: EncState, dict: [EncDictEntry]) -> Option<CryptMethod> {
+    let .Some(fi) = enc_dict_idx(dict, b"Filter") else { return .None }
+    let is_single_crypt = match dict[fi].val {
+        .Name(n) => enc_bytes_eq(n, b"Crypt"),
+        _ => false,
+    }
+    let is_array_crypt = false
+    let crypt_index: u64 = 0
+    match dict[fi].val {
+        .Array(items) => {
+            for i in 0..items.len() {
+                match items[i] {
+                    .Name(n) => {
+                        if enc_bytes_eq(n, b"Crypt") {
+                            crypt_index = i
+                            is_array_crypt = true
+                            break
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    if !is_single_crypt && !is_array_crypt { return .None }
+    let name_opt: Option<Vec<u8>> = .None
+    if enc_dict_idx(dict, b"DecodeParms") is .Some(pi) {
+        match dict[pi].val {
+            .Dict(entries) => {
+                name_opt = enc_dict_get_name(entries, b"Name")
+            },
+            .Array(items) => {
+                if crypt_index < items.len() {
+                    match items[crypt_index] {
+                        .Dict(entries) => name_opt = enc_dict_get_name(entries, b"Name"),
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if name_opt is .Some(n) {
+        for i in 0..state.filters.len() {
+            if enc_bytes_eq(state.filters[i].name, n) { return .Some(state.filters[i].method) }
+        }
+    }
+    .Some(.Identity)
+}
+
+priv fn enc_strip_crypt_filter(move dict: Vec<EncDictEntry>) -> Vec<EncDictEntry> {
+    let .Some(fi) = enc_dict_idx(dict, b"Filter") else { return dict }
+    let is_single_crypt = match dict[fi].val {
+        .Name(n) => enc_bytes_eq(n, b"Crypt"),
+        _ => false,
+    }
+    let is_array_crypt = false
+    let crypt_index: u64 = 0
+    match dict[fi].val {
+        .Array(items) => {
+            for i in 0..items.len() {
+                match items[i] {
+                    .Name(n) => {
+                        if enc_bytes_eq(n, b"Crypt") {
+                            crypt_index = i
+                            is_array_crypt = true
+                            break
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    if !is_single_crypt && !is_array_crypt { return dict }
+    let out: Vec<EncDictEntry> = []
+    for i in 0..dict.len() {
+        let e = std.mem.replace(mut dict[i], EncDictEntry { key: [], val: .Null })
+        let key = e.key
+        let val = e.val
+        if enc_bytes_eq(key, b"Filter") {
+            if is_single_crypt {
+                continue
+            }
+            let new_items: Vec<EncObj> = []
+            match move val {
+                .Array(items) => {
+                    for k in 0..items.len() {
+                        if k == crypt_index { continue }
+                        let it = std.mem.replace(mut items[k], .Null)
+                        new_items.push(it)
+                    }
+                },
+                _ => {},
+            }
+            if new_items.len() == 1u64 {
+                let only = std.mem.replace(mut new_items[0], .Null)
+                out.push(EncDictEntry { key, val: only })
+            } else if new_items.len() > 1u64 {
+                out.push(EncDictEntry { key, val: .Array(new_items) })
+            }
+        } else if enc_bytes_eq(key, b"DecodeParms") {
+            if is_single_crypt {
+                continue
+            }
+            let new_items: Vec<EncObj> = []
+            match move val {
+                .Array(items) => {
+                    for k in 0..items.len() {
+                        if k == crypt_index { continue }
+                        let it = std.mem.replace(mut items[k], .Null)
+                        new_items.push(it)
+                    }
+                },
+                .Dict(_) => {
+                    continue
+                },
+                _ => {},
+            }
+            if new_items.len() == 1u64 {
+                let only = std.mem.replace(mut new_items[0], .Null)
+                out.push(EncDictEntry { key, val: only })
+            } else if new_items.len() > 1u64 {
+                out.push(EncDictEntry { key, val: .Array(new_items) })
+            }
+        } else {
+            out.push(EncDictEntry { key, val })
+        }
+    }
+    out
+}
+
+priv fn enc_decrypt_obj(state: EncState, objnum: u32, gen: u16, move obj: EncObj) -> Result<EncObj, PdfError> {
+    match move obj {
+        .Str(bytes) => {
+            let plain = enc_decrypt_bytes(state, state.string_method, objnum, gen, bytes)?
+            .Ok(.Str(plain))
+        },
+        .Array(items) => {
+            for i in 0..items.len() {
+                let v = std.mem.replace(mut items[i], .Null)
+                let nv = enc_decrypt_obj(state, objnum, gen, move v)?
+                items[i] = nv
+            }
+            .Ok(.Array(items))
+        },
+        .Dict(entries) => {
+            for i in 0..entries.len() {
+                let v = std.mem.replace(mut entries[i].val, .Null)
+                let nv = enc_decrypt_obj(state, objnum, gen, move v)?
+                entries[i].val = nv
+            }
+            .Ok(.Dict(entries))
+        },
+        .Stream(stream) => {
+            let EncStream { dict, data } = stream
+            let t = enc_dict_get_name(dict, b"Type")
+            let is_xref = t is .Some(tn) && enc_bytes_eq(tn, b"XRef")
+            if is_xref { return .Ok(.Stream(EncStream { dict, data })) }
+            let is_meta = t is .Some(tn) && enc_bytes_eq(tn, b"Metadata")
+            if is_meta && !state.encrypt_metadata { return .Ok(.Stream(EncStream { dict, data })) }
+            let override_opt = enc_stream_override_method(state, dict)
+            let method = if override_opt is .Some(m) { m } else { state.stream_method }
+            let plain = enc_decrypt_bytes(state, method, objnum, gen, data)?
+            let cleaned = enc_strip_crypt_filter(move dict)
+            .Ok(.Stream(EncStream { dict: cleaned, data: plain }))
+        },
+        other => .Ok(other),
+    }
+}
+
+priv fn enc_expand_objstm(mut pdf: EncPdf, objnum: u32) -> Result<(), PdfError> {
+    let idx = objnum.to_u64()
+    if idx >= pdf.objs.len() { return .Ok(()) }
+    let slot = std.mem.replace(mut pdf.objs[idx], .None)
+    let .Some(obj) = slot else { return .Ok(()) }
+    let stream_opt: Option<EncStream> = match move obj {
+        .Stream(s) => .Some(s),
+        other => {
+            pdf.objs[idx] = .Some(other)
+            .None
+        },
+    }
+    let .Some(stream) = stream_opt else { return .Ok(()) }
+    let is_objstm = enc_dict_get_name(stream.dict, b"Type") is .Some(t) && enc_bytes_eq(t, b"ObjStm")
+    if !is_objstm {
+        pdf.objs[idx] = .Some(.Stream(stream))
+        return .Ok(())
+    }
+    let decoded = enc_decode_stream_filters(stream.dict, stream.data, 67_108_864u64)?
+    let .Some(n_objs) = enc_dict_get_int(stream.dict, b"N") else { return .Ok(()) }
+    let .Some(first) = enc_dict_get_int(stream.dict, b"First") else { return .Ok(()) }
+    if n_objs <= 0i64 || first < 0i64 { return .Ok(()) }
+    let n = n_objs.to_u64()
+    let first_u = first.to_u64()
+    if first_u > decoded.len() { return .Ok(()) }
+    let pairs: Vec<(u32, u64)> = []
+    let c = Cursor { pos: 0u64 }
+    let k: u64 = 0
+    while k < n {
+        let .Some(onum) = enc_parse_uint_token(decoded, mut c) else { break }
+        let .Some(rel) = enc_parse_uint_token(decoded, mut c) else { break }
+        pairs.push((onum.to_u32(), rel))
+        k += 1u64
+    }
+    for pi in 0..pairs.len() {
+        let onum = pairs[pi].0
+        let rel = pairs[pi].1
+        let start = first_u + rel
+        if start > decoded.len() { continue }
+        let end = if pi + 1u64 < pairs.len() {
+            let next_start = first_u + pairs[pi + 1u64].1
+            if next_start > start && next_start <= decoded.len() { next_start } else { decoded.len() }
+        } else { decoded.len() }
+        let vc = Cursor { pos: 0u64 }
+        let r = enc_parse_value(decoded[start..end], mut vc, 0u64)
+        if r is .Ok(val) {
+            let oidx = onum.to_u64()
+            if oidx > 0u64 && oidx <= 2_000_000u64 {
+                while pdf.objs.len() <= oidx {
+                    pdf.objs.push(.None)
+                    pdf.gens.push(0u16)
+                    pdf.from_objstm.push(false)
+                }
+                pdf.objs[oidx] = .Some(val)
+                pdf.gens[oidx] = 0u16
+                pdf.from_objstm[oidx] = true
+            }
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Serialization and PDF rewrite
+// ---------------------------------------------------------------------------
+
+priv fn enc_push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    let hi = b >> 4u8
+    let lo = b & 0x0Fu8
+    out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+    out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+}
+
+priv fn enc_push_fixed(mut out: std.bytes.Bytes, v: u64, width: u64) {
+    let digits: Vec<u8> = []
+    let x = v
+    if x == 0u64 {
+        digits.push(48u8)
+    } else {
+        while x > 0u64 {
+            digits.push(48u8 + (x % 10u64).to_u8())
+            x = x / 10u64
+        }
+    }
+    let pad = if digits.len() < width { width - digits.len() } else { 0u64 }
+    for _ in 0..pad { out.push_byte(48u8) }
+    let k = digits.len()
+    while k > 0u64 {
+        k -= 1u64
+        out.push_byte(digits[k])
+    }
+}
+
+priv fn enc_serialize_name(bytes: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte('/')
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let regular = b >= 0x21u8 && b <= 0x7Eu8 && !enc_is_delim(b) && b != '#'
+        if regular {
+            out.push_byte(b)
+        } else {
+            out.push_byte('#')
+            enc_push_hex_byte(mut out, b)
+        }
+    }
+}
+
+priv fn enc_serialize_obj(obj: EncObj, mut out: std.bytes.Bytes) {
+    match obj {
+        .Null => out.push_str("null"),
+        .Bool(v) => out.push_str(if v { "true" } else { "false" }),
+        .Int(v) => out.push_i64(v),
+        .Real(s) => out.push_str(s),
+        .Str(bytes) => {
+            out.push_byte('<')
+            for i in 0..bytes.len() { enc_push_hex_byte(mut out, bytes[i]) }
+            out.push_byte('>')
+        },
+        .Name(n) => enc_serialize_name(n, mut out),
+        .Array(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0u64 { out.push_byte(' ') }
+                enc_serialize_obj(items[i], mut out)
+            }
+            out.push_byte(']')
+        },
+        .Dict(entries) => enc_serialize_dict(entries, mut out),
+        .Ref(num, gen) => {
+            out.push_u64(num.to_u64())
+            out.push_byte(' ')
+            out.push_u64(gen.to_u64())
+            out.push_str(" R")
+        },
+        .Stream(stream) => {
+            out.push_str("<<")
+            for i in 0..stream.dict.len() {
+                if enc_bytes_eq(stream.dict[i].key, b"Length") { continue }
+                out.push_byte(' ')
+                enc_serialize_name(stream.dict[i].key, mut out)
+                out.push_byte(' ')
+                enc_serialize_obj(stream.dict[i].val, mut out)
+            }
+            out.push_str(" /Length ")
+            out.push_u64(stream.data.len())
+            out.push_str(" >>\nstream\n")
+            out.push_bytes(stream.data)
+            out.push_str("\nendstream")
+        },
+    }
+}
+
+priv fn enc_serialize_dict(entries: [EncDictEntry], mut out: std.bytes.Bytes) {
+    out.push_str("<<")
+    for i in 0..entries.len() {
+        out.push_byte(' ')
+        enc_serialize_name(entries[i].key, mut out)
+        out.push_byte(' ')
+        enc_serialize_obj(entries[i].val, mut out)
+    }
+    out.push_str(" >>")
+}
+
+priv fn enc_encrypt_obj_num(xref: XrefTable) -> Option<u32> {
+    if xref.encrypt is .Some(ev) {
+        match ev {
+            .Ref(num, _gen) => return .Some(num),
+            _ => {},
+        }
+    }
+    .None
+}
+
+priv fn enc_is_skipped_obj(obj: EncObj) -> bool {
+    match obj {
+        .Stream(s) => {
+            let t = enc_dict_get_name(s.dict, b"Type")
+            if t is .Some(tn) {
+                if enc_bytes_eq(tn, b"XRef") { return true }
+                if enc_bytes_eq(tn, b"ObjStm") { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn enc_serialize_pdf(mut pdf: EncPdf) -> Result<Vec<u8>, PdfError> {
+    let encrypt_obj_num = enc_encrypt_obj_num(pdf.xref)
+    let max_obj: u64 = 0
+    for num in 1..pdf.objs.len() {
+        if pdf.objs[num] is .Some(obj) {
+            let skip = enc_is_skipped_obj(obj)
+            let is_enc = encrypt_obj_num is .Some(en) && en.to_u64() == num
+            if !skip && !is_enc && num > max_obj { max_obj = num }
+        }
+    }
+    if pdf.xref.root is .Some(r) {
+        if r.0.to_u64() > max_obj { max_obj = r.0.to_u64() }
+    }
+    if pdf.xref.info is .Some(r) {
+        if r.0.to_u64() > max_obj { max_obj = r.0.to_u64() }
+    }
+    let size = max_obj + 1u64
+    let out = std.bytes.Bytes.with_capacity(65536u64)
+    out.push_str("%PDF-")
+    out.push_u64(pdf.version_major.to_u64())
+    out.push_str(".")
+    out.push_u64(pdf.version_minor.to_u64())
+    out.push_str("\n")
+    out.push_byte(0xE2u8)
+    out.push_byte(0xE3u8)
+    out.push_byte(0xCFu8)
+    out.push_byte(0xD3u8)
+    out.push_str("\n")
+    let offsets: Vec<u64> = Vec.filled(size, 0u64)
+    let gens_out: Vec<u16> = Vec.filled(size, 0u16)
+    let emitted: Vec<bool> = Vec.filled(size, false)
+    for num in 1..size {
+        if num < pdf.objs.len() {
+            if pdf.objs[num] is .Some(_) {
+                let slot = std.mem.replace(mut pdf.objs[num], .None)
+                let .Some(obj) = slot else { continue }
+                let skip = enc_is_skipped_obj(obj)
+                let is_enc = encrypt_obj_num is .Some(en) && en.to_u64() == num
+                if skip || is_enc { continue }
+                offsets[num] = out.len()
+                gens_out[num] = pdf.gens[num]
+                emitted[num] = true
+                out.push_u64(num)
+                out.push_byte(' ')
+                out.push_u64(pdf.gens[num].to_u64())
+                out.push_str(" obj\n")
+                enc_serialize_obj(obj, mut out)
+                out.push_str("\nendobj\n")
+            }
+        }
+    }
+    let xref_offset = out.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(size)
+    out.push_str("\n0000000000 65535 f \n")
+    for num in 1..size {
+        if emitted[num] {
+            enc_push_fixed(mut out, offsets[num], 10u64)
+            out.push_byte(' ')
+            enc_push_fixed(mut out, gens_out[num].to_u64(), 5u64)
+            out.push_str(" n \n")
+        } else {
+            out.push_str("0000000000 65535 f \n")
+        }
+    }
+    let trailer_entries: Vec<EncDictEntry> = []
+    trailer_entries.push(EncDictEntry { key: vec_from_slice(b"Size"), val: .Int(size.to_i64()) })
+    for i in 0..pdf.xref.trailer.len() {
+        let k = pdf.xref.trailer[i].key
+        if enc_bytes_eq(k, b"Root") || enc_bytes_eq(k, b"Info") || enc_bytes_eq(k, b"ID") {
+            trailer_entries.push(EncDictEntry { key: k.clone(), val: pdf.xref.trailer[i].val.clone() })
+        }
+    }
+    if enc_dict_idx(trailer_entries, b"Root") is .None {
+        if pdf.xref.root is .Some(r) {
+            trailer_entries.push(EncDictEntry { key: vec_from_slice(b"Root"), val: .Ref(r.0, r.1) })
+        } else {
+            return .Err(.InvalidStructure)
+        }
+    }
+    if enc_dict_idx(trailer_entries, b"Info") is .None {
+        if pdf.xref.info is .Some(r) {
+            trailer_entries.push(EncDictEntry { key: vec_from_slice(b"Info"), val: .Ref(r.0, r.1) })
+        }
+    }
+    if enc_dict_idx(trailer_entries, b"ID") is .None {
+        if pdf.xref.id is .Some(idv) {
+            trailer_entries.push(EncDictEntry { key: vec_from_slice(b"ID"), val: idv.clone() })
+        }
+    }
+    out.push_str("trailer\n")
+    enc_serialize_dict(trailer_entries, mut out)
+    out.push_str("\nstartxref\n")
+    out.push_u64(xref_offset)
+    out.push_str("\n%%EOF\n")
+    .Ok(out.into_vec())
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Parse the trailer or XRef stream dictionary for an `/Encrypt` entry.
+pub fn has_encrypt_trailer(data: [u8]) -> bool {
+    let x = enc_new_xref()
+    let ok = false
+    if enc_find_startxref(data) is .Some(off) {
+        if off < data.len() {
+            let r = enc_parse_xref_section_at(data, off, mut x)
+            if r is .Ok(_) { ok = true }
+        }
+    }
+    if ok { return x.has_encrypt }
+    let y = enc_new_xref()
+    enc_scan_trailer_dicts(data, mut y)
+    y.has_encrypt
+}
+
+/// Decrypt a PDF using the standard security handler and return a rewritten
+/// plain PDF with a classic xref table and no `/Encrypt` entry.
+pub fn decrypt_pdf_bytes(data: [u8], password: Option<str>) -> Result<Vec<u8>, PdfError> {
+    let pdf = enc_parse_pdf(data)?
+    if !pdf.xref.has_encrypt { return .Ok(data.to_vec()) }
+    let state = enc_build_state(pdf)?
+    let pw0: str = password ?? ""
+    let fk_opt = enc_try_password(state, pw0)
+    let fk = if fk_opt is .Some(k) {
+        k
+    } else if pw0.len() > 0u64 {
+        let retry = enc_try_password(state, "")
+        if retry is .Some(k2) { k2 } else { return .Err(.Encrypted) }
+    } else {
+        return .Err(.Encrypted)
+    }
+    state.file_key = fk
+    let encrypt_obj_num = enc_encrypt_obj_num(pdf.xref)
+    let n_objs = pdf.objs.len()
+    for num in 1..n_objs {
+        if pdf.objs[num] is .Some(_) {
+            if encrypt_obj_num is .Some(en) && en.to_u64() == num { continue }
+            let slot = std.mem.replace(mut pdf.objs[num], .None)
+            let .Some(obj) = slot else { continue }
+            if enc_should_skip_decrypt(obj, state.encrypt_metadata) {
+                pdf.objs[num] = .Some(obj)
+                continue
+            }
+            let dec = enc_decrypt_obj(state, num.to_u32(), pdf.gens[num], obj)?
+            pdf.objs[num] = .Some(dec)
+        }
+    }
+    let initial_len = pdf.objs.len()
+    for num in 1..initial_len {
+        if pdf.objs[num] is .Some(_) {
+            let is_objstm = match pdf.objs[num] {
+                .Some(.Stream(s)) => enc_dict_get_name(s.dict, b"Type") is .Some(t) && enc_bytes_eq(t, b"ObjStm"),
+                _ => false,
+            }
+            if is_objstm {
+                enc_expand_objstm(mut pdf, num.to_u32())?
+            }
+        }
+    }
+    enc_serialize_pdf(mut pdf)
+}
