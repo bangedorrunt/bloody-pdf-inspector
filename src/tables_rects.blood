@@ -618,7 +618,7 @@ pub fn detect_tables_from_rects(items: [TextItem], rects: [PdfRect], page: u32) 
                         if t is .None { t = detect_row_stripe_table_from_cell_rects(items_owned, candidate, page) }
                         if t is .Some(table) && table.rows.len() >= COMPETING_TABLE_MIN_ROWS {
                             let area = table.rows.len() * table.columns.len()
-                            if best is .None || area > best_area { best = .Some(table); best_area = area }
+                            if best is .None || area >= best_area { best = .Some(table); best_area = area }
                         }
                     }
                     normalized_table = best
@@ -824,12 +824,12 @@ pub fn extract_hint_region(group_rects: [(f32, f32, f32, f32)]) -> Option<RectHi
 }
 
 priv fn tables_has_prose_word(text: str, words: [str]) -> bool {
-    let lower = text.lower()
     let word = ""
-    for c in lower.chars() {
-        let is_alpha = c >= 97u32 && c <= 122u32
-        if is_alpha || c == 39u32 {
-            word.push_char(c)
+    for c in text.chars() {
+        let lower = if c >= 65u32 && c <= 90u32 { std.text.lower_char(c) } else { c }
+        let is_alpha = lower >= 97u32 && lower <= 122u32
+        if is_alpha || lower == 39u32 {
+            word.push_char(lower)
         } else {
             if word.len() > 0 {
                 for w in words { if word == w { return true } }
@@ -848,7 +848,8 @@ priv fn tables_list_marker(t: str) -> bool {
     let body = if s.starts_with("(") { s[1..].clone() } else { s.clone() }
     let marker_len: u64 = 0
     for c in body.chars() {
-        if std.text.is_alphanumeric(c) { marker_len += 1 } else { break }
+        let ascii_alnum = (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
+        if ascii_alnum { marker_len += 1 } else { break }
     }
     if marker_len < 1 || marker_len > 3 { return false }
     let idx: u64 = 0
@@ -1320,7 +1321,7 @@ pub fn is_repeated_cell_grid(group_rects: [(f32, f32, f32, f32)]) -> bool {
     }
     if row_schemas.len() < min_grid_rows { return false }
     let reference: Vec<f32> = []
-    for schema in row_schemas { if schema.len() > reference.len() { reference = schema.clone() } }
+    for schema in row_schemas { if schema.len() >= reference.len() { reference = schema.clone() } }
     let matched_schemas: u64 = 0
     for schema in row_schemas {
         let comparable_edges = if reference.len() < schema.len() { reference.len() } else { schema.len() }
@@ -1869,7 +1870,7 @@ pub fn collapse_multiline_description_rows(cells: Vec<Vec<str>>, row_edges: Vec<
     let description_width: f32 = -1.0
     for c in 0..num_cols {
         let w = col_edges[c + 1] - col_edges[c]
-        if w > description_width { description_width = w; description_col = c }
+        if w >= description_width { description_width = w; description_col = c }
     }
     if description_col == 0 || description_width < table_width * 0.35 { return (cells.clone(), row_edges.clone(), 0) }
     let labeled_rows: u64 = 0
