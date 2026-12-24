@@ -520,7 +520,8 @@ pub fn load_pdf_mem(buffer: [u8]) -> Result<PdfDoc, PdfError> {
 pub fn load_pdf_mem_with_password(buffer: [u8], password: Option<str>) -> Result<PdfDoc, PdfError> {
     validate_pdf_bytes(buffer)?
     let off = pdf_header_offset(buffer) ?? 0
-    let data: Vec<u8> = if off > 0 { buffer[off..].to_vec() } else { buffer.to_vec() }
+    let raw: Vec<u8> = if off > 0 { buffer[off..].to_vec() } else { buffer.to_vec() }
+    let data = fix_bare_struct_names(raw)
     if has_encrypt_marker(data) {
         let decrypted = decrypt_pdf_bytes(data, password)
         match decrypted {
@@ -531,28 +532,59 @@ pub fn load_pdf_mem_with_password(buffer: [u8], password: Option<str>) -> Result
     load_pdf_data(move data)
 }
 
-pub fn load_pdf_data(move data: Vec<u8>) -> Result<PdfDoc, PdfError> {
-    let parsed: Result<pdf.Doc, PdfError> = try { .Ok(pdf.parse_doc(data)?) } catch { e => .Err(map_pdf_error(e)) }
+priv fn parse_doc_bytes(move data: Vec<u8>) -> Result<PdfDoc, PdfError> {
+    let parsed: Result<pdf.Doc, PdfError> = try { .Ok(pdf.parse_doc(data.clone())?) } catch { e => .Err(map_pdf_error(e)) }
     let doc: pdf.Doc = match parsed {
         .Ok(d) => d,
-        .Err(e) => {
-            if e is .InvalidStructure {
-                let .Some(repaired) = repair_xref(data) else { return .Err(e) }
-                let d2 = pdf.parse_doc(repaired) catch { e2 => return .Err(map_pdf_error(e2)) }
-                let tmp = PdfDoc { data: repaired.clone(), doc: d2, pages: [], page_count: 0 }
-                let pages2 = collect_pages_lenient(mut tmp)
-                let d2 = tmp.doc
-                let pc = pages2.len().to_u32()
-                return .Ok(PdfDoc { data: repaired, doc: d2, pages: pages2, page_count: pc })
-            }
-            return .Err(e)
-        },
+        .Err(e) => return .Err(e),
     }
     let tmp = PdfDoc { data: data.clone(), doc, pages: [], page_count: 0 }
     let pages = collect_pages_lenient(mut tmp)
     let doc = tmp.doc
+    if pages.len() == 0 {
+        return .Err(.Parse { message: "document has no readable pages" })
+    }
     let pc = pages.len().to_u32()
     .Ok(PdfDoc { data, doc, pages, page_count: pc })
+}
+
+priv fn finish_loaded_doc(move doc: PdfDoc) -> Result<PdfDoc, PdfError> {
+    let out = doc
+    let view = document_view_from_pdf(mut out)
+    if saturate_overlong_bbox_numerals(out.data, view) is .Some((rewritten, _count)) {
+        if parse_doc_bytes(rewritten) is .Ok(d2) {
+            if d2.doc.xref_count > out.doc.xref_count { out = d2 }
+        }
+    }
+    let _rec = recover_referenced_bboxes_in_object_streams(mut out)
+    if widen_degenerate_form_bboxes_bytes(out.data) is .Some((widened, _n)) {
+        if parse_doc_bytes(widened) is .Ok(d3) { out = d3 }
+    }
+    .Ok(out)
+}
+
+pub fn load_pdf_data(move data: Vec<u8>) -> Result<PdfDoc, PdfError> {
+    let fixed = fix_bare_struct_names(data)
+    let buf = fixed
+    match parse_doc_bytes(buf.clone()) {
+        .Ok(doc) => return finish_loaded_doc(move doc),
+        .Err(e) => {
+            if e is .Encrypted { return .Err(e) }
+            if repair_xref(buf) is .Some(repaired) {
+                if parse_doc_bytes(repaired) is .Ok(doc) {
+                    return finish_loaded_doc(move doc)
+                }
+            }
+            let candidates = repair_pdf_container_candidates(buf)
+            for i in 0..candidates.len() {
+                match parse_doc_bytes(candidates[i].clone()) {
+                    .Ok(doc) => return finish_loaded_doc(move doc),
+                    .Err(e2) => { if e2 is .Encrypted { return .Err(e2) } },
+                }
+            }
+            .Err(e)
+        },
+    }
 }
 
 // ---------------------------------------------------------------------------
