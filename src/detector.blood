@@ -476,53 +476,6 @@ priv fn scan_content_ops(
     }
 }
 
-priv fn cid_values_look_like_unicode(mut d: PdfDoc, cid_id: pdf.ObjId) -> bool {
-    let .Some(w) = dict_get_array(mut d, cid_id, "W") else { return false }
-    let seen: Vec<u16> = []
-    let i: u64 = 0
-    while i < w.len() && seen.len() < 65536u64 {
-        if obj_int(mut d, w[i]) is .Some(cid) {
-            let start = cid.to_u16()
-            if i + 1 < w.len() {
-                if obj_array_items(mut d, w[i + 1]) is .Some(widths) {
-                    for j in 0..widths.len() {
-                        if seen.len() >= 65536u64 { break }
-                        let c = start.wrapping_add(j.to_u16())
-                        let dup = false
-                        for k in 0..seen.len() { if seen[k] == c { dup = true; break } }
-                        if !dup { seen.push(c) }
-                    }
-                    i += 2
-                } else if i + 2 < w.len() {
-                    if obj_int(mut d, w[i + 1]) is .Some(cid_end) {
-                        let end = cid_end.to_u16()
-                        if end >= start {
-                            let c = start
-                            while c <= end && seen.len() < 65536u64 {
-                                let dup = false
-                                for k in 0..seen.len() { if seen[k] == c { dup = true; break } }
-                                if !dup { seen.push(c) }
-                                if c == 65535u16 { break }
-                                c += 1
-                            }
-                        }
-                    }
-                    i += 3
-                } else { i += 1 }
-            } else {
-                let dup = false
-                for k in 0..seen.len() { if seen[k] == start { dup = true; break } }
-                if !dup { seen.push(start) }
-                i += 1
-            }
-        } else { i += 1 }
-    }
-    if seen.len() == 0 { return false }
-    seen.sort()
-    let median = seen[seen.len() / 2]
-    median >= 0x41u16
-}
-
 priv fn font_program_has_cmap(program: [u8]) -> bool {
     let subs = ttf_cmap_subtables(program)
     for i in 0..subs.len() {

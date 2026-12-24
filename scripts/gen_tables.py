@@ -70,14 +70,12 @@ def main():
             emit_pairs(out, name, pairs, ("u8", "u32"))
     for name in ["SYMBOL_ENCODING", "ZAPFDINGBATS_ENCODING"]:
         emit_pairs(out, name, parse_encoding_table(base14, name), ("u8", "u32"))
-    # Glyph names: ASCII names with code point < 0x3000 (plus math alphanumerics).
+    # Full Adobe Glyph List table from the reference, including its four
+    # local overrides (C21, C25, C19, C24). Sorted by glyph name for binary
+    # search in glyph_resolve.blood.
     entries = []
     for name, ch in re.findall(r'm\.insert\("([^"]+)", \'((?:\\.|[^\'])*)\'\);', glyphs):
-        if not name.isascii():
-            continue
-        cp = parse_rust_char(ch)
-        if cp < 0x3000 or (0x1D400 <= cp <= 0x1D7FF):
-            entries.append((name, cp))
+        entries.append((name, parse_rust_char(ch)))
     entries.sort()
     out.append(f"pub const GLYPH_NAMES: [(str, u32); {len(entries)}] = [")
     line = "    "
@@ -91,6 +89,10 @@ def main():
         out.append(line.rstrip())
     out.append("]")
     out.append("")
+    expected_path = os.path.join(ROOT, "fixtures", "glyph_names_expected.tsv")
+    with open(expected_path, "w") as f:
+        for name, cp in entries:
+            f.write(f"{name}\t{cp}\n")
     # Base-14 widths for ASCII + Latin-1 (32..=255) for the 12 text fonts.
     fonts = ["COURIER", "COURIER_BOLD", "COURIER_OBLIQUE", "COURIER_BOLDOBLIQUE",
              "HELVETICA", "HELVETICA_BOLD", "HELVETICA_OBLIQUE", "HELVETICA_BOLDOBLIQUE",

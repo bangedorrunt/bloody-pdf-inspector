@@ -603,3 +603,92 @@ pub fn ttf_blank_glyph_codes(program: [u8]) -> Set<u8> {
     }
     blank
 }
+
+// ---------------------------------------------------------------------------
+// Font metadata tables: OS/2, post, head, and bare CFF Name INDEX
+// ---------------------------------------------------------------------------
+
+/// `OS/2` table `(offset, length)` for one face.
+pub fn ttf_face_os2_table(program: [u8], face_offset: u64) -> Option<(u64, u64)> {
+    ttf_face_table(program, face_offset, "OS/2")
+}
+
+/// Whether the face has a parseable `OS/2` table (long enough for the
+/// version 0 layout that ttf-parser accepts).
+pub fn ttf_face_has_os2(program: [u8], face_offset: u64) -> bool {
+    let .Some((_off, len)) = ttf_face_os2_table(program, face_offset) else { return false }
+    len >= 78u64
+}
+
+/// `OS/2.version` for one face.
+pub fn ttf_face_os2_version(program: [u8], face_offset: u64) -> Option<u16> {
+    let .Some((off, len)) = ttf_face_os2_table(program, face_offset) else { return .None }
+    if len < 2u64 { return .None }
+    read_u16(program, off)
+}
+
+/// `OS/2.usWeightClass` for one face.
+pub fn ttf_face_os2_weight(program: [u8], face_offset: u64) -> Option<u16> {
+    let .Some((off, len)) = ttf_face_os2_table(program, face_offset) else { return .None }
+    if len < 6u64 { return .None }
+    read_u16(program, off + 4u64)
+}
+
+/// `OS/2.fsSelection` for one face.
+pub fn ttf_face_os2_fs_selection(program: [u8], face_offset: u64) -> Option<u16> {
+    let .Some((off, len)) = ttf_face_os2_table(program, face_offset) else { return .None }
+    if len < 64u64 { return .None }
+    read_u16(program, off + 62u64)
+}
+
+/// `post.italicAngle` in degrees for one face.
+pub fn ttf_face_post_italic_angle(program: [u8], face_offset: u64) -> Option<f32> {
+    let .Some((off, len)) = ttf_face_table(program, face_offset, "post") else { return .None }
+    if len < 8u64 { return .None }
+    let .Some(raw) = read_u32(program, off + 4u64) else { return .None }
+    let signed: i32 = raw.to_i32()
+    .Some(signed.to_f32() / 65536.0)
+}
+
+/// `post.isFixedPitch` for one face: `Some(true)` only when the table says
+/// the face is monospaced.
+pub fn ttf_face_post_is_fixed_pitch(program: [u8], face_offset: u64) -> Option<bool> {
+    let .Some((off, len)) = ttf_face_table(program, face_offset, "post") else { return .None }
+    if len < 16u64 { return .None }
+    let .Some(v) = read_u32(program, off + 12u64) else { return .None }
+    if v != 0u32 { .Some(true) } else { .None }
+}
+
+/// `head.macStyle` for one face.
+pub fn ttf_face_head_mac_style(program: [u8], face_offset: u64) -> Option<u16> {
+    let .Some((off, len)) = ttf_face_table(program, face_offset, "head") else { return .None }
+    if len < 46u64 { return .None }
+    read_u16(program, off + 44u64)
+}
+
+priv fn cff_read_offset(data: [u8], hdr_size: u64, off_size: u64, idx: u64) -> Option<u64> {
+    let at = hdr_size + 3u64 + idx * off_size
+    if at > data.len() || off_size > data.len() - at { return .None }
+    let v: u64 = 0
+    for k in 0..off_size { v = (v << 8) | data[at + k].to_u64() }
+    .Some(v)
+}
+
+/// First PostScript name from a bare CFF font's Name INDEX (CFF spec §7).
+pub fn ttf_cff_font_name(data: [u8]) -> Option<str> {
+    if data.len() < 4u64 || data[0] != 1u8 { return .None }
+    let hdr_size = data[2].to_u64()
+    let .Some(count) = read_u16(data, hdr_size) else { return .None }
+    if count == 0u16 { return .None }
+    let .Some(off_size_b) = read_u8(data, hdr_size + 2u64) else { return .None }
+    let off_size = off_size_b.to_u64()
+    if off_size < 1u64 || off_size > 4u64 { return .None }
+    let .Some(start) = cff_read_offset(data, hdr_size, off_size, 0u64) else { return .None }
+    let .Some(end) = cff_read_offset(data, hdr_size, off_size, 1u64) else { return .None }
+    if start == 0u64 || end < start { return .None }
+    let objects_base = hdr_size + 3u64 + (count.to_u64() + 1u64) * off_size - 1u64
+    let name_start = objects_base + start
+    let name_end = objects_base + end
+    if name_start > data.len() || name_end > data.len() || name_end < name_start { return .None }
+    .Some(std.text.from_utf8_lossy(data[name_start..name_end]))
+}

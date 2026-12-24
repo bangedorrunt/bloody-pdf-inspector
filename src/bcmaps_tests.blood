@@ -1,0 +1,44 @@
+namespace pdf_inspector
+
+priv fn bcmaps_match_disk() -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = bcmap_names()
+    if names.len() != 168u64 { return false }
+    for i in 0..names.len() {
+        let name = names[i]
+        if i > 0 && !(names[i - 1] < name) { return false }
+        let .Some(embedded) = bcmap_bytes(name) else { return false }
+        let disk: Vec<u8> = std.sys.Fs.read("reference/pdf-inspector/external/bcmaps/${name}")?
+        if embedded.len() != disk.len() { return false }
+        for j in 0..embedded.len() {
+            if embedded[j] != disk[j] { return false }
+        }
+    }
+    true
+}
+
+test "bcmaps: all 168 embedded files match the vendored bcmaps" {
+    provide { std.sys.SystemFs } {
+        let ok = try { bcmaps_match_disk()? } catch { std.sys.IoError { .. } => false }
+        assert ok
+    }
+}
+
+test "bcmaps: names and lookup cover the predefined collections" {
+    assert bcmap_count() == 168u64
+    assert bcmap_names().len() == 168u64
+    assert bcmap_bytes("does-not-exist.bcmap") is .None
+    assert bcmap_bytes("90ms-RKSJ-H.bcmap") is .Some(_)
+    assert bcmap_bytes("Adobe-Japan1-UCS2.bcmap") is .Some(_)
+    assert bcmap_bytes("Adobe-GB1-UCS2.bcmap") is .Some(_)
+    assert bcmap_bytes("Adobe-CNS1-UCS2.bcmap") is .Some(_)
+    assert bcmap_bytes("Adobe-Korea1-UCS2.bcmap") is .Some(_)
+}
+
+test "bcmaps: directory override reads a file and falls back to embedded" {
+    provide { std.sys.SystemFs } {
+        let from_dir = bcmap_bytes_from_dir("90ms-RKSJ-H.bcmap", "reference/pdf-inspector/external/bcmaps")
+        assert from_dir is .Some(_)
+        let fallback = bcmap_bytes_from_dir("90ms-RKSJ-H.bcmap", "no-such-directory")
+        assert fallback is .Some(_)
+    }
+}

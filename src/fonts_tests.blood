@@ -1,0 +1,329 @@
+namespace pdf_inspector
+
+priv fn load_fixture_fonts_page(name: str, page: u64) -> Vec<FontInfo> needs { std.sys.Fs } fails { std.sys.IoError, PdfError } {
+    let data: Vec<u8> = std.sys.Fs.read("fixtures/${name}.pdf")?
+    let d = load_pdf_mem(data)?
+    build_page_fonts(mut d, d.pages[page])
+}
+
+priv fn load_fixture_fonts(name: str) -> Vec<FontInfo> needs { std.sys.Fs } fails { std.sys.IoError, PdfError } {
+    load_fixture_fonts_page(name, 0u64)?
+}
+
+priv fn font_index_by_base(fonts: Vec<FontInfo>, base: str) -> Option<u64> {
+    for i in 0..fonts.len() {
+        if fonts[i].base_font == base { return .Some(i) }
+    }
+    .None
+}
+
+priv fn font_index_by_resource(fonts: Vec<FontInfo>, name: str) -> Option<u64> {
+    for i in 0..fonts.len() {
+        if fonts[i].resource_name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+test "fonts: fixture metadata faces expose OS/2, post, head and descriptor fields" {
+    provide { std.sys.SystemFs } {
+        let p0 = load_fixture_fonts_page("font_metadata_faces", 0u64)?
+        let p1 = load_fixture_fonts_page("font_metadata_faces", 1u64)?
+        assert p0.len() == 6u64
+        assert p1.len() == 5u64
+        let .Some(demi_i) = font_index_by_base(p0, "FixtureSans-Demi") else { assert false; return }
+        let demi = p0[demi_i]
+        assert demi.font_weight is .Some(600u16)
+        assert demi.is_bold
+        assert demi.bold_source is .Some(.FontName)
+        assert demi.fixed_pitch is .None
+        assert demi.os2_weight is .Some(600u16)
+        assert demi.os2_fs_selection is .Some(0x40u16)
+        assert demi.post_is_fixed_pitch is .None
+        assert demi.mac_style is .Some(0u16)
+        assert demi.flags == 4u32
+        assert demi.italic_angle == 0.0
+        let .Some(stem) = demi.stem_v else { assert false; return }
+        assert stem == 80.0
+        assert !demi.is_serif && demi.is_symbolic && !demi.is_force_bold
+        assert demi.descriptor_weight is .None
+        assert demi.cff_name is .None
+
+        let .Some(bold_i) = font_index_by_base(p0, "FixtureSans-Bold") else { assert false; return }
+        let bold = p0[bold_i]
+        assert bold.font_weight is .Some(400u16)
+        assert bold.is_bold
+        assert bold.bold_source is .Some(.FontName)
+
+        let .Some(plain_i) = font_index_by_base(p0, "FixtureSans-Plain") else { assert false; return }
+        assert p0[plain_i].font_weight is .Some(600u16)
+        assert !p0[plain_i].is_bold
+
+        let .Some(opaque_i) = font_index_by_base(p0, "FixtureSans-Opaque") else { assert false; return }
+        let opaque = p0[opaque_i]
+        assert opaque.font_weight is .Some(700u16)
+        assert opaque.is_bold
+        assert opaque.bold_source is .Some(.FontFlags)
+        assert opaque.os2_weight is .Some(700u16)
+        assert opaque.os2_fs_selection is .Some(0x20u16)
+        assert opaque.mac_style is .Some(1u16)
+
+        let .Some(xl_i) = font_index_by_base(p0, "FixtureSans-ExtraLight") else { assert false; return }
+        assert p0[xl_i].font_weight is .Some(200u16)
+        assert !p0[xl_i].is_bold
+
+        let .Some(sans_i) = font_index_by_base(p0, "FixtureSans") else { assert false; return }
+        assert p0[sans_i].font_weight is .Some(400u16)
+        assert !p0[sans_i].is_bold
+
+        let .Some(mono_i) = font_index_by_base(p1, "FixtureMono") else { assert false; return }
+        assert p1[mono_i].fixed_pitch is .Some(true)
+        assert p1[mono_i].post_is_fixed_pitch is .Some(true)
+        assert p1[mono_i].font_weight is .Some(400u16)
+
+        let .Some(mono_plain_i) = font_index_by_base(p1, "FixtureMonoPlain") else { assert false; return }
+        assert p1[mono_plain_i].fixed_pitch is .None
+        assert p1[mono_plain_i].post_is_fixed_pitch is .None
+
+        let .Some(mono_flag_i) = font_index_by_base(p1, "FixtureMonoFlag") else { assert false; return }
+        let mono_flag = p1[mono_flag_i]
+        assert mono_flag.fixed_pitch is .Some(true)
+        assert mono_flag.flags == 5u32
+        assert mono_flag.is_symbolic
+        assert !mono_flag.is_serif
+        assert !mono_flag.is_force_bold
+        assert mono_flag.post_is_fixed_pitch is .None
+
+        let .Some(digits_i) = font_index_by_base(p1, "FixtureSansDigits") else { assert false; return }
+        assert p1[digits_i].font_weight is .Some(400u16)
+    }
+}
+
+test "fonts: font_style reads descriptor and embedded program metadata" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/font_metadata_faces.pdf")?
+        let d = load_pdf_mem(data)?
+        let entries = page_font_entries(mut d, d.pages[0])
+        let found = false
+        for i in 0..entries.len() {
+            let fid = entries[i].1
+            let base = dict_get_name(mut d, fid, "BaseFont") ?? ""
+            if base == "FixtureSans-Opaque" {
+                let style = font_style(mut d, fid)
+                assert style.bold
+                assert style.bold_source is .Some(.FontFlags)
+                assert style.weight is .Some(700u16)
+                assert !style.italic
+                assert style.fixed_pitch is .None
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+test "fonts: FontStyle.with_name ranks FontName ahead of FontFlags" {
+    let plain = FontStyle.default()
+    let named = plain.with_name("Foo-Bold")
+    assert named.bold
+    assert named.bold_source is .Some(.FontName)
+    let flagged = FontStyle { bold: true, bold_source: .Some(.FontFlags), ..FontStyle.default() }
+    let named2 = flagged.with_name("Foo-Bold")
+    assert named2.bold_source is .Some(.FontName)
+    assert flagged.with_name("Tc1") == flagged
+    let italic = plain.with_name("Foo-Italic")
+    assert italic.italic
+    assert bold_source_first(.Some(.FontFlags), .Some(.FontName)) is .Some(.FontName)
+    assert bold_source_first(.Some(.WeightClass), .Some(.FontFlags)) is .Some(.FontFlags)
+    assert bold_source_first(.None, .Some(.Painted)) is .Some(.Painted)
+}
+
+test "fonts: shifted cipher CMap gap fills and decode fallbacks match reference" {
+    provide { std.sys.SystemFs } {
+        let fonts = load_fixture_fonts("shifted_cipher_tounicode")?
+        assert fonts.len() == 2u64
+        let .Some(g1_i) = font_index_by_resource(fonts, "G1") else { assert false; return }
+        let g1 = fonts[g1_i]
+        let .Some(cmap1) = g1.to_unicode else { assert false; return }
+        assert cmap1.code_byte_length == 2u8
+        assert cmap1.ranges.len() == 11u64
+        assert cmap1.gap_fills.len() == 19u64
+        assert cmap1.gap_fill(0x2eu16) is .Some(0x4bu32)
+        assert cmap1.gap_fill(0x4eu16) is .Some(0x6bu32)
+        let (t1, _) = decode_operand_bytes(g1, bytes_of("\u{0000}\u{0010}\u{0000}\u{000a}\u{0000}\u{0039}"))
+        assert t1 == "-'V"
+        let (t2, _) = decode_operand_bytes(g1, bytes_of("\u{0000}\u{0044}\u{0000}\u{0035}"))
+        assert t2 == "aR"
+        let (t3, _) = decode_operand_bytes(g1, bytes_of("\u{0000}\u{0044}\u{0000}\u{0040}"))
+        assert t3 == "a]"
+        let (t4, st4) = decode_operand_bytes(g1, bytes_of("\u{0000}\u{0043}\u{0000}\u{0041}"))
+        assert t4 == "CA"
+        assert st4.codes == 2u32
+        assert st4.unmapped == 2u32
+        let (t5, _) = decode_operand_bytes(g1, bytes_of("\u{0000}\u{0080}"))
+        assert t5 == "\u{FFFD}"
+
+        let .Some(g2_i) = font_index_by_resource(fonts, "G2") else { assert false; return }
+        let g2 = fonts[g2_i]
+        let .Some(cmap2) = g2.to_unicode else { assert false; return }
+        assert cmap2.ranges.len() == 4u64
+        assert cmap2.gap_fills.len() == 10u64
+    }
+}
+
+test "fonts: shinagawa Japan1 predefined CMap decodes through CIDSystemInfo" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/shinagawa_identity_h.pdf")?
+        let d = load_pdf_mem(data)?
+        let entries = page_font_entries(mut d, d.pages[0])
+        assert entries.len() == 1u64
+        let fid = entries[0].1
+        let .Some(cid_id) = descendant_cid_font_id(mut d, fid) else { assert false; return }
+        let .Some(cmap) = build_cmap_from_cid_system_info(mut d, cid_id) else { assert false; return }
+        assert cmap.lookup(843u16) is .Some("あ")
+        assert cmap.char_map.len() > 1000u64
+        let fonts = build_page_fonts(mut d, d.pages[0])
+        assert fonts.len() == 1u64
+        assert fonts[0].to_unicode is .Some(_)
+        assert fonts[0].font_weight is .Some(400u16)
+        assert fonts[0].fixed_pitch is .None
+    }
+}
+
+priv fn build_test_pdf(objects: Vec<str>) -> Vec<u8> {
+    let out = "%PDF-1.4\n"
+    let offsets: Vec<u64> = []
+    for i in 0..objects.len() {
+        offsets.push(out.len())
+        std.text.push_u64(mut out, i + 1u64)
+        out.push(" 0 obj\n")
+        out.push(objects[i])
+        out.push("\nendobj\n")
+    }
+    let xref_pos = out.len()
+    out.push("xref\n0 ")
+    std.text.push_u64(mut out, objects.len() + 1u64)
+    out.push("\n0000000000 65535 f \n")
+    for i in 0..offsets.len() {
+        std.text.push_u64_pad_start(mut out, offsets[i], 10u64, std.text.Char(48u32))
+        out.push(" 00000 n \n")
+    }
+    out.push("trailer\n<< /Size ")
+    std.text.push_u64(mut out, objects.len() + 1u64)
+    out.push(" /Root 1 0 R >>\nstartxref\n")
+    std.text.push_u64(mut out, xref_pos)
+    out.push("\n%%EOF\n")
+    std.bytes.of_str(out)
+}
+
+priv fn load_test_fonts(objects: Vec<str>) -> Vec<FontInfo> fails { PdfError } {
+    let data = build_test_pdf(objects)
+    let d = load_pdf_mem(data)?
+    build_page_fonts(mut d, d.pages[0])
+}
+
+test "fonts: descriptor flags, italic angle, weight clamping and Type3 rules" {
+    let objs: Vec<str> = []
+    objs.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objs.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    objs.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 6 0 R /F3 8 0 R /F4 10 0 R /F5 13 0 R >> >> >>")
+    objs.push("<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Face /FontDescriptor 5 0 R >>")
+    objs.push("<< /Type /FontDescriptor /FontName /ABCDEF+Face /Flags 262148 /ItalicAngle 0 /StemV 80 /FontWeight 1000 >>")
+    objs.push("<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Face-Italic /FontDescriptor 7 0 R >>")
+    objs.push("<< /Type /FontDescriptor /FontName /ABCDEF+Face-Italic /Flags 4 /ItalicAngle -12 /StemV 80 /FontWeight 0 >>")
+    objs.push("<< /Type /Font /Subtype /Type3 /BaseFont /Glyphs-Bold /FontDescriptor 9 0 R /FontMatrix [0.001 0 0 0.001 0 0] >>")
+    objs.push("<< /Type /FontDescriptor /FontName /Glyphs-Bold /Flags 262148 /ItalicAngle 0 /FontWeight 700 >>")
+    objs.push("<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+Face-Light /Encoding /Identity-H /DescendantFonts [11 0 R] >>")
+    objs.push("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEF+Face-Light /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 12 0 R >>")
+    objs.push("<< /Type /FontDescriptor /FontName /ABCDEF+Face-Light /Flags 4 /ItalicAngle 12 /StemV 80 /FontWeight 1000 >>")
+    objs.push("<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Face-Bold /FontDescriptor 14 0 R >>")
+    objs.push("<< /Type /FontDescriptor /FontName /ABCDEF+Face-Bold /Flags 4 /ItalicAngle 0 /StemV 80 /FontWeight 300 >>")
+    let fonts = load_test_fonts(objs)?
+    assert fonts.len() == 5u64
+
+    let f1 = fonts[0]
+    assert f1.is_bold
+    assert f1.bold_source is .Some(.FontFlags)
+    assert f1.is_force_bold
+    assert !f1.is_italic
+    assert f1.font_weight is .Some(900u16)
+    assert f1.descriptor_weight is .Some(900u16)
+    assert f1.flags == 262148u32
+    let .Some(stem) = f1.stem_v else { assert false; return }
+    assert stem == 80.0
+
+    let f2 = fonts[1]
+    assert !f2.is_bold
+    assert f2.is_italic
+    assert f2.italic_angle == -12.0
+    assert f2.font_weight is .None
+    assert f2.descriptor_weight is .None
+
+    let f3 = fonts[2]
+    assert f3.is_bold
+    assert f3.bold_source is .Some(.FontName)
+    assert f3.font_weight is .None
+    assert f3.descriptor_weight is .Some(700u16)
+    assert f3.is_force_bold
+
+    let f4 = fonts[3]
+    assert f4.is_cid
+    assert f4.is_italic
+    assert f4.italic_angle == 12.0
+    assert f4.font_weight is .Some(900u16)
+    assert f4.descriptor_weight is .Some(900u16)
+    assert !f4.is_bold
+
+    let f5 = fonts[4]
+    assert f5.is_bold
+    assert f5.bold_source is .Some(.FontName)
+    assert f5.font_weight is .Some(300u16)
+    assert f5.descriptor_weight is .Some(300u16)
+}
+
+test "fonts: bare CFF Name INDEX overrides descriptor style" {
+    let cff: Vec<u8> = []
+    cff.push_byte(1u8)
+    cff.push_byte(0u8)
+    cff.push_byte(4u8)
+    cff.push_byte(1u8)
+    cff.push_u16_be(1u16)
+    cff.push_byte(1u8)
+    cff.push_byte(1u8)
+    let name = "ABCDEF+Amplitude-LightItalic"
+    cff.push_byte((1u64 + name.len()).to_u8())
+    cff.push_str(name)
+    assert ttf_cff_font_name(cff) is .Some("ABCDEF+Amplitude-LightItalic")
+    let objs: Vec<str> = []
+    objs.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objs.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    objs.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> >>")
+    objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+Face /FontDescriptor 5 0 R >>")
+    objs.push("<< /Type /FontDescriptor /FontName /ABCDEF+Face /Flags 4 /ItalicAngle 0 /StemV 80 /FontFile3 6 0 R >>")
+    let stream = "<< /Length ${cff.len()} >>\nstream\n"
+    for i in 0..cff.len() { std.text.push_scalar(mut stream, cff[i].to_u32()) }
+    stream.push("\nendstream")
+    objs.push(stream)
+    let data = build_test_pdf(objs)
+    let d = load_pdf_mem(data)?
+    let entries = page_font_entries(mut d, d.pages[0])
+    let fid = entries[0].1
+    let .Some(desc_id) = dict_get_dict(mut d, fid, "FontDescriptor") else { assert false; return }
+    let .Some(ff_id) = dict_get(mut d, desc_id, "FontFile3") else { assert false; return }
+    let sb = stream_bytes(mut d, ff_id)?
+    assert sb.len() == cff.len()
+    assert ttf_cff_font_name(sb) is .Some("ABCDEF+Amplitude-LightItalic")
+    let fonts = build_page_fonts(mut d, d.pages[0])
+    assert fonts.len() == 1u64
+    let f = fonts[0]
+    assert f.cff_name is .Some("ABCDEF+Amplitude-LightItalic")
+    assert f.is_italic
+    assert !f.is_bold
+    assert f.font_weight is .Some(300u16)
+    assert f.bold_source is .None
+}
