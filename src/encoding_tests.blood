@@ -1,0 +1,62 @@
+namespace pdf_inspector
+
+priv fn parse_expected_cp(s: str) -> u32 {
+    try { std.num.parse_u32(s)? } catch { std.Malformed { .. } => 0u32, std.Overflow { .. } => 0u32 }
+}
+
+priv fn glyph_table_matches() -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text: str = std.sys.Fs.read_text("fixtures/glyph_names_expected.tsv")?
+    let lines = text.split("\n")
+    let count: u64 = 0
+    let prev: str = ""
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.len() == 0 { continue }
+        let parts = line.split("\t")
+        if parts.len() != 2 { return false }
+        let name = parts[0]
+        let cp = parse_expected_cp(parts[1])
+        if count >= GLYPH_NAMES.len() { return false }
+        if GLYPH_NAMES[count].0 != name { return false }
+        if GLYPH_NAMES[count].1 != cp { return false }
+        if count > 0 && !(prev < name) { return false }
+        prev = name.clone()
+        let .Some(got_cp) = glyph_to_char(name) else { return false }
+        if got_cp != cp { return false }
+        let expected = std.text.from_scalar(cp)
+        let .Some(got_str) = glyph_name_to_string(name) else { return false }
+        if !name.contains("_") && got_str != expected { return false }
+        let .Some(got_str2) = glyph_name_to_str(name) else { return false }
+        if got_str2 != got_str { return false }
+        count += 1
+    }
+    count == 4532u64 && GLYPH_NAMES.len() == 4532u64
+}
+
+test "glyph names: full 4532-entry table matches the reference list" {
+    provide { std.sys.SystemFs } {
+        let ok = try { glyph_table_matches()? } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+        assert ok
+    }
+}
+
+test "glyph names: reference overrides and ligatures resolve" {
+    assert glyph_to_char("C21") is .Some(0x2265u32)
+    assert glyph_to_char("C25") is .Some(0x2248u32)
+    assert glyph_to_char("C19") is .Some(0x7Eu32)
+    assert glyph_to_char("C24") is .Some(0x7Eu32)
+    assert glyph_to_char("fi") is .Some(0xFB01u32)
+    assert glyph_to_char("ffi") is .Some(0xFB03u32)
+    assert glyph_to_char("Aacutesmall") is .Some(0xF7E1u32)
+    assert glyph_to_char("zuhiragana") is .Some(0x305Au32)
+    assert glyph_to_char("union") is .Some(0x222Au32)
+    assert glyph_to_char("uacute") is .Some(0x00FAu32)
+    assert glyph_name_to_string("f_t") is .Some("ft")
+    assert glyph_name_to_string("f_f") is .Some("ff")
+    assert glyph_name_to_string("uni00660069") is .Some("fi")
+    assert glyph_name_to_string("u1F600") is .Some("😀")
+    assert glyph_name_to_string("a.sc") is .Some("a")
+    assert glyph_name_to_string(".notdef") is .None
+    assert glyph_name_to_string("uni0066X") is .None
+    assert glyph_name_to_string("u1234567") is .None
+}
