@@ -1,0 +1,96 @@
+namespace pdf_inspector.verify.xref_repair_model
+
+test "xref repair model: exhaustive exploration and conformance over real rebuild" {
+    let sp = verify.spec<XrefModel, XrefState, XrefAct>(XrefModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "xref_repair_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "xref_repair_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "xref repair model: planted garbage-stops bug is caught" {
+    let mutant = verify.spec<XrefModel, XrefState, XrefAct>(XrefModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "xref_repair_model_mutant_garbage" }).verdict
+    let verdict = verify.breaks("garbage-stops", proof, op: .Some("short-not-rebuilt"), kind: .Some(verify.FailureKind.Custom("short-not-rebuilt")))
+    verdict.assert_caught()
+}
+
+test "xref repair model: planted conforming-continues bug is caught" {
+    let mutant = verify.spec<XrefModel, XrefState, XrefAct>(XrefModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "xref_repair_model_mutant_conforming" }).verdict
+    let verdict = verify.breaks("conforming-continues", proof, op: .Some("rebuilt-first-short"), kind: .Some(verify.FailureKind.Custom("not-short-first")))
+    verdict.assert_caught()
+}
+
+test "xref repair model: planted short-not-rebuilt bug is caught" {
+    let mutant = verify.spec<XrefModel, XrefState, XrefAct>(XrefModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "xref_repair_model_mutant_short" }).verdict
+    let verdict = verify.breaks("short-not-rebuilt", proof, op: .Some("short-not-rebuilt"), kind: .Some(verify.FailureKind.Custom("short-not-rebuilt")))
+    verdict.assert_caught()
+}
+
+test "xref repair model: planted unsupported-skipped bug is caught" {
+    let mutant = verify.spec<XrefModel, XrefState, XrefAct>(XrefModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "xref_repair_model_mutant_unsupported" }).verdict
+    let verdict = verify.breaks("unsupported-skipped", proof, op: .Some("rebuilt-first-short"), kind: .Some(verify.FailureKind.Custom("not-short-first")))
+    verdict.assert_caught()
+}
+
+test "xref repair model: planted garbage-rebuilds bug is caught" {
+    let mutant = verify.spec<XrefModel, XrefState, XrefAct>(XrefModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "xref_repair_model_mutant_garbage_rebuild" }).verdict
+    let verdict = verify.breaks("garbage-rebuilds", proof, op: .Some("rebuilt-without-short"), kind: .Some(verify.FailureKind.Custom("no-short")))
+    verdict.assert_caught()
+}
+
+test "xref repair model: honest proof survives the mutation gate" {
+    let honest = verify.spec<XrefModel, XrefState, XrefAct>(XrefModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "xref_repair_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "xref repair model: conformance catches a broken SUT that stops on garbage" {
+    let sp = verify.spec<XrefModel, XrefState, XrefAct>(XrefModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "xref_repair_model_sut_garbage" })
+    let broken = BrokenXrefSut {
+        phase: 0u8, n: 0u8, k0: 0u8, k1: 0u8, k2: 0u8, index: 0u8, outcome: 0u8, bug: 1u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "xref_repair_model_sut_garbage" })
+    let verdict = verify.breaks("sut-garbage-stops", proof, op: .Some("probe"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "xref repair model: conformance catches a broken SUT that continues past conforming" {
+    let sp = verify.spec<XrefModel, XrefState, XrefAct>(XrefModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "xref_repair_model_sut_conforming" })
+    let broken = BrokenXrefSut {
+        phase: 0u8, n: 0u8, k0: 0u8, k1: 0u8, k2: 0u8, index: 0u8, outcome: 0u8, bug: 2u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "xref_repair_model_sut_conforming" })
+    let verdict = verify.breaks("sut-conforming-continues", proof, op: .Some("probe"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "xref repair model: conformance catches a broken SUT that skips unsupported" {
+    let sp = verify.spec<XrefModel, XrefState, XrefAct>(XrefModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "xref_repair_model_sut_unsupported" })
+    let broken = BrokenXrefSut {
+        phase: 0u8, n: 0u8, k0: 0u8, k1: 0u8, k2: 0u8, index: 0u8, outcome: 0u8, bug: 4u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "xref_repair_model_sut_unsupported" })
+    let verdict = verify.breaks("sut-unsupported-skipped", proof, op: .Some("probe"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}

@@ -1,0 +1,122 @@
+namespace pdf_inspector.verify.encryption_model
+
+test "encryption model: exhaustive exploration and conformance over real decryptor" {
+    let sp = verify.spec<EncryptionModel, EncryptionState, EncryptionAct>(EncryptionModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "encryption_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    provide { std.sys.SystemFs } {
+        let plain: Vec<u8> = std.sys.Fs.read("fixtures/base_encoding_without_differences.pdf")?
+        let enc: Vec<u8> = std.sys.Fs.read("fixtures/enc/rc4_40.pdf")?
+        let empty: Vec<u8> = std.sys.Fs.read("fixtures/enc/empty_user_rc4.pdf")?
+        let sut = new_sut(move plain, move enc, move empty)
+        let proof = sp.try_conform(found.space, mut sut, .{ name: "encryption_model" })
+        if proof is verify.Proof.Proved { .. } {
+            assert true
+        } else {
+            assert false
+        }
+    }
+}
+
+test "encryption model: planted no-fallback bug is caught" {
+    let mutant = verify.spec<EncryptionModel, EncryptionState, EncryptionAct>(EncryptionModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "encryption_model_mutant_fallback" }).verdict
+    let verdict = verify.breaks("no-fallback", proof, op: .Some("fallback-missing"), kind: .Some(verify.FailureKind.Custom("fallback-missing")))
+    verdict.assert_caught()
+}
+
+test "encryption model: planted plain-error bug is caught" {
+    let mutant = verify.spec<EncryptionModel, EncryptionState, EncryptionAct>(EncryptionModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "encryption_model_mutant_plain" }).verdict
+    let verdict = verify.breaks("plain-error", proof, op: .Some("plain-error"), kind: .Some(verify.FailureKind.Custom("plain-error")))
+    verdict.assert_caught()
+}
+
+test "encryption model: planted wrong-accepted bug is caught" {
+    let mutant = verify.spec<EncryptionModel, EncryptionState, EncryptionAct>(EncryptionModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "encryption_model_mutant_wrong" }).verdict
+    let verdict = verify.breaks("wrong-accepted", proof, op: .Some("wrong-accepted"), kind: .Some(verify.FailureKind.Custom("wrong-accepted")))
+    verdict.assert_caught()
+}
+
+test "encryption model: planted empty-rejected bug is caught" {
+    let mutant = verify.spec<EncryptionModel, EncryptionState, EncryptionAct>(EncryptionModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "encryption_model_mutant_empty" }).verdict
+    let verdict = verify.breaks("empty-rejected", proof, op: .Some("empty-rejected"), kind: .Some(verify.FailureKind.Custom("empty-rejected")))
+    verdict.assert_caught()
+}
+
+test "encryption model: planted fallback-flag bug is caught" {
+    let mutant = verify.spec<EncryptionModel, EncryptionState, EncryptionAct>(EncryptionModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "encryption_model_mutant_flag" }).verdict
+    let verdict = verify.breaks("fallback-flag", proof, op: .Some("fallback-flag"), kind: .Some(verify.FailureKind.Custom("fallback-flag")))
+    verdict.assert_caught()
+}
+
+test "encryption model: honest proof survives the mutation gate" {
+    let honest = verify.spec<EncryptionModel, EncryptionState, EncryptionAct>(EncryptionModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "encryption_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "encryption model: conformance catches a broken SUT that ignores the fallback" {
+    let sp = verify.spec<EncryptionModel, EncryptionState, EncryptionAct>(EncryptionModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "encryption_model_sut_fallback" })
+    provide { std.sys.SystemFs } {
+        let plain: Vec<u8> = std.sys.Fs.read("fixtures/base_encoding_without_differences.pdf")?
+        let enc: Vec<u8> = std.sys.Fs.read("fixtures/enc/rc4_40.pdf")?
+        let empty: Vec<u8> = std.sys.Fs.read("fixtures/enc/empty_user_rc4.pdf")?
+        let broken = BrokenEncryptionSut {
+            plain, encrypted: enc, empty_user: empty,
+            phase: 0u8, encrypted_flag: false, empty_ok: false,
+            password_kind: 0u8, outcome: 0u8, fallback_tried: false, bug: 1u8,
+        }
+        let proof = sp.try_conform(found.space, mut broken, .{ name: "encryption_model_sut_fallback" })
+        let verdict = verify.breaks("sut-no-fallback", proof, op: .Some("try-password 3"), kind: .Some(verify.FailureKind.ConformDrift))
+        verdict.assert_caught()
+    }
+}
+
+test "encryption model: conformance catches a broken SUT that accepts a wrong password" {
+    let sp = verify.spec<EncryptionModel, EncryptionState, EncryptionAct>(EncryptionModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "encryption_model_sut_wrong" })
+    provide { std.sys.SystemFs } {
+        let plain: Vec<u8> = std.sys.Fs.read("fixtures/base_encoding_without_differences.pdf")?
+        let enc: Vec<u8> = std.sys.Fs.read("fixtures/enc/rc4_40.pdf")?
+        let empty: Vec<u8> = std.sys.Fs.read("fixtures/enc/empty_user_rc4.pdf")?
+        let broken = BrokenEncryptionSut {
+            plain, encrypted: enc, empty_user: empty,
+            phase: 0u8, encrypted_flag: false, empty_ok: false,
+            password_kind: 0u8, outcome: 0u8, fallback_tried: false, bug: 3u8,
+        }
+        let proof = sp.try_conform(found.space, mut broken, .{ name: "encryption_model_sut_wrong" })
+        let verdict = verify.breaks("sut-wrong-accepted", proof, op: .Some("try-password 3"), kind: .Some(verify.FailureKind.ConformDrift))
+        verdict.assert_caught()
+    }
+}
+
+test "encryption model: conformance catches a broken SUT that errors on plain PDFs" {
+    let sp = verify.spec<EncryptionModel, EncryptionState, EncryptionAct>(EncryptionModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "encryption_model_sut_plain" })
+    provide { std.sys.SystemFs } {
+        let plain: Vec<u8> = std.sys.Fs.read("fixtures/base_encoding_without_differences.pdf")?
+        let enc: Vec<u8> = std.sys.Fs.read("fixtures/enc/rc4_40.pdf")?
+        let empty: Vec<u8> = std.sys.Fs.read("fixtures/enc/empty_user_rc4.pdf")?
+        let broken = BrokenEncryptionSut {
+            plain, encrypted: enc, empty_user: empty,
+            phase: 0u8, encrypted_flag: false, empty_ok: false,
+            password_kind: 0u8, outcome: 0u8, fallback_tried: false, bug: 2u8,
+        }
+        let proof = sp.try_conform(found.space, mut broken, .{ name: "encryption_model_sut_plain" })
+        let verdict = verify.breaks("sut-plain-error", proof, op: .Some("try-password 0"), kind: .Some(verify.FailureKind.ConformDrift))
+        verdict.assert_caught()
+    }
+}

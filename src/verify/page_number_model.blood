@@ -1,0 +1,424 @@
+namespace pdf_inspector.verify.page_number_model
+
+/// Abstract page-number filtering pipeline: load up to three lines (content,
+/// page number, page break, empty), then remove page-number lines that are
+/// isolated or precede a break.
+@derive(Eq, Ord, Hash, Copy)
+pub struct PageNumberState {
+    pub phase: u8
+    pub n: u8
+    pub k0: u8
+    pub k1: u8
+    pub k2: u8
+    pub removed_mask: u8
+    pub kept: u8
+    pub removed: u8
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum PageNumberAct {
+    SetLines { n: u8, k0: u8, k1: u8, k2: u8 }
+    Filter
+}
+
+/// `bug` 0 honest; 1 removes page numbers even in context; 2 keeps an
+/// isolated page number; 3 drops a content line; 4 keeps a page number
+/// before a break; 5 reports the wrong kept count.
+@derive(Copy)
+pub struct PageNumberModel {
+    pub bug: u8,
+}
+
+priv fn initial_state() -> PageNumberState {
+    PageNumberState {
+        phase: 0u8, n: 0u8, k0: 0u8, k1: 0u8, k2: 0u8,
+        removed_mask: 0u8, kept: 0u8, removed: 0u8,
+    }
+}
+
+priv fn action_name(a: PageNumberAct) -> str {
+    match a {
+        PageNumberAct.SetLines { n, k0, k1, k2 } => "set-lines ${n} ${k0} ${k1} ${k2}",
+        PageNumberAct.Filter => "filter",
+    }
+}
+
+impl verify.Named<PageNumberAct> for PageNumberModel {
+    fn action_name(_m: Self, a: PageNumberAct) -> str { action_name(a) }
+}
+
+priv fn kind_at(s: PageNumberState, i: u8) -> u8 {
+    if i == 0u8 { s.k0 } else if i == 1u8 { s.k1 } else { s.k2 }
+}
+
+priv fn is_isolated(s: PageNumberState, i: u8) -> bool {
+    let prev_break = i > 0u8 && kind_at(s, i - 1u8) == 2u8
+    let next_break = i + 1u8 < s.n && kind_at(s, i + 1u8) == 2u8
+    let prev_empty = i > 0u8 && kind_at(s, i - 1u8) == 3u8
+    let next_empty = i + 1u8 < s.n && kind_at(s, i + 1u8) == 3u8
+    (prev_break || prev_empty || i == 0u8) && (next_break || next_empty || i + 1u8 == s.n)
+}
+
+priv fn before_break(s: PageNumberState, i: u8) -> bool {
+    if i + 1u8 >= s.n { return false }
+    if kind_at(s, i + 1u8) == 2u8 { return true }
+    i + 2u8 < s.n && kind_at(s, i + 1u8) == 3u8 && kind_at(s, i + 2u8) == 2u8
+}
+
+priv fn should_remove(s: PageNumberState, i: u8) -> bool {
+    kind_at(s, i) == 1u8 && (is_isolated(s, i) || before_break(s, i))
+}
+
+priv fn popcount3(mask: u8) -> u8 {
+    let c: u8 = 0u8
+    for i in 0..3u8 {
+        if ((mask >> i) & 1u8) == 1u8 { c += 1u8 }
+    }
+    c
+}
+
+priv fn model_step(m: PageNumberModel, s: PageNumberState, a: PageNumberAct) -> Option<PageNumberState> {
+    match a {
+        PageNumberAct.SetLines { n, k0, k1, k2 } => {
+            if s.phase != 0u8 || n < 1u8 || n > 3u8 { return .None }
+            if k0 > 3u8 || k1 > 3u8 || k2 > 3u8 { return .None }
+            if n < 2u8 && k1 != 0u8 { return .None }
+            if n < 3u8 && k2 != 0u8 { return .None }
+            .Some(PageNumberState {
+                phase: 1u8, n, k0, k1, k2,
+                removed_mask: 0u8, kept: 0u8, removed: 0u8,
+            })
+        },
+        PageNumberAct.Filter => {
+            if s.phase != 1u8 { return .None }
+            let out = s
+            out.phase = 2u8
+            let mask: u8 = 0u8
+            let removed: u8 = 0u8
+            for i in 0..s.n {
+                let kind = kind_at(s, i)
+                let rem = if m.bug == 3u8 {
+                    kind == 0u8
+                } else if kind == 1u8 {
+                    if m.bug == 1u8 { true }
+                    else if m.bug == 2u8 { before_break(s, i) }
+                    else if m.bug == 4u8 { is_isolated(s, i) }
+                    else { should_remove(s, i) }
+                } else { false }
+                if rem {
+                    mask = mask | (1u8 << i)
+                    removed += 1u8
+                }
+            }
+            out.removed_mask = mask
+            out.removed = removed
+            out.kept = if m.bug == 5u8 { s.n - removed + 1u8 } else { s.n - removed }
+            .Some(out)
+        },
+    }
+}
+
+priv fn model_check(s: PageNumberState, mut broken: Vec<verify.FailureId>) {
+    if s.phase > 2u8 {
+        broken.push(verify.FailureId.invariant("phase-range", verify.FailureKind.Custom("bad-phase")))
+    }
+    if s.phase == 0u8 {
+        if s.n != 0u8 || s.k0 != 0u8 || s.k1 != 0u8 || s.k2 != 0u8
+            || s.removed_mask != 0u8 || s.kept != 0u8 || s.removed != 0u8
+        {
+            broken.push(verify.FailureId.invariant("idle-clean", verify.FailureKind.Custom("idle-dirty")))
+        }
+        return
+    }
+    if s.n < 1u8 || s.n > 3u8 || s.k0 > 3u8 || s.k1 > 3u8 || s.k2 > 3u8 {
+        broken.push(verify.FailureId.invariant("input-range", verify.FailureKind.Custom("bad-input")))
+    }
+    if s.phase == 1u8 {
+        if s.removed_mask != 0u8 || s.kept != 0u8 || s.removed != 0u8 {
+            broken.push(verify.FailureId.invariant("loaded-clean", verify.FailureKind.Custom("loaded-dirty")))
+        }
+        return
+    }
+    if s.kept + s.removed != s.n {
+        broken.push(verify.FailureId.invariant("count", verify.FailureKind.Custom("bad-count")))
+    }
+    if s.removed != popcount3(s.removed_mask) {
+        broken.push(verify.FailureId.invariant("removed-count", verify.FailureKind.Custom("bad-removed-count")))
+    }
+    for i in 0..s.n {
+        let rem = ((s.removed_mask >> i) & 1u8) == 1u8
+        let kind = kind_at(s, i)
+        if rem && kind != 1u8 {
+            broken.push(verify.FailureId.invariant("only-page-numbers", verify.FailureKind.Custom("dropped-content")))
+        }
+        if kind == 1u8 {
+            if should_remove(s, i) && !rem {
+                broken.push(verify.FailureId.invariant("remove-page-number", verify.FailureKind.Custom("kept-page-number")))
+            }
+            if !should_remove(s, i) && rem {
+                broken.push(verify.FailureId.invariant("keep-context", verify.FailureKind.Custom("removed-in-context")))
+            }
+        }
+    }
+}
+
+impl verify.Model<PageNumberState, PageNumberAct> for PageNumberModel {
+    fn init(_m: Self, mut out: Vec<PageNumberState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(_m: Self, s: PageNumberState, mut out: Vec<PageNumberAct>) {
+        if s.phase == 0u8 {
+            for n in 1..=3u8 {
+                let k1_max: u8 = if n >= 2u8 { 3u8 } else { 0u8 }
+                let k2_max: u8 = if n >= 3u8 { 3u8 } else { 0u8 }
+                for k0 in 0..=3u8 {
+                    for k1 in 0..=k1_max {
+                        for k2 in 0..=k2_max {
+                            out.push(PageNumberAct.SetLines { n, k0, k1, k2 })
+                        }
+                    }
+                }
+            }
+        } else if s.phase == 1u8 {
+            out.push(PageNumberAct.Filter)
+        }
+    }
+
+    fn step(m: Self, s: PageNumberState, a: PageNumberAct) -> Option<PageNumberState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: PageNumberState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conformance SUT over real remove_page_numbers
+// ---------------------------------------------------------------------------
+
+pub struct PageNumberSut {
+    pub phase: u8
+    pub n: u8
+    pub k0: u8
+    pub k1: u8
+    pub k2: u8
+    pub removed_mask: u8
+    pub kept: u8
+    pub removed: u8
+}
+
+priv fn new_sut() -> PageNumberSut {
+    PageNumberSut {
+        phase: 0u8, n: 0u8, k0: 0u8, k1: 0u8, k2: 0u8,
+        removed_mask: 0u8, kept: 0u8, removed: 0u8,
+    }
+}
+
+priv fn line_text(kind: u8, index: u8) -> str {
+    if kind == 0u8 {
+        if index == 0u8 { "Line A" } else if index == 1u8 { "Line B" } else { "Line C" }
+    } else if kind == 1u8 {
+        if index == 0u8 { "1" } else if index == 1u8 { "2" } else { "3" }
+    } else if kind == 2u8 { "---" } else { "" }
+}
+
+priv fn sut_kind_at(sut: PageNumberSut, i: u8) -> u8 {
+    if i == 0u8 { sut.k0 } else if i == 1u8 { sut.k1 } else { sut.k2 }
+}
+
+priv fn broken_kind_at(sut: BrokenPageNumberSut, i: u8) -> u8 {
+    if i == 0u8 { sut.k0 } else if i == 1u8 { sut.k1 } else { sut.k2 }
+}
+
+priv fn broken_isolated(sut: BrokenPageNumberSut, i: u8) -> bool {
+    let prev_break = i > 0u8 && broken_kind_at(sut, i - 1u8) == 2u8
+    let next_break = i + 1u8 < sut.n && broken_kind_at(sut, i + 1u8) == 2u8
+    let prev_empty = i > 0u8 && broken_kind_at(sut, i - 1u8) == 3u8
+    let next_empty = i + 1u8 < sut.n && broken_kind_at(sut, i + 1u8) == 3u8
+    (prev_break || prev_empty || i == 0u8) && (next_break || next_empty || i + 1u8 == sut.n)
+}
+
+priv fn broken_before_break(sut: BrokenPageNumberSut, i: u8) -> bool {
+    if i + 1u8 >= sut.n { return false }
+    if broken_kind_at(sut, i + 1u8) == 2u8 { return true }
+    i + 2u8 < sut.n && broken_kind_at(sut, i + 1u8) == 3u8 && broken_kind_at(sut, i + 2u8) == 2u8
+}
+
+impl verify.Sut<PageNumberState, PageNumberAct> for PageNumberSut {
+    fn reset(mut sut: Self) {
+        sut.phase = 0u8
+        sut.n = 0u8
+        sut.k0 = 0u8
+        sut.k1 = 0u8
+        sut.k2 = 0u8
+        sut.removed_mask = 0u8
+        sut.kept = 0u8
+        sut.removed = 0u8
+    }
+
+    fn apply(mut sut: Self, a: PageNumberAct) fails { verify.Refused } {
+        match a {
+            PageNumberAct.SetLines { n, k0, k1, k2 } => {
+                if sut.phase != 0u8 || n < 1u8 || n > 3u8 { fail verify.Refused {} }
+                if k0 > 3u8 || k1 > 3u8 || k2 > 3u8 { fail verify.Refused {} }
+                if n < 2u8 && k1 != 0u8 { fail verify.Refused {} }
+                if n < 3u8 && k2 != 0u8 { fail verify.Refused {} }
+                sut.n = n
+                sut.k0 = k0
+                sut.k1 = k1
+                sut.k2 = k2
+                sut.phase = 1u8
+            },
+            PageNumberAct.Filter => {
+                if sut.phase != 1u8 { fail verify.Refused {} }
+                let lines: Vec<str> = []
+                for i in 0..sut.n { lines.push(line_text(sut_kind_at(sut, i), i)) }
+                let text = ""
+                for i in 0..lines.len() {
+                    if i > 0u64 { text.push("\n") }
+                    text.push(lines[i])
+                }
+                text.push("\n")
+                let out = pdf_inspector.remove_page_numbers(text)
+                let out_lines = out.split("\n")
+                let mask: u8 = 0u8
+                let removed: u8 = 0u8
+                let oi: u64 = 0u64
+                for i in 0..sut.n {
+                    let line = line_text(sut_kind_at(sut, i), i)
+                    if oi < out_lines.len() && out_lines[oi] == line {
+                        oi += 1u64
+                    } else {
+                        mask = mask | (1u8 << i)
+                        removed += 1u8
+                    }
+                }
+                sut.removed_mask = mask
+                sut.removed = removed
+                sut.kept = sut.n - removed
+                sut.phase = 2u8
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> PageNumberState {
+        PageNumberState {
+            phase: sut.phase, n: sut.n, k0: sut.k0, k1: sut.k1, k2: sut.k2,
+            removed_mask: sut.removed_mask, kept: sut.kept, removed: sut.removed,
+        }
+    }
+}
+
+/// Deliberately broken SUT over the real page-number filter: `bug` 1 removes
+/// page numbers in context, 2 keeps isolated page numbers, 3 drops content
+/// lines, 4 keeps page numbers before a break, 5 misreports the kept count.
+pub struct BrokenPageNumberSut {
+    pub phase: u8
+    pub n: u8
+    pub k0: u8
+    pub k1: u8
+    pub k2: u8
+    pub removed_mask: u8
+    pub kept: u8
+    pub removed: u8
+    pub bug: u8,
+}
+
+impl verify.Sut<PageNumberState, PageNumberAct> for BrokenPageNumberSut {
+    fn reset(mut sut: Self) {
+        sut.phase = 0u8
+        sut.n = 0u8
+        sut.k0 = 0u8
+        sut.k1 = 0u8
+        sut.k2 = 0u8
+        sut.removed_mask = 0u8
+        sut.kept = 0u8
+        sut.removed = 0u8
+    }
+
+    fn apply(mut sut: Self, a: PageNumberAct) fails { verify.Refused } {
+        match a {
+            PageNumberAct.SetLines { n, k0, k1, k2 } => {
+                if sut.phase != 0u8 || n < 1u8 || n > 3u8 { fail verify.Refused {} }
+                if k0 > 3u8 || k1 > 3u8 || k2 > 3u8 { fail verify.Refused {} }
+                if n < 2u8 && k1 != 0u8 { fail verify.Refused {} }
+                if n < 3u8 && k2 != 0u8 { fail verify.Refused {} }
+                sut.n = n
+                sut.k0 = k0
+                sut.k1 = k1
+                sut.k2 = k2
+                sut.phase = 1u8
+            },
+            PageNumberAct.Filter => {
+                if sut.phase != 1u8 { fail verify.Refused {} }
+                let lines: Vec<str> = []
+                for i in 0..sut.n { lines.push(line_text(broken_kind_at(sut, i), i)) }
+                let text = ""
+                for i in 0..lines.len() {
+                    if i > 0u64 { text.push("\n") }
+                    text.push(lines[i])
+                }
+                text.push("\n")
+                let out = pdf_inspector.remove_page_numbers(text)
+                let out_lines = out.split("\n")
+                let mask: u8 = 0u8
+                let removed: u8 = 0u8
+                let oi: u64 = 0u64
+                for i in 0..sut.n {
+                    let line = line_text(broken_kind_at(sut, i), i)
+                    if oi < out_lines.len() && out_lines[oi] == line {
+                        oi += 1u64
+                    } else {
+                        mask = mask | (1u8 << i)
+                        removed += 1u8
+                    }
+                }
+                if sut.bug == 1u8 {
+                    for i in 0..sut.n {
+                        if broken_kind_at(sut, i) == 1u8 && ((mask >> i) & 1u8) == 0u8 {
+                            mask = mask | (1u8 << i)
+                            removed += 1u8
+                        }
+                    }
+                }
+                if sut.bug == 2u8 {
+                    for i in 0..sut.n {
+                        if broken_kind_at(sut, i) == 1u8 && ((mask >> i) & 1u8) == 1u8 && broken_isolated(sut, i) {
+                            mask = mask & (0xFFu8 ^ (1u8 << i))
+                            removed -= 1u8
+                        }
+                    }
+                }
+                if sut.bug == 3u8 {
+                    for i in 0..sut.n {
+                        if broken_kind_at(sut, i) == 0u8 && ((mask >> i) & 1u8) == 0u8 {
+                            mask = mask | (1u8 << i)
+                            removed += 1u8
+                        }
+                    }
+                }
+                if sut.bug == 4u8 {
+                    for i in 0..sut.n {
+                        if broken_kind_at(sut, i) == 1u8 && broken_before_break(sut, i) && ((mask >> i) & 1u8) == 1u8 {
+                            mask = mask & (0xFFu8 ^ (1u8 << i))
+                            removed -= 1u8
+                        }
+                    }
+                }
+                sut.removed_mask = mask
+                sut.removed = removed
+                sut.kept = if sut.bug == 5u8 { sut.n - removed + 1u8 } else { sut.n - removed }
+                sut.phase = 2u8
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> PageNumberState {
+        PageNumberState {
+            phase: sut.phase, n: sut.n, k0: sut.k0, k1: sut.k1, k2: sut.k2,
+            removed_mask: sut.removed_mask, kept: sut.kept, removed: sut.removed,
+        }
+    }
+}
