@@ -1,0 +1,529 @@
+namespace pdf_inspector
+
+// Region-based text and table extraction (Phase 2 public APIs), ported from
+// reference/pdf-inspector/src/lib.rs:
+// - widen_degenerate_form_bboxes_mem
+// - RegionText, PageRegionResult
+// - extract_text_in_regions_mem / _in_frame / _with_options
+// - extract_tables_in_regions_mem / _in_frame / _with_options
+// - PositionOptions (reference extractor/mod.rs)
+//
+// The reference computes `has_gid_fonts` per page in its content-stream
+// extractor and records it in `gid_pages`, but never consults it
+// (`let _page_has_gid = ...`); per-region text quality checks decide OCR.
+// Blood's PageExtraction does not carry the flag, so it is not computed here.
+
+/// Options of the positioned-text and region APIs.
+@derive(Copy, Eq, Show)
+pub struct PositionOptions {
+    /// Coordinate frame items are reported in and region rects are read in.
+    pub frame: pdf_inspector.math.PositionFrame
+    /// Read bold from the font's weight class as well.
+    pub bold_from_weight: bool
+    /// Weight class from which `bold_from_weight` reads bold (100..=900).
+    pub bold_weight_threshold: u16
+}
+
+pub fn PositionOptions.default() -> PositionOptions {
+    PositionOptions {
+        frame: pdf_inspector.math.PositionFrame.Sheet,
+        bold_from_weight: false,
+        bold_weight_threshold: 600u16,
+    }
+}
+
+pub fn PositionOptions.new() -> PositionOptions {
+    PositionOptions.default()
+}
+
+pub fn PositionOptions.frame(move o: PositionOptions, move frame: pdf_inspector.math.PositionFrame) -> PositionOptions {
+    PositionOptions { frame, ..o }
+}
+
+pub fn PositionOptions.bold_from_weight(move o: PositionOptions, bold_from_weight: bool) -> PositionOptions {
+    PositionOptions { bold_from_weight, ..o }
+}
+
+pub fn PositionOptions.bold_weight_threshold(move o: PositionOptions, bold_weight_threshold: u16) -> PositionOptions {
+    PositionOptions { bold_weight_threshold, ..o }
+}
+
+/// Result for a single region's text extraction.
+pub struct RegionText {
+    /// Extracted text (may be empty if region has no text items).
+    pub text: str
+    /// `true` when the text should not be trusted and OCR should be used.
+    pub needs_ocr: bool
+    /// Machine-readable OCR reason when the cause is known.
+    pub ocr_reason: Option<str>
+}
+
+/// Result for a page's region extractions.
+pub struct PageRegionResult {
+    /// 0-indexed page number.
+    pub page: u32
+    /// Per-region results, parallel to the input regions.
+    pub regions: Vec<RegionText>
+}
+
+/// Minimum alphanumeric mass an invisible (Tr 3) text layer must carry for
+/// the OCR-layer fallback to adopt it.
+const OCR_LAYER_MIN_ALNUM: u64 = 40u64
+
+/// The PDF written back out with the `/BBox` of its Form XObjects repaired.
+/// Returns `Ok(None)` when no form needs the repair, and for an encrypted
+/// document.
+pub fn widen_degenerate_form_bboxes_mem(buffer: [u8]) -> Result<Option<Vec<u8>>, PdfError> {
+    validate_pdf_bytes(buffer)?
+    if has_encrypt_marker(buffer) { return .Ok(.None) }
+    match widen_degenerate_form_bboxes_bytes(buffer) {
+        .Some((out, n)) => {
+            if n > 0u64 { .Ok(.Some(out)) } else { .Ok(.None) }
+        },
+        .None => .Ok(.None),
+    }
+}
+
+/// Extract text within bounding-box regions from a PDF in memory.
+pub fn extract_text_in_regions_mem(
+    buffer: [u8],
+    page_regions: Vec<(u32, Vec<[f32; 4]>)>,
+) -> Result<Vec<PageRegionResult>, PdfError> {
+    extract_text_in_regions_mem_in_frame(buffer, page_regions, pdf_inspector.math.PositionFrame.Sheet)
+}
+
+/// [`extract_text_in_regions_mem`] with the frame of the region rects given
+/// explicitly.
+pub fn extract_text_in_regions_mem_in_frame(
+    buffer: [u8],
+    page_regions: Vec<(u32, Vec<[f32; 4]>)>,
+    frame: pdf_inspector.math.PositionFrame,
+) -> Result<Vec<PageRegionResult>, PdfError> {
+    extract_text_in_regions_mem_with_options(buffer, page_regions, PositionOptions.new().frame(frame))
+}
+
+/// [`extract_text_in_regions_mem_in_frame`] with every option given as a
+/// [`PositionOptions`].
+pub fn extract_text_in_regions_mem_with_options(
+    buffer: [u8],
+    page_regions: Vec<(u32, Vec<[f32; 4]>)>,
+    options: PositionOptions,
+) -> Result<Vec<PageRegionResult>, PdfError> {
+    let frame = options.frame
+    validate_pdf_bytes(buffer)?
+    let d = load_pdf_mem(buffer)?
+    let needed_pages = needed_page_numbers(page_regions)
+    let items_by_page: Map<u32, Vec<TextItem>> = Map.new()
+    let page_heights: Map<u32, f32> = Map.new()
+    let page_thresholds: Map<u32, f32> = Map.new()
+    let rotated_pages: Map<u32, RegionCoordSpace> = Map.new()
+    let display_pages: Map<u32, pdf_inspector.math.DisplayPage> = Map.new()
+    for pi in 0..d.pages.len() {
+        let page_num = (pi + 1u64).to_u32()
+        if !region_contains_u32(needed_pages, page_num) { continue }
+        let page = d.pages[pi]
+        let page_data = extract_region_page(mut d, page, page_num, false, options.bold_from_weight, options.bold_weight_threshold)?
+        let page_h = page_data.page_box.y1 - page_data.page_box.y0
+        page_heights.insert(page_num, page_h)
+        if frame is .Display {
+            display_pages.insert(page_num, pdf_inspector.math.DisplayPage.new(mut d, page_data.page_id, page_data.page_box))
+        }
+        let items = page_data.items.clone()
+        let coords_rotated = page_data.rotation
+        let has_visible_text = for i in 0..items.len() {
+            if !(items[i].item_type is .Image) && items[i].text.trim().len() > 0u64 { break true }
+        } else { false }
+        if !has_visible_text {
+            let analysis = analyze_page(mut d, page)
+            if analysis.invisible_text_operator_count > 0u32 {
+                match extract_region_page(mut d, page, page_num, true, options.bold_from_weight, options.bold_weight_threshold) {
+                    .Ok(inv) => {
+                        let inv_alnum = non_placeholder_alnum(inv.items)
+                        let sample = ""
+                        for i in 0..inv.items.len() {
+                            if !(inv.items[i].item_type is .Image) { sample.push(inv.items[i].text) }
+                        }
+                        if inv_alnum >= OCR_LAYER_MIN_ALNUM && !is_garbage_text(sample) {
+                            items = inv.items.clone()
+                            coords_rotated = inv.rotation
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+        }
+        let threshold = fix_letterspaced_items(mut items)
+        if threshold > 0.10 { page_thresholds.insert(page_num, threshold) }
+        if coords_rotated != .Upright {
+            rotated_pages.insert(page_num, RegionCoordSpace.from_rotation(coords_rotated))
+        }
+        items_by_page.insert(page_num, items)
+    }
+    let results: Vec<PageRegionResult> = []
+    for ri in 0..page_regions.len() {
+        let page_0idx = page_regions[ri].0
+        let regions = page_regions[ri].1
+        let page_1idx = if page_0idx == 0xFFFF_FFFFu32 { 0u32 } else { page_0idx + 1u32 }
+        let items: Vec<TextItem> = items_by_page.lookup(page_1idx) ?? []
+        let page_h = page_heights.lookup(page_1idx) ?? 792.0
+        let adaptive_threshold = page_thresholds.lookup(page_1idx) ?? 0.10
+        let coords = rotated_pages.lookup(page_1idx) ?? RegionCoordSpace.Standard
+        let display_opt: Option<pdf_inspector.math.DisplayPage> = display_pages.lookup(page_1idx)
+        let all_bounds: Vec<RegionBounds> = []
+        for k in 0..regions.len() {
+            let sheet = sheet_region_rect(regions[k], display_opt)
+            all_bounds.push(region_bounds(sheet[0], sheet[1], sheet[2], sheet[3], page_h, coords))
+        }
+        let region_items: Vec<Vec<TextItem>> = []
+        let had_candidates: Vec<bool> = []
+        for _ in 0..regions.len() {
+            region_items.push([])
+            had_candidates.push(false)
+        }
+        for ii in 0..items.len() {
+            let item = items[ii]
+            let best: Option<u64> = .None
+            let best_area: f32 = 0.0
+            for bi in 0..all_bounds.len() {
+                let b = all_bounds[bi]
+                if !region_overlaps_item(item, b) { continue }
+                had_candidates[bi] = true
+                let area = region_item_overlap_area(item, b)
+                if area > best_area {
+                    best_area = area
+                    best = .Some(bi)
+                }
+            }
+            if best is .Some(bi) { region_items[bi].push(item.clone()) }
+        }
+        let page_results: Vec<RegionText> = []
+        for k in 0..regions.len() {
+            let matched: Vec<TextItem> = region_items[k].clone()
+            let assigned_count = matched.len()
+            let has_text_quality_issue = region_items_have_decoding_issue(matched)
+            let text = collect_text_from_matched_items(matched, adaptive_threshold)
+            let has_cid_issue = is_cid_garbage(text)
+            let has_encoding_issue = detect_encoding_issues(text)
+            let ocr_reason: Option<str> = if has_text_quality_issue || has_cid_issue || has_encoding_issue {
+                .Some(OCR_REASON_SUSPECTED_GARBLED_TEXT.clone())
+            } else {
+                .None
+            }
+            let lost_to_neighbor = text.trim().len() == 0u64 && ocr_reason is .None
+                && assigned_count == 0u64 && had_candidates[k]
+            let needs_ocr = !lost_to_neighbor
+                && (ocr_reason is .Some(_) || text.trim().len() == 0u64 || is_garbage_text(text))
+            page_results.push(RegionText { text, needs_ocr, ocr_reason })
+        }
+        results.push(PageRegionResult { page: page_0idx, regions: page_results })
+    }
+    .Ok(results)
+}
+
+/// Extract tables within bounding-box regions from a PDF in memory.
+pub fn extract_tables_in_regions_mem(
+    buffer: [u8],
+    page_regions: Vec<(u32, Vec<[f32; 4]>)>,
+) -> Result<Vec<PageRegionResult>, PdfError> {
+    extract_tables_in_regions_mem_in_frame(buffer, page_regions, pdf_inspector.math.PositionFrame.Sheet)
+}
+
+/// [`extract_tables_in_regions_mem`] with the frame of the region rects given
+/// explicitly.
+pub fn extract_tables_in_regions_mem_in_frame(
+    buffer: [u8],
+    page_regions: Vec<(u32, Vec<[f32; 4]>)>,
+    frame: pdf_inspector.math.PositionFrame,
+) -> Result<Vec<PageRegionResult>, PdfError> {
+    extract_tables_in_regions_mem_with_options(buffer, page_regions, PositionOptions.new().frame(frame))
+}
+
+/// [`extract_tables_in_regions_mem_in_frame`] with every option given as a
+/// [`PositionOptions`].
+pub fn extract_tables_in_regions_mem_with_options(
+    buffer: [u8],
+    page_regions: Vec<(u32, Vec<[f32; 4]>)>,
+    options: PositionOptions,
+) -> Result<Vec<PageRegionResult>, PdfError> {
+    let frame = options.frame
+    validate_pdf_bytes(buffer)?
+    let d = load_pdf_mem(buffer)?
+    let needed_pages = needed_page_numbers(page_regions)
+    let items_by_page: Map<u32, Vec<TextItem>> = Map.new()
+    let rects_by_page: Map<u32, Vec<PdfRect>> = Map.new()
+    let lines_by_page: Map<u32, Vec<PdfLine>> = Map.new()
+    let page_heights: Map<u32, f32> = Map.new()
+    let page_thresholds: Map<u32, f32> = Map.new()
+    let rotated_pages: Map<u32, RegionCoordSpace> = Map.new()
+    let display_pages: Map<u32, pdf_inspector.math.DisplayPage> = Map.new()
+    for pi in 0..d.pages.len() {
+        let page_num = (pi + 1u64).to_u32()
+        if !region_contains_u32(needed_pages, page_num) { continue }
+        let page = d.pages[pi]
+        let page_data = extract_region_page(mut d, page, page_num, false, options.bold_from_weight, options.bold_weight_threshold)?
+        let page_h = page_data.page_box.y1 - page_data.page_box.y0
+        page_heights.insert(page_num, page_h)
+        if frame is .Display {
+            display_pages.insert(page_num, pdf_inspector.math.DisplayPage.new(mut d, page_data.page_id, page_data.page_box))
+        }
+        let items = page_data.items.clone()
+        let threshold = fix_letterspaced_items(mut items)
+        if threshold > 0.10 { page_thresholds.insert(page_num, threshold) }
+        if page_data.rotation != .Upright {
+            rotated_pages.insert(page_num, RegionCoordSpace.from_rotation(page_data.rotation))
+        }
+        items_by_page.insert(page_num, items)
+        rects_by_page.insert(page_num, page_data.rects.clone())
+        lines_by_page.insert(page_num, page_data.lines.clone())
+    }
+    let results: Vec<PageRegionResult> = []
+    for ri in 0..page_regions.len() {
+        let page_0idx = page_regions[ri].0
+        let regions = page_regions[ri].1
+        let page_1idx = if page_0idx == 0xFFFF_FFFFu32 { 0u32 } else { page_0idx + 1u32 }
+        let items: Vec<TextItem> = items_by_page.lookup(page_1idx) ?? []
+        let page_rects: Vec<PdfRect> = rects_by_page.lookup(page_1idx) ?? []
+        let page_lines: Vec<PdfLine> = lines_by_page.lookup(page_1idx) ?? []
+        let page_h = page_heights.lookup(page_1idx) ?? 792.0
+        let coords = rotated_pages.lookup(page_1idx) ?? RegionCoordSpace.Standard
+        let display_opt: Option<pdf_inspector.math.DisplayPage> = display_pages.lookup(page_1idx)
+        let page_width = if items.len() > 0u64 { content_width(items) } else { 1.0 }
+        let page_results: Vec<RegionText> = []
+        for k in 0..regions.len() {
+            let sheet = sheet_region_rect(regions[k], display_opt)
+            let rx1 = sheet[0]
+            let ry1 = sheet[1]
+            let rx2 = sheet[2]
+            let ry2 = sheet[3]
+            let bounds = region_bounds(rx1, ry1, rx2, ry2, page_h, coords)
+            let matched: Vec<TextItem> = []
+            for ii in 0..items.len() {
+                if region_overlaps_item(items[ii], bounds) { matched.push(items[ii].clone()) }
+            }
+            if matched.len() == 0u64 {
+                page_results.push(RegionText { text: "", needs_ocr: true, ocr_reason: .None })
+                continue
+            }
+            if region_items_have_decoding_issue(matched) {
+                page_results.push(RegionText { text: "", needs_ocr: true, ocr_reason: .Some(OCR_REASON_SUSPECTED_GARBLED_TEXT.clone()) })
+                continue
+            }
+            let base_font_size = region_most_common_font_size(matched)
+            let region_rects: Vec<PdfRect> = []
+            for rr in 0..page_rects.len() {
+                if region_overlaps_rect(page_rects[rr], bounds) { region_rects.push(page_rects[rr]) }
+            }
+            let region_lines: Vec<PdfLine> = []
+            for ll in 0..page_lines.len() {
+                if region_overlaps_line(page_lines[ll], bounds) { region_lines.push(page_lines[ll]) }
+            }
+            let region_text_chars: u64 = 0
+            for mi in 0..matched.len() { region_text_chars += std.text.char_count(matched[mi].text) }
+            let region_area = std.f32.max(0.0, rx2 - rx1) * std.f32.max(0.0, ry2 - ry1)
+            let line_region_has_vertical_rules = has_vertical_rules(region_lines)
+            let candidates: Vec<TableCandidate> = []
+            if region_rects.len() > 0u64 {
+                let (rect_tables, _) = detect_tables_from_rects(matched, region_rects, page_1idx)
+                for ti in 0..rect_tables.len() {
+                    if evaluate_table_candidate(rect_tables[ti], .Rect, matched, region_text_chars, region_area, line_region_has_vertical_rules) is .Some(candidate) {
+                        candidates.push(candidate)
+                        break
+                    }
+                }
+            }
+            if region_lines.len() > 0u64 {
+                let line_tables = detect_tables_from_lines(matched, region_lines, page_1idx)
+                for ti in 0..line_tables.len() {
+                    if evaluate_table_candidate(line_tables[ti], .Line, matched, region_text_chars, region_area, line_region_has_vertical_rules) is .Some(candidate) {
+                        candidates.push(candidate)
+                        break
+                    }
+                }
+            }
+            let detected = detect_tables_with_page_width(matched, base_font_size, false, page_width)
+            for ti in 0..detected.len() {
+                if evaluate_table_candidate(detected[ti], .Heuristic, matched, region_text_chars, region_area, line_region_has_vertical_rules) is .Some(candidate) {
+                    candidates.push(candidate)
+                    break
+                }
+            }
+            if try_build_table_from_columns(matched, page_1idx) is .Some(table) {
+                if evaluate_table_candidate(table, .Column, matched, region_text_chars, region_area, line_region_has_vertical_rules) is .Some(candidate) {
+                    candidates.push(candidate)
+                }
+            }
+            if try_build_key_value_table_from_rows(matched, page_1idx) is .Some(table) {
+                if evaluate_table_candidate(table, .KeyValue, matched, region_text_chars, region_area, line_region_has_vertical_rules) is .Some(candidate) {
+                    candidates.push(candidate)
+                }
+            }
+            if select_table_candidate(candidates) is .Some(idx) {
+                let candidate = candidates[idx]
+                page_results.push(RegionText { text: candidate.markdown.clone(), needs_ocr: false, ocr_reason: .None })
+            } else {
+                page_results.push(RegionText { text: "", needs_ocr: true, ocr_reason: .None })
+            }
+        }
+        results.push(PageRegionResult { page: page_0idx, regions: page_results })
+    }
+    .Ok(results)
+}
+
+// ---------------------------------------------------------------------------
+// Shared page extraction
+// ---------------------------------------------------------------------------
+
+/// One page's geometry in the visible-page-box frame, used by the region APIs.
+pub struct RegionPageData {
+    pub items: Vec<TextItem>
+    pub rects: Vec<PdfRect>
+    pub lines: Vec<PdfLine>
+    pub rotation: PageRotation
+    pub page_box: pdf_inspector.math.PageBox
+    pub page_id: pdf.ObjId
+}
+
+/// Extract one page's items/rects/lines in the visible-page-box frame:
+/// raw extraction, item merge, optional weight-based bold, page-box shift.
+pub fn extract_region_page(
+    mut d: PdfDoc,
+    page: pdf.PageInfo,
+    page_num: u32,
+    include_invisible: bool,
+    bold_from_weight: bool,
+    bold_weight_threshold: u16,
+) -> Result<RegionPageData, PdfError> {
+    let page_id_res: Result<pdf.ObjId, PdfError> = try { .Ok(pdf.get_obj(d.data, mut d.doc, page.obj_num)?) } catch { e => .Err(map_pdf_error(e)) }
+    let page_id = page_id_res?
+    let page_box = pdf_inspector.math.visible_page_box(mut d, page_id) ?? pdf_inspector.math.PageBox { x0: 0.0, y0: 0.0, x1: 612.0, y1: 792.0 }
+    let ex = extract_page(mut d, page, page_num, include_invisible)
+    if bold_from_weight {
+        let threshold = std.num.clamp<u16>(bold_weight_threshold, 100u16, 900u16)
+        read_bold_from_weight(mut ex.items, threshold)
+    }
+    let items = merge_text_items_with_clips(ex.items, ex.clips, ex.visual_rtl)
+    items = merge_scripts(items)
+    let (dx, dy) = ex.rotation.rotate_point(-page_box.x0, -page_box.y0)
+    if dx != 0.0 || dy != 0.0 {
+        for item in mut items {
+            item.x += dx
+            item.y += dy
+        }
+    }
+    let rects: Vec<PdfRect> = []
+    for i in 0..ex.rects.len() {
+        let r = ex.rects[i]
+        r.x += dx
+        r.y += dy
+        rects.push(r)
+    }
+    let lines: Vec<PdfLine> = []
+    for i in 0..ex.lines.len() {
+        let l = ex.lines[i]
+        l.x1 += dx
+        l.y1 += dy
+        l.x2 += dx
+        l.y2 += dy
+        lines.push(l)
+    }
+    .Ok(RegionPageData { items, rects, lines, rotation: ex.rotation, page_box, page_id })
+}
+
+// ---------------------------------------------------------------------------
+// Region helpers
+// ---------------------------------------------------------------------------
+
+priv fn needed_page_numbers(page_regions: Vec<(u32, Vec<[f32; 4]>)>) -> Vec<u32> {
+    let needed: Vec<u32> = []
+    for i in 0..page_regions.len() {
+        let p = page_regions[i].0
+        let p1 = if p == 0xFFFF_FFFFu32 { 0u32 } else { p + 1u32 }
+        if !region_contains_u32(needed, p1) { needed.push(p1) }
+    }
+    needed
+}
+
+priv fn region_contains_u32(v: Vec<u32>, x: u32) -> bool {
+    for i in 0..v.len() {
+        if v[i] == x { return true }
+    }
+    false
+}
+
+priv fn non_placeholder_alnum(items: [TextItem]) -> u64 {
+    let total: u64 = 0
+    for i in 0..items.len() {
+        if items[i].item_type is .Image { continue }
+        for c in items[i].text.chars() {
+            if std.text.is_alphanumeric(c) { total += 1 }
+        }
+    }
+    total
+}
+
+priv fn read_bold_from_weight(mut items: Vec<TextItem>, threshold: u16) {
+    for i in 0..items.len() {
+        if items[i].font_weight is .Some(weight) {
+            if weight >= threshold {
+                items[i].is_bold = true
+                items[i].bold_source = bold_source_first(items[i].bold_source, .Some(.WeightClass))
+            }
+        }
+    }
+}
+
+priv fn sheet_region_rect(rect: [f32; 4], display: Option<pdf_inspector.math.DisplayPage>) -> [f32; 4] {
+    if display is .Some(page) { return page.region_to_sheet(rect) }
+    rect
+}
+
+priv fn region_most_common_font_size(items: [TextItem]) -> f32 {
+    let freq: Map<i64, u64> = Map.new()
+    for i in 0..items.len() {
+        let key = (items[i].font_size * 10.0).to_i64()
+        let c = freq.lookup(key) ?? 0u64
+        freq.insert(key, c + 1u64)
+    }
+    let best_key: i64 = 0
+    let best_count: u64 = 0
+    for k in freq.keys_view() {
+        let c = freq.lookup(k) ?? 0u64
+        if c > best_count {
+            best_count = c
+            best_key = k
+        }
+    }
+    if best_count == 0u64 { 12.0 } else { best_key.to_f32() / 10.0 }
+}
+
+/// Quality-gate one table candidate for a region.
+pub fn evaluate_table_candidate(
+    table: Table,
+    source: TableCandidateSource,
+    matched: [TextItem],
+    region_text_chars: u64,
+    region_area: f32,
+    line_region_has_vertical_rules: bool,
+) -> Option<TableCandidate> {
+    let md = table_to_markdown(table)
+    if md.trim().len() == 0u64 { return .None }
+    if is_garbage_text(md) || is_cid_garbage(md) || detect_encoding_issues(md) || looks_like_partial_table_ex(md, true) {
+        return .None
+    }
+    if captured_only_a_fragment(md, region_text_chars) { return .None }
+    if !(source is .KeyValue) && region_text_density_too_low(region_text_chars, region_area) && !markdown_table_body_is_dense(md) {
+        return .None
+    }
+    let shape = markdown_table_shape(md)
+    let issue: Option<TableCandidateIssue> = .None
+    if source is .Line && line_region_has_vertical_rules && line_table_collapses_text_rows(table, matched, shape) {
+        issue = .Some(.LineRowUndercount)
+    } else if wide_table_sparse_prefix_undercount(md) {
+        issue = .Some(.SparseWideUndercount)
+    } else if !(source is .Line || source is .KeyValue) && text_cluster_column_undercount(matched, shape) {
+        issue = .Some(.TextColumnUndercount)
+    } else if prose_grid_fragment_needs_ocr(md) {
+        issue = .Some(.ProseGridFragment)
+    }
+    .Some(TableCandidate { markdown: md, source, shape, issue })
+}

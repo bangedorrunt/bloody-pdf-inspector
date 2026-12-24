@@ -1,0 +1,426 @@
+namespace pdf_inspector
+
+// Region-scoped vector grid detection, ported from
+// reference/pdf-inspector/src/lib.rs (detect_vector_grid_in_region_mem,
+// vector_grid_result_from_table, crop_px_bbox_is_plausible, line_grid_edges,
+// rect_grid_edges, inferred_grid_edges, infer_ascending_edges,
+// infer_descending_edges, snap_vector_edges, strictly_ordered,
+// normalized_rect_edges, vector_geometry_bounds, extracted_cell_to_crop_px).
+
+/// Region-scoped vector grid detection result for TSR-compatible callers.
+pub struct VectorGridDetection {
+    /// HTML-like structure tokens consumed by the TSR path.
+    pub structure_tokens: Vec<str>
+    /// One crop-pixel bbox per `<td>` token, in document order.
+    pub cell_bboxes: Vec<Vec<f32>>
+}
+
+@derive(Copy, Eq, Show)
+priv enum VectorGridSource {
+    Rects,
+    Lines,
+}
+
+/// Detect a vector ruled-line / rectangle grid inside one page region.
+///
+/// `region_pdf_pt_bbox` is `[x1, y1, x2, y2]` in PDF points, top-left origin,
+/// relative to the visible page box. The returned cell bboxes are crop-image
+/// pixels.
+pub fn detect_vector_grid_in_region_mem(
+    buffer: [u8],
+    page_idx: u32,
+    region_pdf_pt_bbox: [f32; 4],
+    render_dpi: f32,
+) -> Result<Option<VectorGridDetection>, PdfError> {
+    validate_pdf_bytes(buffer)?
+    let d = load_pdf_mem(buffer)?
+    let page_1idx = if page_idx == 0xFFFF_FFFFu32 { 0u32 } else { page_idx + 1u32 }
+    if page_1idx == 0u32 || page_1idx.to_u64() > d.pages.len() { return .Ok(.None) }
+    let page = d.pages[(page_1idx - 1u32).to_u64()]
+    let page_data = extract_region_page(mut d, page, page_1idx, false, false, 600u16)?
+    let page_h = page_data.page_box.y1 - page_data.page_box.y0
+    let items = page_data.items.clone()
+    let _threshold = fix_letterspaced_items(mut items)
+    let coords = RegionCoordSpace.from_rotation(page_data.rotation)
+    if !(coords is .Standard) { return .Ok(.None) }
+    let bounds = region_bounds(
+        region_pdf_pt_bbox[0], region_pdf_pt_bbox[1],
+        region_pdf_pt_bbox[2], region_pdf_pt_bbox[3],
+        page_h, coords,
+    )
+    let items_in_region: Vec<TextItem> = []
+    for i in 0..items.len() {
+        if region_overlaps_item(items[i], bounds) { items_in_region.push(items[i].clone()) }
+    }
+    if items_in_region.len() == 0u64 { return .Ok(.None) }
+    let rects_in_region: Vec<PdfRect> = []
+    for i in 0..page_data.rects.len() {
+        if region_overlaps_rect(page_data.rects[i], bounds) { rects_in_region.push(page_data.rects[i]) }
+    }
+    let lines_in_region: Vec<PdfLine> = []
+    for i in 0..page_data.lines.len() {
+        if region_overlaps_line(page_data.lines[i], bounds) { lines_in_region.push(page_data.lines[i]) }
+    }
+    let (rect_tables, _) = detect_tables_from_rects(items_in_region, rects_in_region, page_1idx)
+    for ti in 0..rect_tables.len() {
+        if vector_grid_result_from_table(
+            rect_tables[ti], .Rects, rects_in_region, lines_in_region,
+            region_pdf_pt_bbox, render_dpi, page_h, coords,
+        ) is .Some(result)
+        {
+            return .Ok(.Some(result))
+        }
+    }
+    let line_tables = detect_vector_grid_tables_from_lines(items_in_region, lines_in_region, page_1idx)
+    for ti in 0..line_tables.len() {
+        if vector_grid_result_from_table(
+            line_tables[ti], .Lines, rects_in_region, lines_in_region,
+            region_pdf_pt_bbox, render_dpi, page_h, coords,
+        ) is .Some(result)
+        {
+            return .Ok(.Some(result))
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn vector_grid_result_from_table(
+    table: Table,
+    source: VectorGridSource,
+    rects: [PdfRect],
+    lines: [PdfLine],
+    crop_pdf_pt_bbox: [f32; 4],
+    render_dpi: f32,
+    page_height: f32,
+    coord_space: RegionCoordSpace,
+) -> Option<VectorGridDetection> {
+    let num_rows = table.cells.len()
+    if num_rows == 0u64 { return .None }
+    let num_cols = table.cells[0].len()
+    if num_cols == 0u64 { return .None }
+    for ri in 0..num_rows {
+        if table.cells[ri].len() != num_cols { return .None }
+    }
+    let edges: Option<(Vec<f32>, Vec<f32>)> = .None
+    if source is .Rects {
+        edges = rect_grid_edges(rects, num_cols, num_rows)
+        if edges is .None { edges = inferred_grid_edges(table, rects, lines, num_cols, num_rows) }
+    } else {
+        edges = line_grid_edges(table, lines, num_cols, num_rows)
+        if edges is .None { edges = inferred_grid_edges(table, rects, lines, num_cols, num_rows) }
+    }
+    let .Some((x_edges, y_edges)) = edges else { return .None }
+    if x_edges.len() != num_cols + 1u64 || y_edges.len() != num_rows + 1u64 { return .None }
+    let structure_tokens: Vec<str> = []
+    let cell_bboxes: Vec<Vec<f32>> = []
+    structure_tokens.push("<table>")
+    for r in 0..num_rows {
+        structure_tokens.push("<tr>")
+        for c in 0..num_cols {
+            structure_tokens.push("<td></td>")
+            let bbox_opt = extracted_cell_to_crop_px(
+                [x_edges[c], y_edges[r + 1u64], x_edges[c + 1u64], y_edges[r]],
+                crop_pdf_pt_bbox, render_dpi, page_height, coord_space,
+            )
+            let .Some(bbox_px) = bbox_opt else { return .None }
+            if !crop_px_bbox_is_plausible(bbox_px, crop_pdf_pt_bbox, render_dpi) { return .None }
+            let bbox_vec: Vec<f32> = [bbox_px[0], bbox_px[1], bbox_px[2], bbox_px[3]]
+            cell_bboxes.push(bbox_vec)
+        }
+        structure_tokens.push("</tr>")
+    }
+    structure_tokens.push("</table>")
+    .Some(VectorGridDetection { structure_tokens, cell_bboxes })
+}
+
+pub fn crop_px_bbox_is_plausible(bbox_px: [f32; 4], crop_pdf_pt_bbox: [f32; 4], render_dpi: f32) -> bool {
+    let ppi = if render_dpi > 0.0 { render_dpi / 72.0 } else { 1.0 }
+    let crop_w = std.f32.abs(crop_pdf_pt_bbox[2] - crop_pdf_pt_bbox[0]) * ppi
+    let crop_h = std.f32.abs(crop_pdf_pt_bbox[3] - crop_pdf_pt_bbox[1]) * ppi
+    let slack = 1.0
+    bbox_px[0] >= -slack && bbox_px[1] >= -slack
+        && bbox_px[2] <= crop_w + slack && bbox_px[3] <= crop_h + slack
+}
+
+priv fn line_grid_edges(table: Table, lines: [PdfLine], num_cols: u64, num_rows: u64) -> Option<(Vec<f32>, Vec<f32>)> {
+    if lines.len() == 0u64 || table.columns.len() != num_cols + 1u64 || table.rows.len() != num_rows {
+        return .None
+    }
+    let angle_tolerance = std.f32.tan(2.0 * std.f32.PI / 180.0)
+    let ys: Vec<f32> = []
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let dx = std.f32.abs(line.x2 - line.x1)
+        let dy = std.f32.abs(line.y2 - line.y1)
+        let length = std.f32.sqrt(dx * dx + dy * dy)
+        if length < 20.0 { continue }
+        if dx > 0.01 && dy / dx <= angle_tolerance { ys.push((line.y1 + line.y2) * 0.5) }
+    }
+    let x_edges = table.columns.clone()
+    x_edges.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let snapped_y = snap_vector_edges(ys, true)
+    let y_edges: Vec<f32> = []
+    for ri in 0..table.rows.len() {
+        let row_top = table.rows[ri]
+        let matched = row_top
+        for si in 0..snapped_y.len() {
+            if std.f32.abs(snapped_y[si] - row_top) <= 3.0 {
+                matched = snapped_y[si]
+                break
+            }
+        }
+        y_edges.push(matched)
+    }
+    if y_edges.len() == 0u64 { return .None }
+    let last_top = y_edges[y_edges.len() - 1u64]
+    let bottom: Option<f32> = .None
+    for si in 0..snapped_y.len() {
+        let y = snapped_y[si]
+        if y < last_top - 3.0 {
+            if bottom is .None {
+                bottom = .Some(y)
+            } else if y > (bottom ?? y) {
+                bottom = .Some(y)
+            }
+        }
+    }
+    let .Some(bottom_y) = bottom else { return .None }
+    y_edges.push(bottom_y)
+    if x_edges.len() == num_cols + 1u64 && y_edges.len() == num_rows + 1u64 {
+        .Some((x_edges, y_edges))
+    } else {
+        .None
+    }
+}
+
+priv fn rect_grid_edges(rects: [PdfRect], num_cols: u64, num_rows: u64) -> Option<(Vec<f32>, Vec<f32>)> {
+    if rects.len() == 0u64 { return .None }
+    let xs: Vec<f32> = []
+    let ys: Vec<f32> = []
+    for i in 0..rects.len() {
+        let (x1, y1, x2, y2) = vg_normalized_rect_edges(rects[i])
+        if (x2 - x1) < 5.0 || (y2 - y1) < 5.0 { continue }
+        xs.push(x1)
+        xs.push(x2)
+        ys.push(y1)
+        ys.push(y2)
+    }
+    let x_edges = snap_vector_edges(xs, false)
+    let y_edges = snap_vector_edges(ys, true)
+    if x_edges.len() == num_cols + 1u64 && y_edges.len() == num_rows + 1u64 {
+        .Some((x_edges, y_edges))
+    } else {
+        .None
+    }
+}
+
+priv fn inferred_grid_edges(
+    table: Table,
+    rects: [PdfRect],
+    lines: [PdfLine],
+    num_cols: u64,
+    num_rows: u64,
+) -> Option<(Vec<f32>, Vec<f32>)> {
+    let bounds = vector_geometry_bounds(rects, lines)
+    let x_edges_opt: Option<Vec<f32>> = .None
+    if table.columns.len() == num_cols + 1u64 {
+        let edges = table.columns.clone()
+        edges.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        x_edges_opt = .Some(edges)
+    } else {
+        let b: Option<(f32, f32)> = if bounds is .Some(rb) { .Some((rb.x_min, rb.x_max)) } else { .None }
+        x_edges_opt = infer_ascending_edges(table.columns, num_cols, b)
+    }
+    let .Some(x_edges) = x_edges_opt else { return .None }
+    let y_edges_opt: Option<Vec<f32>> = .None
+    if table.rows.len() == num_rows + 1u64 {
+        let edges = table.rows.clone()
+        edges.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+        y_edges_opt = .Some(edges)
+    } else {
+        let b: Option<(f32, f32)> = if bounds is .Some(rb) { .Some((rb.y_min, rb.y_max)) } else { .None }
+        y_edges_opt = infer_descending_edges(table.rows, num_rows, b)
+    }
+    let .Some(y_edges) = y_edges_opt else { return .None }
+    .Some((x_edges, y_edges))
+}
+
+priv fn infer_ascending_edges(positions: [f32], expected_centers: u64, bounds: Option<(f32, f32)>) -> Option<Vec<f32>> {
+    if positions.len() != expected_centers || positions.len() == 0u64 { return .None }
+    let centers: Vec<f32> = []
+    for i in 0..positions.len() { centers.push(positions[i]) }
+    centers.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    if centers.len() == 1u64 { return .None }
+    let edges: Vec<f32> = []
+    let first_gap = centers[1] - centers[0]
+    let last_gap = centers[centers.len() - 1u64] - centers[centers.len() - 2u64]
+    let left: f32 = centers[0] - first_gap * 0.5
+    if bounds is .Some(b) {
+        if std.f32.is_finite(b.0) && b.0 < centers[0] { left = b.0 }
+    }
+    let right: f32 = centers[centers.len() - 1u64] + last_gap * 0.5
+    if bounds is .Some(b) {
+        if std.f32.is_finite(b.1) && b.1 > centers[centers.len() - 1u64] { right = b.1 }
+    }
+    edges.push(left)
+    for i in 0..(centers.len() - 1u64) {
+        edges.push((centers[i] + centers[i + 1u64]) * 0.5)
+    }
+    edges.push(right)
+    if strictly_ordered(edges, false) { .Some(edges) } else { .None }
+}
+
+priv fn infer_descending_edges(positions: [f32], expected_centers: u64, bounds: Option<(f32, f32)>) -> Option<Vec<f32>> {
+    if positions.len() != expected_centers || positions.len() == 0u64 { return .None }
+    let centers: Vec<f32> = []
+    for i in 0..positions.len() { centers.push(positions[i]) }
+    centers.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    if centers.len() == 1u64 { return .None }
+    let edges: Vec<f32> = []
+    let first_gap = centers[0] - centers[1]
+    let last_gap = centers[centers.len() - 2u64] - centers[centers.len() - 1u64]
+    let top: f32 = centers[0] + first_gap * 0.5
+    if bounds is .Some(b) {
+        if std.f32.is_finite(b.1) && b.1 > centers[0] { top = b.1 }
+    }
+    let bottom: f32 = centers[centers.len() - 1u64] - last_gap * 0.5
+    if bounds is .Some(b) {
+        if std.f32.is_finite(b.0) && b.0 < centers[centers.len() - 1u64] { bottom = b.0 }
+    }
+    edges.push(top)
+    for i in 0..(centers.len() - 1u64) {
+        edges.push((centers[i] + centers[i + 1u64]) * 0.5)
+    }
+    edges.push(bottom)
+    if strictly_ordered(edges, true) { .Some(edges) } else { .None }
+}
+
+priv fn snap_vector_edges(values: Vec<f32>, descending: bool) -> Vec<f32> {
+    let finite: Vec<f32> = []
+    for i in 0..values.len() {
+        if std.f32.is_finite(values[i]) { finite.push(values[i]) }
+    }
+    finite.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let snapped: Vec<f32> = []
+    let cluster: Vec<f32> = []
+    for i in 0..finite.len() {
+        let value = finite[i]
+        if cluster.len() > 0u64 && std.f32.abs(value - cluster[cluster.len() - 1u64]) <= 3.0 {
+            cluster.push(value)
+        } else {
+            if cluster.len() > 0u64 {
+                let sum: f32 = 0.0
+                for k in 0..cluster.len() { sum += cluster[k] }
+                snapped.push(sum / cluster.len().to_f32())
+            }
+            cluster.clear()
+            cluster.push(value)
+        }
+    }
+    if cluster.len() > 0u64 {
+        let sum: f32 = 0.0
+        for k in 0..cluster.len() { sum += cluster[k] }
+        snapped.push(sum / cluster.len().to_f32())
+    }
+    if descending {
+        snapped.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    }
+    snapped
+}
+
+priv fn strictly_ordered(values: [f32], descending: bool) -> bool {
+    if values.len() < 2u64 { return true }
+    for i in 0..(values.len() - 1u64) {
+        let a = values[i]
+        let b = values[i + 1u64]
+        if !(std.f32.is_finite(a) && std.f32.is_finite(b)) { return false }
+        if descending {
+            if !(a > b) { return false }
+        } else {
+            if !(a < b) { return false }
+        }
+    }
+    true
+}
+
+priv fn vg_normalized_rect_edges(rect: PdfRect) -> (f32, f32, f32, f32) {
+    let x1 = rect.x
+    let x2 = rect.x + rect.width
+    let y1 = rect.y
+    let y2 = rect.y + rect.height
+    (std.f32.min(x1, x2), std.f32.min(y1, y2), std.f32.max(x1, x2), std.f32.max(y1, y2))
+}
+
+priv fn vector_geometry_bounds(rects: [PdfRect], lines: [PdfLine]) -> Option<RegionBounds> {
+    let have = false
+    let x_min: f32 = 0.0
+    let y_min: f32 = 0.0
+    let x_max: f32 = 0.0
+    let y_max: f32 = 0.0
+    for i in 0..rects.len() {
+        let (x1, y1, x2, y2) = vg_normalized_rect_edges(rects[i])
+        if !have {
+            have = true
+            x_min = x1
+            y_min = y1
+            x_max = x2
+            y_max = y2
+        } else {
+            x_min = std.f32.min(x_min, x1)
+            y_min = std.f32.min(y_min, y1)
+            x_max = std.f32.max(x_max, x2)
+            y_max = std.f32.max(y_max, y2)
+        }
+    }
+    for i in 0..lines.len() {
+        let l = lines[i]
+        let x1 = std.f32.min(l.x1, l.x2)
+        let x2 = std.f32.max(l.x1, l.x2)
+        let y1 = std.f32.min(l.y1, l.y2)
+        let y2 = std.f32.max(l.y1, l.y2)
+        if !have {
+            have = true
+            x_min = x1
+            y_min = y1
+            x_max = x2
+            y_max = y2
+        } else {
+            x_min = std.f32.min(x_min, x1)
+            y_min = std.f32.min(y_min, y1)
+            x_max = std.f32.max(x_max, x2)
+            y_max = std.f32.max(y_max, y2)
+        }
+    }
+    if have {
+        .Some(RegionBounds { x_min, y_min, x_max, y_max })
+    } else {
+        .None
+    }
+}
+
+priv fn extracted_cell_to_crop_px(
+    bbox: [f32; 4],
+    crop_pdf_pt_bbox: [f32; 4],
+    render_dpi: f32,
+    page_height: f32,
+    coord_space: RegionCoordSpace,
+) -> Option<[f32; 4]> {
+    let tl = extracted_bbox_to_page_top_left(bbox, page_height, coord_space)
+    let x1 = tl[0]
+    let y1 = tl[1]
+    let x2 = tl[2]
+    let y2 = tl[3]
+    if !(std.f32.is_finite(x1) && std.f32.is_finite(y1) && std.f32.is_finite(x2) && std.f32.is_finite(y2)) {
+        return .None
+    }
+    if x1 >= x2 || y1 >= y2 { return .None }
+    let ppi = if render_dpi > 0.0 { render_dpi / 72.0 } else { 1.0 }
+    let crop_x1 = crop_pdf_pt_bbox[0]
+    let crop_y1 = crop_pdf_pt_bbox[1]
+    .Some([
+        (x1 - crop_x1) * ppi,
+        (y1 - crop_y1) * ppi,
+        (x2 - crop_x1) * ppi,
+        (y2 - crop_y1) * ppi,
+    ])
+}

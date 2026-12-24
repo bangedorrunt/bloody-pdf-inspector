@@ -1,0 +1,607 @@
+namespace pdf_inspector
+
+// Region table candidate quality gates, ported from
+// reference/pdf-inspector/src/lib.rs (captured_only_a_fragment,
+// region_text_density_too_low, TableCandidateSource, TableCandidate,
+// select_table_candidate, markdown_table_shape, line_table_collapses_text_rows,
+// has_vertical_rules, wide_table_sparse_prefix_undercount,
+// text_cluster_column_undercount, prose_grid_fragment_needs_ocr,
+// looks_like_partial_table_ex, markdown_table_body_is_dense).
+
+@derive(Copy, Eq, Show)
+pub enum TableCandidateSource {
+    Rect,
+    Line,
+    Heuristic,
+    Column,
+    KeyValue,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TableCandidateIssue {
+    LineRowUndercount,
+    SparseWideUndercount,
+    TextColumnUndercount,
+    ProseGridFragment,
+}
+
+@derive(Copy, Eq, Show)
+pub struct MarkdownTableShape {
+    pub rows: u64
+    pub cols: u64
+    pub raw_cols: u64
+}
+
+pub struct TableCandidate {
+    pub markdown: str
+    pub source: TableCandidateSource
+    pub shape: MarkdownTableShape
+    pub issue: Option<TableCandidateIssue>
+}
+
+/// Return true when the captured table markdown represents only a small
+/// fraction of the text the page extractor actually saw inside the region.
+pub fn captured_only_a_fragment(markdown: str, region_text_chars: u64) -> bool {
+    if region_text_chars <= 200u64 { return false }
+    let captured_text_chars: u64 = 0
+    for c in markdown.chars() {
+        if c != 124u32 && c != 45u32 && c != 10u32 { captured_text_chars += 1 }
+    }
+    captured_text_chars * 4u64 < region_text_chars
+}
+
+/// Return true when the text the page extractor saw inside this region is far
+/// too little for the bbox area — a strong signal of a font-CMap failure.
+pub fn region_text_density_too_low(region_text_chars: u64, region_area: f32) -> bool {
+    if region_text_chars < 20u64 { return false }
+    if !(region_area >= 30_000.0 && region_area <= 400_000.0) { return false }
+    region_text_chars.to_f32() / region_area < 0.003
+}
+
+/// Index of the selected candidate, or None when every candidate is rejected.
+pub fn select_table_candidate(candidates: [TableCandidate]) -> Option<u64> {
+    if candidates.len() == 0u64 { return .None }
+    let first = candidates[0]
+    if first.issue is .Some(.LineRowUndercount) {
+        for i in 0..candidates.len() {
+            let candidate = candidates[i]
+            let layout_source = candidate.source is .Heuristic || candidate.source is .Column || candidate.source is .KeyValue
+            if layout_source && candidate.issue is .None && candidate.shape.cols * 10u64 >= first.shape.cols * 13u64 {
+                return .Some(i)
+            }
+        }
+        return .None
+    }
+    let accepted: Option<u64> = .None
+    for i in 0..candidates.len() {
+        if candidates[i].issue is .None {
+            accepted = .Some(i)
+            break
+        }
+    }
+    let .Some(accepted_idx) = accepted else { return .None }
+    let accepted_source = candidates[accepted_idx].source
+    if accepted_source is .Rect || accepted_source is .Line {
+        for i in 0..candidates.len() {
+            let candidate = candidates[i]
+            let layout_source = candidate.source is .Heuristic || candidate.source is .Column || candidate.source is .KeyValue
+            if layout_source && candidate.issue is .None && heuristic_substantially_better(candidate.shape, candidates[accepted_idx].shape) {
+                accepted_idx = i
+                break
+            }
+        }
+    }
+    if candidates[accepted_idx].source is .Heuristic {
+        for i in 0..candidates.len() {
+            let candidate = candidates[i]
+            let layout_source = candidate.source is .Column || candidate.source is .KeyValue
+            if layout_source && candidate.issue is .None
+                && candidate.shape.cols >= candidates[accepted_idx].shape.cols
+                && candidate.shape.rows > candidates[accepted_idx].shape.rows
+            {
+                accepted_idx = i
+                break
+            }
+        }
+    }
+    .Some(accepted_idx)
+}
+
+pub fn heuristic_substantially_better(heuristic: MarkdownTableShape, accepted: MarkdownTableShape) -> bool {
+    (accepted.rows > 0u64 && heuristic.rows * 2u64 >= accepted.rows * 3u64)
+        || (accepted.cols > 0u64 && heuristic.cols * 10u64 >= accepted.cols * 13u64)
+}
+
+pub fn markdown_table_shape(markdown: str) -> MarkdownTableShape {
+    let rows: u64 = 0
+    let cols: u64 = 0
+    let raw_cols: u64 = 0
+    let pipe_rows = markdown_pipe_rows(markdown)
+    for ri in 0..pipe_rows.len() {
+        let cells = pipe_rows[ri]
+        rows += 1
+        if cells.len() > raw_cols { raw_cols = cells.len() }
+        let non_empty: u64 = 0
+        for ci in 0..cells.len() {
+            if cells[ci].trim().len() > 0 { non_empty += 1 }
+        }
+        if non_empty > cols { cols = non_empty }
+    }
+    MarkdownTableShape { rows, cols, raw_cols }
+}
+
+pub fn markdown_pipe_rows(markdown: str) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = []
+    for line in markdown.lines() {
+        let trimmed = line.trim()
+        if !trimmed.starts_with("|") || !trimmed.ends_with("|") { continue }
+        if is_markdown_separator_row(trimmed) { continue }
+        let parts = trimmed.split("|")
+        if parts.len() < 3u64 { continue }
+        let cells: Vec<str> = []
+        for k in 1..(parts.len() - 1u64) { cells.push(parts[k].clone()) }
+        rows.push(cells)
+    }
+    rows
+}
+
+pub fn is_markdown_separator_row(line: str) -> bool {
+    let saw_dash = false
+    for ch in line.chars() {
+        if ch == 45u32 {
+            saw_dash = true
+        } else if ch == 124u32 || ch == 58u32 || ch == 32u32 {
+        } else {
+            return false
+        }
+    }
+    saw_dash
+}
+
+pub fn line_table_collapses_text_rows(table: Table, items: [TextItem], shape: MarkdownTableShape) -> bool {
+    let non_empty_rows: u64 = 0
+    for ri in 0..table.cells.len() {
+        let row = table.cells[ri]
+        let any = for ci in 0..row.len() {
+            if row[ci].trim().len() > 0 { break true }
+        } else { false }
+        if any { non_empty_rows += 1 }
+    }
+    let table_rows = std.num.max<u64>(shape.rows, non_empty_rows)
+    let table_cols = std.num.max<u64>(shape.raw_cols, shape.cols)
+    if !(table_rows >= 2u64 && table_rows <= 4u64) || table_cols < 3u64 { return false }
+    let captured_ys: Vec<f32> = []
+    let captured_chars: u64 = 0
+    for k in 0..table.item_indices.len() {
+        let idx = table.item_indices[k]
+        if idx >= items.len() { continue }
+        let item = items[idx]
+        if item.text.trim().len() == 0 { continue }
+        captured_chars += std.text.char_count(item.text)
+        captured_ys.push(item.y)
+    }
+    if captured_chars <= 200u64 { return false }
+    let implicit_rows = y_cluster_count_ys(captured_ys)
+    implicit_rows >= 4u64 && table_rows * 2u64 <= implicit_rows
+}
+
+pub fn y_cluster_count_ys(ys_in: Vec<f32>) -> u64 {
+    if ys_in.len() == 0u64 { return 0u64 }
+    let ys = ys_in.clone()
+    ys.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let clusters: u64 = 1
+    let center = ys[0]
+    let count: u64 = 1
+    for i in 1..ys.len() {
+        let y = ys[i]
+        if std.f32.abs(y - center) > 3.0 {
+            clusters += 1
+            center = y
+            count = 1
+        } else {
+            center = (center * count.to_f32() + y) / (count.to_f32() + 1.0)
+            count += 1
+        }
+    }
+    clusters
+}
+
+pub fn has_vertical_rules(lines: [PdfLine]) -> bool {
+    let angle_tolerance = std.f32.tan(2.0 * std.f32.PI / 180.0)
+    let count: u64 = 0
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let dx = std.f32.abs(line.x2 - line.x1)
+        let dy = std.f32.abs(line.y2 - line.y1)
+        let length = std.f32.sqrt(dx * dx + dy * dy)
+        if length >= 20.0 && dy > 0.01 && dx / dy <= angle_tolerance { count += 1 }
+    }
+    count >= 2u64
+}
+
+pub fn wide_table_sparse_prefix_undercount(markdown: str) -> bool {
+    let rows = markdown_pipe_rows(markdown)
+    if rows.len() < 4u64 { return false }
+    let header = rows[0]
+    let raw_cols = header.len()
+    if raw_cols < 8u64 { return false }
+    let empty_count: u64 = 0
+    let empty_idx: u64 = 0
+    for ci in 0..raw_cols {
+        if header[ci].trim().len() == 0 {
+            empty_count += 1
+            empty_idx = ci
+        }
+    }
+    if empty_count != 1u64 { return false }
+    if empty_idx == 0u64 || empty_idx >= raw_cols / 2u64 { return false }
+    let prefix_end = std.num.min<u64>(std.num.max<u64>(raw_cols / 2u64, empty_idx + 1u64), raw_cols)
+    if prefix_end <= 2u64 { return false }
+    let data_rows: u64 = 0
+    let sparse_prefix_rows: u64 = 0
+    for ri in 1..rows.len() {
+        let row = rows[ri]
+        let all_empty = for ci in 0..row.len() {
+            if row[ci].trim().len() > 0 { break false }
+        } else { true }
+        if all_empty { continue }
+        data_rows += 1
+        let empty_prefix_cells: u64 = 0
+        let take_n = if prefix_end > 1u64 { prefix_end - 1u64 } else { 0u64 }
+        for ci in 1..row.len() {
+            if ci - 1u64 >= take_n { break }
+            if row[ci].trim().len() == 0 { empty_prefix_cells += 1 }
+        }
+        if empty_prefix_cells >= 2u64 { sparse_prefix_rows += 1 }
+    }
+    data_rows >= 3u64 && sparse_prefix_rows * 2u64 >= data_rows
+}
+
+pub fn text_cluster_column_undercount(items: [TextItem], shape: MarkdownTableShape) -> bool {
+    let table_cols = std.num.max<u64>(shape.raw_cols, shape.cols)
+    if table_cols < 2u64 || items.len() < table_cols * 2u64 { return false }
+    let cluster_counts = x_cluster_item_counts(items)
+    if cluster_counts.len() == 0u64 { return false }
+    let dominant: u64 = 0
+    for i in 0..cluster_counts.len() {
+        if cluster_counts[i] > dominant { dominant = cluster_counts[i] }
+    }
+    let min_cluster_size = std.num.max<u64>(dominant / 4u64, 2u64)
+    let significant_clusters: u64 = 0
+    for i in 0..cluster_counts.len() {
+        if cluster_counts[i] >= min_cluster_size { significant_clusters += 1 }
+    }
+    let wide_undercount = table_cols >= 6u64 && significant_clusters >= table_cols + 2u64
+        && significant_clusters * 10u64 >= table_cols * 12u64
+    let narrow_undercount = significant_clusters >= 3u64 && significant_clusters >= table_cols * 2u64
+    wide_undercount || narrow_undercount
+}
+
+pub fn x_cluster_item_counts(items: [TextItem]) -> Vec<u64> {
+    let xs: Vec<f32> = []
+    for i in 0..items.len() {
+        if items[i].text.trim().len() > 0 { xs.push(items[i].x) }
+    }
+    if xs.len() == 0u64 { return [] }
+    xs.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let counts: Vec<u64> = []
+    let center = xs[0]
+    let count: u64 = 1
+    for i in 1..xs.len() {
+        let x = xs[i]
+        if std.f32.abs(x - center) > 8.0 {
+            counts.push(count)
+            center = x
+            count = 1
+        } else {
+            center = (center * count.to_f32() + x) / (count.to_f32() + 1.0)
+            count += 1
+        }
+    }
+    counts.push(count)
+    counts
+}
+
+pub fn prose_grid_fragment_needs_ocr(markdown: str) -> bool {
+    let rows = markdown_pipe_rows(markdown)
+    if rows.len() < 2u64 { return false }
+    let raw_cols = rows[0].len()
+    if raw_cols < 2u64 || raw_cols > 4u64 { return false }
+    let seen_by_col: Vec<u64> = []
+    let compact_by_col: Vec<u64> = []
+    for _ in 0..raw_cols {
+        seen_by_col.push(0u64)
+        compact_by_col.push(0u64)
+    }
+    let long_prose: u64 = 0
+    let total: u64 = 0
+    for ri in 1..rows.len() {
+        let row = rows[ri]
+        let lim = std.num.min<u64>(row.len(), raw_cols)
+        for col in 0..lim {
+            let trimmed = row[col].trim()
+            if trimmed.len() == 0 { continue }
+            total += 1
+            seen_by_col[col] += 1
+            if compact_identifier_cell(trimmed) { compact_by_col[col] += 1 }
+            if long_prose_cell(trimmed) { long_prose += 1 }
+        }
+    }
+    let min_total = if raw_cols == 2u64 { 2u64 } else { raw_cols * 2u64 }
+    if total < min_total { return false }
+    if long_prose * 3u64 < total * 2u64 { return false }
+    for col in 0..raw_cols {
+        if seen_by_col[col] >= 3u64 && compact_by_col[col] * 2u64 >= seen_by_col[col] { return false }
+    }
+    true
+}
+
+pub fn compact_identifier_cell(cell: str) -> bool {
+    let trimmed = cell.trim()
+    if trimmed.len() == 0u64 { return false }
+    let words = word_count(trimmed)
+    if words <= 3u64 && std.text.char_count(trimmed) <= 40u64 { return true }
+    let chars: u64 = 0
+    for c in trimmed.chars() {
+        if !std.text.is_whitespace(c) { chars += 1 }
+    }
+    if chars == 0u64 || chars > 48u64 { return false }
+    let compact_marks: u64 = 0
+    for c in trimmed.chars() {
+        if (c >= 48u32 && c <= 57u32) || c == 46u32 || c == 44u32 || c == 58u32 || c == 59u32
+            || c == 47u32 || c == 45u32 || c == 40u32 || c == 41u32 || c == 91u32 || c == 93u32
+        {
+            compact_marks += 1
+        }
+    }
+    compact_marks * 2u64 >= chars
+}
+
+pub fn long_prose_cell(cell: str) -> bool {
+    let trimmed = cell.trim()
+    if compact_identifier_cell(trimmed) { return false }
+    let words = word_count(trimmed)
+    let alpha: u64 = 0
+    for c in trimmed.chars() {
+        if std.text.is_alphabetic(c) { alpha += 1 }
+    }
+    words >= 4u64 && alpha >= 12u64
+}
+
+pub fn word_count(text: str) -> u64 {
+    let n: u64 = 0
+    for word in text.split_whitespace() {
+        let has_alnum = for c in word.chars() {
+            if std.text.is_alphanumeric(c) { break true }
+        } else { false }
+        if has_alnum { n += 1 }
+    }
+    n
+}
+
+pub fn compact_title_like_cell(cell: str) -> bool {
+    let trimmed = cell.trim()
+    if trimmed.len() < 3u64 || trimmed.len() > 80u64 || !starts_with_uppercase_alpha(trimmed) { return false }
+    let words: u64 = 0
+    for word in trimmed.split_whitespace() {
+        let has_alpha = for c in word.chars() {
+            if std.text.is_alphabetic(c) { break true }
+        } else { false }
+        if has_alpha { words += 1 }
+    }
+    words >= 1u64 && words <= 6u64
+}
+
+pub fn numbered_rowspan_hierarchy_needs_ocr(markdown: str) -> bool {
+    let rows = markdown_pipe_rows(markdown)
+    if rows.len() < 6u64 { return false }
+    let n_cols = rows[0].len()
+    if n_cols < 3u64 || n_cols > 6u64 { return false }
+    let numbered_group_rows: u64 = 0
+    let blank_first_subrows: u64 = 0
+    for ri in 1..rows.len() {
+        let row = rows[ri]
+        if row.len() > 0u64 && starts_with_numbered_label(row[0]) { numbered_group_rows += 1 }
+        if row.len() > 1u64 && row[0].trim().len() == 0u64 && compact_title_like_cell(row[1]) { blank_first_subrows += 1 }
+    }
+    numbered_group_rows >= 2u64 && blank_first_subrows >= 2u64
+}
+
+pub fn looks_like_partial_table_ex(markdown: str, layout_assisted: bool) -> bool {
+    let lines: Vec<str> = []
+    for l in markdown.lines() {
+        if l.starts_with("|") { lines.push(l.clone()) }
+    }
+    if lines.len() < 2u64 { return false }
+    let header_line = lines[0]
+    let separator_line = lines[1]
+    if !is_pipe_separator_line(separator_line) { return true }
+    let cells = split_pipe_trimmed(header_line)
+    if cells.len() < 3u64 { return false }
+    let header_cells: Vec<str> = []
+    for k in 1..(cells.len() - 1u64) { header_cells.push(cells[k].clone()) }
+    let n_cols = header_cells.len()
+    if n_cols < 2u64 { return false }
+    if layout_assisted && numbered_rowspan_hierarchy_needs_ocr(markdown) { return true }
+    if !layout_assisted {
+        let first = header_cells[0]
+        let trimmed = first.trim()
+        if trimmed.len() > 0u64 && region_all_ascii_digits(trimmed) { return true }
+    }
+    let header_empty_indices: Vec<u64> = []
+    for idx in 0..header_cells.len() {
+        if header_cells[idx].len() == 0u64 { header_empty_indices.push(idx) }
+    }
+    let empty_count = header_empty_indices.len()
+    if layout_assisted {
+        if n_cols >= 3u64 && empty_count >= 2u64 && !layout_assisted_empty_header_has_dense_body(markdown, n_cols) {
+            return true
+        }
+    } else if n_cols >= 3u64 && empty_count >= 1u64 {
+        return true
+    }
+    let seen: Vec<str> = []
+    for ci in 0..header_cells.len() {
+        let cell = header_cells[ci]
+        if cell.len() == 0u64 { continue }
+        let dup = for si in 0..seen.len() {
+            if seen[si] == cell { break true }
+        } else { false }
+        if dup { return true }
+        seen.push(cell.clone())
+    }
+    if lines.len() > 2u64 {
+        let first_data_line = lines[2]
+        let data_cells = split_pipe_trimmed(first_data_line)
+        if data_cells.len() >= 3u64 {
+            let data_inner: Vec<str> = []
+            for k in 1..(data_cells.len() - 1u64) { data_inner.push(data_cells[k].clone()) }
+            let empty_data: u64 = 0
+            for ci in 0..data_inner.len() {
+                if data_inner[ci].len() == 0u64 { empty_data += 1 }
+            }
+            let threshold: u64 = if layout_assisted { 2u64 } else { 3u64 }
+            if n_cols >= 3u64 && empty_data * threshold >= n_cols {
+                let shares_spacer = false
+                if layout_assisted && layout_assisted_empty_header_has_dense_body(markdown, n_cols) {
+                    for idx in 0..data_inner.len() {
+                        if data_inner[idx].trim().len() == 0u64 && region_contains_u64(header_empty_indices, idx) {
+                            shares_spacer = true
+                            break
+                        }
+                    }
+                }
+                let section_label = layout_assisted && layout_assisted_sparse_section_row_is_ok(data_inner, markdown, n_cols)
+                if !shares_spacer && !section_label { return true }
+            }
+        }
+    }
+    let data_rows: Vec<Vec<str>> = []
+    for li in 2..lines.len() {
+        let parts = split_pipe_trimmed(lines[li])
+        if parts.len() >= 3u64 {
+            let inner: Vec<str> = []
+            for k in 1..(parts.len() - 1u64) { inner.push(parts[k].clone()) }
+            if inner.len() > 0u64 { data_rows.push(inner) }
+        }
+    }
+    if n_cols >= 2u64 && data_rows.len() >= 4u64 {
+        let continuation: u64 = 0
+        let total: u64 = 0
+        for ri in 0..data_rows.len() {
+            let row = data_rows[ri]
+            for ci in 0..row.len() {
+                let trimmed = row[ci].trim()
+                if trimmed.len() == 0u64 { continue }
+                total += 1
+                let first: std.text.Char = for c in trimmed.chars() { break c } else { std.text.Char(0) }
+                if tables_is_lower_char(first) || first == 44u32 || first == 46u32
+                    || first == 59u32 || first == 41u32 || first == 34u32 || first == 39u32
+                    || first == 0x201Du32 || first == 0x2019u32
+                {
+                    continuation += 1
+                }
+            }
+        }
+        if total > 0u64 && continuation * 5u64 >= total * 3u64 { return true }
+    }
+    false
+}
+
+priv fn is_pipe_separator_line(line: str) -> bool {
+    for c in line.chars() {
+        if c != 124u32 && c != 45u32 && c != 32u32 { return false }
+    }
+    true
+}
+
+priv fn split_pipe_trimmed(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in line.split("|") { out.push(part.trim().clone()) }
+    out
+}
+
+priv fn region_all_ascii_digits(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for c in s.chars() {
+        if c < 48u32 || c > 57u32 { return false }
+    }
+    true
+}
+
+priv fn region_contains_u64(v: Vec<u64>, x: u64) -> bool {
+    for i in 0..v.len() {
+        if v[i] == x { return true }
+    }
+    false
+}
+
+pub fn layout_assisted_empty_header_has_dense_body(markdown: str, n_cols: u64) -> bool {
+    let rows = markdown_pipe_rows(markdown)
+    let data_row_count: u64 = 0
+    let total_filled: u64 = 0
+    let rows_with_multiple_cells: u64 = 0
+    let max_filled_in_row: u64 = 0
+    for ri in 1..rows.len() {
+        let row = rows[ri]
+        let filled: u64 = 0
+        for ci in 0..row.len() {
+            if row[ci].trim().len() > 0u64 { filled += 1 }
+        }
+        if filled == 0u64 { continue }
+        data_row_count += 1
+        total_filled += filled
+        if filled > max_filled_in_row { max_filled_in_row = filled }
+        if filled >= 2u64 { rows_with_multiple_cells += 1 }
+    }
+    if data_row_count < 2u64 || n_cols < 3u64 { return false }
+    let total_cells = data_row_count * n_cols
+    rows_with_multiple_cells * 2u64 >= data_row_count
+        && max_filled_in_row >= std.num.min<u64>(n_cols, 3u64)
+        && total_filled * 100u64 >= total_cells * 45u64
+}
+
+pub fn layout_assisted_sparse_section_row_is_ok(row: Vec<str>, markdown: str, n_cols: u64) -> bool {
+    let labels: Vec<str> = []
+    for ci in 0..row.len() {
+        let t = row[ci].trim()
+        if t.len() > 0u64 { labels.push(t.clone()) }
+    }
+    if labels.len() != 1u64 { return false }
+    let label = labels[0]
+    if label.len() > 40u64 { return false }
+    let has_alpha = for ch in label.chars() {
+        if std.text.is_alphabetic(ch) { break true }
+    } else { false }
+    if !has_alpha { return false }
+    if label.ends_with(".") || label.ends_with("!") || label.ends_with("?") || label.ends_with(":") {
+        return false
+    }
+    layout_assisted_empty_header_has_dense_body(markdown, n_cols)
+}
+
+pub fn markdown_table_body_is_dense(markdown: str) -> bool {
+    let rows = markdown_pipe_rows(markdown)
+    let cols: u64 = 0
+    for ri in 0..rows.len() {
+        if rows[ri].len() > cols { cols = rows[ri].len() }
+    }
+    if cols < 3u64 { return false }
+    let data_row_count: u64 = 0
+    let filled_cells: u64 = 0
+    let rows_with_multiple_cells: u64 = 0
+    for ri in 1..rows.len() {
+        let row = rows[ri]
+        let filled: u64 = 0
+        for ci in 0..row.len() {
+            if row[ci].trim().len() > 0u64 { filled += 1 }
+        }
+        if filled == 0u64 { continue }
+        data_row_count += 1
+        filled_cells += filled
+        if filled >= std.num.min<u64>(cols, 3u64) { rows_with_multiple_cells += 1 }
+    }
+    if data_row_count < 3u64 { return false }
+    let total_cells = data_row_count * cols
+    rows_with_multiple_cells * 2u64 >= data_row_count && filled_cells * 100u64 >= total_cells * 45u64
+}
