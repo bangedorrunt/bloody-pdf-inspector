@@ -1,0 +1,119 @@
+namespace pdf_inspector.verify.structure_table_model
+
+test "structure table model: exhaustive exploration and conformance over real parser/renderer" {
+    let sp = verify.spec<StructTableModel, StructTableState, StructTableAct>(StructTableModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "structure_table_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "structure_table_model" })
+    match proof {
+        .Proved { .. } => assert true,
+        .Violated { detail, .. } => assert detail == "ZZZ",
+        _ => assert false,
+    }
+}
+
+test "structure table model: planted rowspan bug is caught" {
+    let mutant = verify.spec<StructTableModel, StructTableState, StructTableAct>(StructTableModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "structure_table_model_mutant_rowspan" }).verdict
+    let verdict = verify.breaks("ignore-rowspan", proof, op: .Some("rowspan-shift"), kind: .Some(verify.FailureKind.Custom("bad-rowspan")))
+    verdict.assert_caught()
+}
+
+test "structure table model: planted header bug is caught" {
+    let mutant = verify.spec<StructTableModel, StructTableState, StructTableAct>(StructTableModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "structure_table_model_mutant_header" }).verdict
+    let verdict = verify.breaks("ignore-thead", proof, op: .Some("header-count"), kind: .Some(verify.FailureKind.Custom("bad-header")))
+    verdict.assert_caught()
+}
+
+test "structure table model: planted dropped-column bug is caught" {
+    let mutant = verify.spec<StructTableModel, StructTableState, StructTableAct>(StructTableModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "structure_table_model_mutant_col" }).verdict
+    let verdict = verify.breaks("drop-column", proof, op: .Some("grid-shape"), kind: .Some(verify.FailureKind.Custom("bad-grid")))
+    verdict.assert_caught()
+}
+
+test "structure table model: planted separator bug is caught" {
+    let mutant = verify.spec<StructTableModel, StructTableState, StructTableAct>(StructTableModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "structure_table_model_mutant_sep" }).verdict
+    let verdict = verify.breaks("separator-row0", proof, op: .Some("separator-row"), kind: .Some(verify.FailureKind.Custom("bad-separator")))
+    verdict.assert_caught()
+}
+
+test "structure table model: planted dropped-row bug is caught" {
+    let mutant = verify.spec<StructTableModel, StructTableState, StructTableAct>(StructTableModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "structure_table_model_mutant_row" }).verdict
+    let verdict = verify.breaks("drop-row", proof, op: .Some("grid-shape"), kind: .Some(verify.FailureKind.Custom("bad-grid")))
+    verdict.assert_caught()
+}
+
+test "structure table model: honest proof survives the mutation gate" {
+    let honest = verify.spec<StructTableModel, StructTableState, StructTableAct>(StructTableModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "structure_table_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "structure table model: conformance catches a broken SUT that ignores rowspan" {
+    let sp = verify.spec<StructTableModel, StructTableState, StructTableAct>(StructTableModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "structure_table_model_sut_rowspan" })
+    let broken = BrokenStructTableSut {
+        phase: 0u8, rows: 0u8, cols: 0u8, header_rows: 0u8, rowspan: false,
+        cells: 0u8, header_cells: 0u8, second_row_first_col: 0u8,
+        grid_rows: 0u8, grid_cols: 0u8, separator_after_row: 0u8, markdown_lines: 0u8,
+        structured: [], markdown: "", bug: 1u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "structure_table_model_sut_rowspan" })
+    let verdict = verify.breaks("sut-ignore-rowspan", proof, op: .Some("parse 2 2 0 true"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "structure table model: conformance catches a broken SUT that ignores headers" {
+    let sp = verify.spec<StructTableModel, StructTableState, StructTableAct>(StructTableModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "structure_table_model_sut_header" })
+    let broken = BrokenStructTableSut {
+        phase: 0u8, rows: 0u8, cols: 0u8, header_rows: 0u8, rowspan: false,
+        cells: 0u8, header_cells: 0u8, second_row_first_col: 0u8,
+        grid_rows: 0u8, grid_cols: 0u8, separator_after_row: 0u8, markdown_lines: 0u8,
+        structured: [], markdown: "", bug: 2u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "structure_table_model_sut_header" })
+    let verdict = verify.breaks("sut-ignore-header", proof, op: .Some("parse 1 1 1 false"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "structure table model: conformance catches a broken SUT that drops a column" {
+    let sp = verify.spec<StructTableModel, StructTableState, StructTableAct>(StructTableModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "structure_table_model_sut_col" })
+    let broken = BrokenStructTableSut {
+        phase: 0u8, rows: 0u8, cols: 0u8, header_rows: 0u8, rowspan: false,
+        cells: 0u8, header_cells: 0u8, second_row_first_col: 0u8,
+        grid_rows: 0u8, grid_cols: 0u8, separator_after_row: 0u8, markdown_lines: 0u8,
+        structured: [], markdown: "", bug: 3u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "structure_table_model_sut_col" })
+    let verdict = verify.breaks("sut-drop-column", proof, op: .Some("render"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "structure table model: conformance catches a broken SUT that misplaces the separator" {
+    let sp = verify.spec<StructTableModel, StructTableState, StructTableAct>(StructTableModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "structure_table_model_sut_sep" })
+    let broken = BrokenStructTableSut {
+        phase: 0u8, rows: 0u8, cols: 0u8, header_rows: 0u8, rowspan: false,
+        cells: 0u8, header_cells: 0u8, second_row_first_col: 0u8,
+        grid_rows: 0u8, grid_cols: 0u8, separator_after_row: 0u8, markdown_lines: 0u8,
+        structured: [], markdown: "", bug: 4u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "structure_table_model_sut_sep" })
+    let verdict = verify.breaks("sut-separator", proof, op: .Some("render"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}

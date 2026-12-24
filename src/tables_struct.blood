@@ -1,0 +1,2102 @@
+namespace pdf_inspector
+
+// Structure-recovery-aware (TSR) table assembly (port of
+// reference/pdf-inspector/src/tables/structured.rs), structure-tree table
+// detection (port of tables/detect_struct.rs), the TSR public APIs from
+// lib.rs, and helpers for Markdown integration.
+
+// ─── Structured cells (tables/structured.rs) ─────────────────────────
+
+/// A single resolved cell, with structural metadata and its bbox in page
+/// PDF-points (top-left origin).
+@derive(Show)
+pub struct StructuredCell {
+    pub row: u64
+    pub col: u64
+    pub rowspan: u64
+    pub colspan: u64
+    pub is_header: bool
+    pub text: str
+    pub page_pt_bbox: [f32; 4]
+}
+
+/// Intermediate parse result before the caller fills in text + page coords.
+@derive(Show)
+pub struct CellSlot {
+    pub row: u64
+    pub col: u64
+    pub rowspan: u64
+    pub colspan: u64
+    pub is_header: bool
+    pub bbox_idx: u64
+}
+
+priv fn trim_quotes(s: str) -> str {
+    let t = s.trim()
+    while t.starts_with("\"") || t.starts_with("'") { t = t[1..].clone() }
+    while t.ends_with("\"") || t.ends_with("'") { t = t[..t.len() - 1].clone() }
+    t
+}
+
+priv fn parse_int_attr(s: str, name: str) -> Option<u64> {
+    let trimmed = s.trim()
+    if !trimmed.starts_with(name) { return .None }
+    let rest = trimmed[name.len()..].trim_start()
+    let rest2 = rest.strip_prefix("=") catch { NotFound { .. } => return .None }
+    let rest3 = rest2.trim_start()
+    let value = trim_quotes(rest3)
+    let parsed = std.num.parse_u64(value) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(parsed)
+}
+
+/// Parse a sequence of SLANet structure tokens into ordered cell slots.
+pub fn parse_structure(tokens: Vec<str>) -> Vec<CellSlot> {
+    let slots: Vec<CellSlot> = []
+    let occupied: Set<(u64, u64)> = Set.new()
+    let row: u64 = 0
+    let col: u64 = 0
+    let bbox_idx: u64 = 0
+    let in_thead = false
+    let started_first_row = false
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i].trim()
+        if tok == "<thead>" {
+            in_thead = true
+        } else if tok == "</thead>" {
+            in_thead = false
+        } else if tok == "<tr>" {
+            if started_first_row { row += 1 }
+            col = 0
+            started_first_row = true
+        } else if tok == "<td></td>" || tok == "<th></th>" {
+            let is_th = tok == "<th></th>"
+            while occupied.contains((row, col)) { col += 1 }
+            slots.push(CellSlot {
+                row, col, rowspan: 1, colspan: 1,
+                is_header: in_thead || is_th, bbox_idx,
+            })
+            bbox_idx += 1
+            col += 1
+        } else if tok == "<td" || tok == "<th" {
+            let is_th = tok == "<th"
+            let rowspan: u64 = 1
+            let colspan: u64 = 1
+            i += 1
+            while i < tokens.len() && tokens[i].trim() != ">" {
+                let attr = tokens[i]
+                if parse_int_attr(attr, "rowspan") is .Some(v) {
+                    rowspan = if v > 1 { v } else { 1 }
+                } else if parse_int_attr(attr, "colspan") is .Some(v) {
+                    colspan = if v > 1 { v } else { 1 }
+                }
+                i += 1
+            }
+            while occupied.contains((row, col)) { col += 1 }
+            slots.push(CellSlot {
+                row, col, rowspan, colspan,
+                is_header: in_thead || is_th, bbox_idx,
+            })
+            for r in row..(row + rowspan) {
+                for c in col..(col + colspan) {
+                    occupied.insert((r, c))
+                }
+            }
+            bbox_idx += 1
+            col += colspan
+        }
+        i += 1
+    }
+    slots
+}
+
+/// Convert a SLANet polygon (4 or 8 elements) into an axis-aligned rect.
+pub fn polygon_to_aabb(coords: [f32]) -> Option<[f32; 4]> {
+    if coords.len() == 4 {
+        let x1 = std.f32.min(coords[0], coords[2])
+        let y1 = std.f32.min(coords[1], coords[3])
+        let x2 = std.f32.max(coords[0], coords[2])
+        let y2 = std.f32.max(coords[1], coords[3])
+        return .Some([x1, y1, x2, y2])
+    }
+    if coords.len() == 8 {
+        let xs: [f32; 4] = [coords[0], coords[2], coords[4], coords[6]]
+        let ys: [f32; 4] = [coords[1], coords[3], coords[5], coords[7]]
+        let x1: f32 = std.f32.INFINITY
+        let y1: f32 = std.f32.INFINITY
+        let x2: f32 = std.f32.NEG_INFINITY
+        let y2: f32 = std.f32.NEG_INFINITY
+        for i in 0..4 {
+            if xs[i] < x1 { x1 = xs[i] }
+            if ys[i] < y1 { y1 = ys[i] }
+            if xs[i] > x2 { x2 = xs[i] }
+            if ys[i] > y2 { y2 = ys[i] }
+        }
+        if std.f32.is_finite(x1) && std.f32.is_finite(y1) && std.f32.is_finite(x2) && std.f32.is_finite(y2) {
+            return .Some([x1, y1, x2, y2])
+        }
+        return .None
+    }
+    .None
+}
+
+/// Convert a cell rect from crop image-pixel space to page PDF-points.
+pub fn cell_px_to_page_pt(cell_px: [f32; 4], render_dpi: f32, crop_origin_pt: [f32; 2]) -> [f32; 4] {
+    let pt_per_px = if render_dpi > 0.0 { 72.0 / render_dpi } else { 1.0 }
+    let x_off = crop_origin_pt[0]
+    let y_off = crop_origin_pt[1]
+    [
+        cell_px[0] * pt_per_px + x_off,
+        cell_px[1] * pt_per_px + y_off,
+        cell_px[2] * pt_per_px + x_off,
+        cell_px[3] * pt_per_px + y_off,
+    ]
+}
+
+@derive(Copy, Eq)
+priv enum Axis {
+    X
+    Y
+}
+
+priv fn axis_bounds(bbox: [f32; 4], axis: Axis) -> (f32, f32) {
+    match axis {
+        .X => (std.f32.min(bbox[0], bbox[2]), std.f32.max(bbox[0], bbox[2])),
+        .Y => (std.f32.min(bbox[1], bbox[3]), std.f32.max(bbox[1], bbox[3])),
+    }
+}
+
+priv fn derive_axis_bands(cells: [StructuredCell], axis: Axis) -> Map<u64, (f32, f32)> {
+    let by_index: Map<u64, Vec<(f32, f32)>> = Map.new()
+    for i in 0..cells.len() {
+        let cell = cells[i]
+        let span = match axis {
+            .X => if cell.colspan > 1 { cell.colspan } else { 1 },
+            .Y => if cell.rowspan > 1 { cell.rowspan } else { 1 },
+        }
+        if span == 1 {
+            let idx = match axis { .X => cell.col, .Y => cell.row }
+            let v: Vec<(f32, f32)> = by_index.lookup(idx) ?? []
+            v.push(axis_bounds(cell.page_pt_bbox, axis))
+            by_index.insert(idx, v)
+        }
+    }
+    for i in 0..cells.len() {
+        let cell = cells[i]
+        let idx = match axis { .X => cell.col, .Y => cell.row }
+        if !by_index.contains(idx) {
+            let v: Vec<(f32, f32)> = by_index.lookup(idx) ?? []
+            v.push(axis_bounds(cell.page_pt_bbox, axis))
+            by_index.insert(idx, v)
+        }
+    }
+    let keys = by_index.keys_view().to_vec()
+    keys.sort()
+    let rows: Vec<(u64, f32, f32, f32)> = []
+    for ki in 0..keys.len() {
+        let idx = keys[ki]
+        let bounds: Vec<(f32, f32)> = by_index.lookup(idx) ?? []
+        let min_edge: f32 = std.f32.INFINITY
+        let max_edge: f32 = std.f32.NEG_INFINITY
+        let center_sum: f32 = 0.0
+        let count: u64 = 0
+        for bi in 0..bounds.len() {
+            let (lo, hi) = bounds[bi]
+            if std.f32.is_finite(lo) && std.f32.is_finite(hi) && lo < hi {
+                if lo < min_edge { min_edge = lo }
+                if hi > max_edge { max_edge = hi }
+                center_sum += (lo + hi) * 0.5
+                count += 1
+            }
+        }
+        if count > 0 {
+            rows.push((idx, center_sum / count.to_f32(), min_edge, max_edge))
+        }
+    }
+    let bands: Map<u64, (f32, f32)> = Map.new()
+    if rows.len() < 2 {
+        for i in 0..rows.len() {
+            bands.insert(rows[i].0, (rows[i].2, rows[i].3))
+        }
+        return bands
+    }
+    for i in 0..rows.len() {
+        let idx = rows[i].0
+        let center = rows[i].1
+        let min_edge = rows[i].2
+        let max_edge = rows[i].3
+        let lo = if i == 0 { min_edge } else { (rows[i - 1].1 + center) * 0.5 }
+        let hi = if i + 1 == rows.len() { max_edge } else { (center + rows[i + 1].1) * 0.5 }
+        if std.f32.is_finite(lo) && std.f32.is_finite(hi) && lo < hi {
+            bands.insert(idx, (lo, hi))
+        }
+    }
+    bands
+}
+
+/// Refine TSR cell bboxes into non-overlapping row/column bands.
+pub fn normalize_cell_bands(mut cells: Vec<StructuredCell>) {
+    if cells.len() < 2 { return }
+    let row_bands = derive_axis_bands(cells.view_of(), .Y)
+    let col_bands = derive_axis_bands(cells.view_of(), .X)
+    for i in 0..cells.len() {
+        let row = cells[i].row
+        let rowspan = if cells[i].rowspan > 1 { cells[i].rowspan } else { 1 }
+        let row_end = row + rowspan - 1
+        if row_bands.lookup(row) is .Some(rb1) && row_bands.lookup(row_end) is .Some(rb2) {
+            let y1 = rb1.0
+            let y2 = rb2.1
+            let clamped_y1 = std.f32.max(cells[i].page_pt_bbox[1], y1)
+            let clamped_y2 = std.f32.min(cells[i].page_pt_bbox[3], y2)
+            if clamped_y1 < clamped_y2 {
+                cells[i].page_pt_bbox[1] = clamped_y1
+                cells[i].page_pt_bbox[3] = clamped_y2
+            }
+        }
+        let col = cells[i].col
+        let colspan = if cells[i].colspan > 1 { cells[i].colspan } else { 1 }
+        let col_end = col + colspan - 1
+        if col_bands.lookup(col) is .Some(cb1) && col_bands.lookup(col_end) is .Some(cb2) {
+            let x1 = cb1.0
+            let x2 = cb2.1
+            let clamped_x1 = std.f32.max(cells[i].page_pt_bbox[0], x1)
+            let clamped_x2 = std.f32.min(cells[i].page_pt_bbox[2], x2)
+            if clamped_x1 < clamped_x2 {
+                cells[i].page_pt_bbox[0] = clamped_x1
+                cells[i].page_pt_bbox[2] = clamped_x2
+            }
+        }
+    }
+}
+
+priv fn sanitize_cell(text: str) -> str {
+    let s = ""
+    let prev_space = false
+    for c in text.chars() {
+        if c == '|' {
+            s.push("\\|")
+            prev_space = false
+        } else if c == '\n' || c == '\r' || c == '\t' || c == ' ' {
+            if !prev_space { s.push(" ") }
+            prev_space = true
+        } else {
+            std.text.push_scalar(mut s, c)
+            prev_space = false
+        }
+    }
+    s.trim()
+}
+
+/// Render a list of explicitly-positioned cells as a markdown pipe-table.
+pub fn cells_to_markdown(cells: [StructuredCell]) -> str {
+    if cells.len() == 0 { return "" }
+    let num_rows: u64 = 0
+    let num_cols: u64 = 0
+    for i in 0..cells.len() {
+        let rs = if cells[i].rowspan > 1 { cells[i].rowspan } else { 1 }
+        let cs = if cells[i].colspan > 1 { cells[i].colspan } else { 1 }
+        let r = cells[i].row + rs
+        let c = cells[i].col + cs
+        if r > num_rows { num_rows = r }
+        if c > num_cols { num_cols = c }
+    }
+    if num_rows == 0 || num_cols == 0 { return "" }
+    let sep_row: u64 = 0
+    let have_header = false
+    for i in 0..cells.len() {
+        if cells[i].is_header {
+            if !have_header || cells[i].row > sep_row { sep_row = cells[i].row }
+            have_header = true
+        }
+    }
+    if !have_header { sep_row = 0 }
+    if sep_row >= num_rows { sep_row = num_rows - 1 }
+    let grid: Vec<Vec<str>> = []
+    for _ in 0..num_rows {
+        let row: Vec<str> = []
+        for _ in 0..num_cols { row.push("") }
+        grid.push(row)
+    }
+    for i in 0..cells.len() {
+        let r = cells[i].row
+        let c = cells[i].col
+        if r < num_rows && c < num_cols {
+            grid[r][c] = sanitize_cell(cells[i].text)
+        }
+    }
+    let output = ""
+    for r in 0..num_rows {
+        output.push("|")
+        for c in 0..num_cols {
+            output.push(grid[r][c])
+            output.push("|")
+        }
+        output.push("\n")
+        if r == sep_row {
+            output.push("|")
+            for _ in 0..num_cols { output.push("---|") }
+            output.push("\n")
+        }
+    }
+    output
+}
+
+// ─── Structure-tree table detection (tables/detect_struct.rs) ────────
+
+priv fn cmp_f32_total(a: f32, b: f32) -> Ordering {
+    let ab = std.f32.to_bits(a)
+    let bb = std.f32.to_bits(b)
+    let ai = ab.to_i32()
+    let bi = bb.to_i32()
+    let ao = if ai < 0 { ai ^ 0x7FFFFFFF } else { ai }
+    let bo = if bi < 0 { bi ^ 0x7FFFFFFF } else { bi }
+    if ao < bo { .Less } else if ao > bo { .Greater } else { .Equal }
+}
+
+priv struct MatchedCell {
+    text: str
+    item_indices: Vec<u64>
+    x: Option<f32>
+    y: Option<f32>
+}
+
+priv fn legacy_column_positions(
+    page_rows: [StructTableRow],
+    mcid_to_items: Map<i64, Vec<u64>>,
+    items: [TextItem],
+    page: u32,
+    num_cols: u64,
+) -> Vec<f32> {
+    let col_positions: Vec<f32> = []
+    for _ in 0..num_cols { col_positions.push(0.0) }
+    for col in 0..num_cols {
+        for ri in 0..page_rows.len() {
+            let row = page_rows[ri]
+            if col < row.cells.len() {
+                let cell = row.cells[col]
+                let min_x: Option<f32> = .None
+                for mi in 0..cell.mcids.len() {
+                    let (mcid, p) = cell.mcids[mi]
+                    if p != page { continue }
+                    if mcid_to_items.lookup(mcid) is .Some(indices) {
+                        for k in 0..indices.len() {
+                            let idx = indices[k]
+                            let x = items[idx].x
+                            if min_x is .None || x < (min_x ?? x) { min_x = .Some(x) }
+                        }
+                    }
+                }
+                if min_x is .Some(x) {
+                    col_positions[col] = x
+                    break
+                }
+            }
+        }
+    }
+    col_positions
+}
+
+priv fn infer_column_positions(
+    raw_rows: [Vec<MatchedCell>],
+    fallback_positions: [f32],
+    num_cols: u64,
+) -> Vec<f32> {
+    let SAME_COLUMN_TOLERANCE: f32 = 18.0
+    let anchors: Vec<f32> = []
+    let best_count: u64 = 0
+    let have_best = false
+    for ri in 0..raw_rows.len() {
+        let row = raw_rows[ri]
+        let count: u64 = 0
+        for ci in 0..row.len() {
+            if row[ci].x is .Some(_) { count += 1 }
+        }
+        if !have_best || count >= best_count {
+            have_best = true
+            best_count = count
+            anchors.clear()
+            for ci in 0..row.len() {
+                if row[ci].x is .Some(x) { anchors.push(x) }
+            }
+        }
+    }
+    if anchors.len() > num_cols {
+        let trimmed: Vec<f32> = []
+        for i in 0..num_cols { trimmed.push(anchors[i]) }
+        anchors = trimmed
+    }
+    let additional: Vec<f32> = []
+    for ri in 0..raw_rows.len() {
+        let row = raw_rows[ri]
+        for ci in 0..row.len() {
+            if row[ci].x is .Some(x) { additional.push(x) }
+        }
+    }
+    additional.sort_by { a, b => cmp_f32_total(a, b) }
+    for i in 0..additional.len() {
+        if anchors.len() >= num_cols { break }
+        let x = additional[i]
+        let far = true
+        for k in 0..anchors.len() {
+            if std.f32.abs(x - anchors[k]) <= SAME_COLUMN_TOLERANCE { far = false; break }
+        }
+        if far {
+            anchors.push(x)
+            anchors.sort_by { a, b => cmp_f32_total(a, b) }
+        }
+    }
+    if anchors.len() < num_cols {
+        for i in 0..fallback_positions.len() {
+            if anchors.len() >= num_cols { break }
+            let x = fallback_positions[i]
+            let far = true
+            for k in 0..anchors.len() {
+                if std.f32.abs(x - anchors[k]) <= SAME_COLUMN_TOLERANCE { far = false; break }
+            }
+            if far {
+                anchors.push(x)
+                anchors.sort_by { a, b => cmp_f32_total(a, b) }
+            }
+        }
+    }
+    if anchors.len() == 0 {
+        return fallback_positions.to_vec()
+    }
+    while anchors.len() < num_cols {
+        anchors.push(anchors[anchors.len() - 1])
+    }
+    anchors
+}
+
+priv fn align_positions_to_columns(cell_xs: [f32], columns: [f32]) -> Vec<u64> {
+    if cell_xs.len() == 0 || columns.len() == 0 { return [] }
+    if cell_xs.len() >= columns.len() {
+        let out: Vec<u64> = []
+        for i in 0..columns.len() { out.push(i) }
+        return out
+    }
+    let n = cell_xs.len()
+    let m = columns.len()
+    let dp: Vec<Vec<f32>> = []
+    let take: Vec<Vec<bool>> = []
+    for _ in 0..(n + 1) {
+        let drow: Vec<f32> = []
+        let trow: Vec<bool> = []
+        for _ in 0..(m + 1) { drow.push(std.f32.INFINITY); trow.push(false) }
+        dp.push(drow)
+        take.push(trow)
+    }
+    for j in 0..(m + 1) { dp[0][j] = 0.0 }
+    for i in 1..(n + 1) {
+        for j in 1..(m + 1) {
+            let skip_cost = dp[i][j - 1]
+            let take_cost = dp[i - 1][j - 1] + std.f32.abs(cell_xs[i - 1] - columns[j - 1])
+            if take_cost <= skip_cost {
+                dp[i][j] = take_cost
+                take[i][j] = true
+            } else {
+                dp[i][j] = skip_cost
+            }
+        }
+    }
+    let assignments_rev: Vec<u64> = []
+    let i = n
+    let j = m
+    while i > 0 && j > 0 {
+        if take[i][j] {
+            assignments_rev.push(j - 1)
+            i -= 1
+            j -= 1
+        } else {
+            j -= 1
+        }
+    }
+    let out: Vec<u64> = []
+    let k = assignments_rev.len()
+    while k > 0 {
+        k -= 1
+        out.push(assignments_rev[k])
+    }
+    out
+}
+
+priv fn align_struct_rows(
+    raw_rows: [Vec<MatchedCell>],
+    col_positions: [f32],
+) -> (Vec<Vec<str>>, Vec<f32>, Vec<u64>) {
+    let cells: Vec<Vec<str>> = []
+    let row_positions: Vec<f32> = []
+    let all_item_indices: Vec<u64> = []
+    for ri in 0..raw_rows.len() {
+        let row = raw_rows[ri]
+        let present: Vec<u64> = []
+        for ci in 0..row.len() {
+            if row[ci].item_indices.len() > 0 || row[ci].text.len() > 0 || row[ci].x is .Some(_) {
+                present.push(ci)
+            }
+        }
+        let cell_xs: Vec<f32> = []
+        for pi in 0..present.len() {
+            let cell = row[present[pi]]
+            if cell.x is .Some(x) { cell_xs.push(x) }
+        }
+        let assignments: Vec<u64> = if cell_xs.len() == present.len() {
+            align_positions_to_columns(cell_xs, col_positions)
+        } else {
+            let out: Vec<u64> = []
+            let lim = if present.len() < col_positions.len() { present.len() } else { col_positions.len() }
+            for i in 0..lim { out.push(i) }
+            out
+        }
+        let row_cells: Vec<str> = []
+        for _ in 0..col_positions.len() { row_cells.push("") }
+        for pi in 0..present.len() {
+            if pi >= assignments.len() { break }
+            let cell = row[present[pi]]
+            let col_idx = assignments[pi]
+            if col_idx < row_cells.len() && cell.text.len() > 0 {
+                if row_cells[col_idx].len() > 0 { row_cells[col_idx].push(" ") }
+                row_cells[col_idx].push(cell.text)
+            }
+            for k in 0..cell.item_indices.len() { all_item_indices.push(cell.item_indices[k]) }
+        }
+        let row_y: f32 = 0.0
+        let have_y = false
+        for ci in 0..row.len() {
+            if row[ci].y is .Some(y) {
+                if !have_y || y > row_y { row_y = y }
+                have_y = true
+            }
+        }
+        cells.push(row_cells)
+        row_positions.push(row_y)
+    }
+    (cells, row_positions, all_item_indices)
+}
+
+priv fn left_align_struct_rows(
+    raw_rows: [Vec<MatchedCell>],
+    num_cols: u64,
+) -> (Vec<Vec<str>>, Vec<f32>, Vec<u64>) {
+    let cells: Vec<Vec<str>> = []
+    let row_positions: Vec<f32> = []
+    let all_item_indices: Vec<u64> = []
+    for ri in 0..raw_rows.len() {
+        let row = raw_rows[ri]
+        let row_cells: Vec<str> = []
+        for ci in 0..row.len() {
+            if ci < num_cols { row_cells.push(row[ci].text.clone()) }
+        }
+        while row_cells.len() < num_cols { row_cells.push("") }
+        cells.push(row_cells)
+        for ci in 0..row.len() {
+            for k in 0..row[ci].item_indices.len() {
+                all_item_indices.push(row[ci].item_indices[k])
+            }
+        }
+        let row_y: f32 = 0.0
+        let have_y = false
+        for ci in 0..row.len() {
+            if row[ci].y is .Some(y) {
+                if !have_y || y > row_y { row_y = y }
+                have_y = true
+            }
+        }
+        row_positions.push(row_y)
+    }
+    (cells, row_positions, all_item_indices)
+}
+
+priv fn recover_unclaimed_header_row(mut table: Table, items: [TextItem], has_ragged_rows: bool) {
+    if !has_ragged_rows || table.rows.len() == 0 || table.columns.len() < 3 { return }
+    let MAX_HEADER_DISTANCE: f32 = 90.0
+    let MAX_GAP_TO_TABLE: f32 = 35.0
+    let MAX_INTER_HEADER_GAP: f32 = 25.0
+    let MAX_HEADER_ROWS: u64 = 3
+    let Y_TOLERANCE: f32 = 5.0
+    let top_row_y = table.rows[0]
+    let first_col = if table.columns.len() > 0 { table.columns[0] } else { 0.0 }
+    let last_col = if table.columns.len() > 0 { table.columns[table.columns.len() - 1] } else { 0.0 }
+    let x_min = first_col - 25.0
+    let x_max = last_col + 120.0
+    let claimed: Set<u64> = Set.new()
+    for i in 0..table.item_indices.len() { claimed.insert(table.item_indices[i]) }
+    let candidate_rows: Vec<(f32, Vec<u64>)> = []
+    for idx in 0..items.len() {
+        let item = items[idx]
+        if claimed.contains(idx) { continue }
+        if item.text.trim().len() == 0 { continue }
+        if item.y <= top_row_y { continue }
+        if item.y - top_row_y > MAX_HEADER_DISTANCE { continue }
+        if item.x < x_min || item.x > x_max { continue }
+        let found = false
+        for ri in 0..candidate_rows.len() {
+            if std.f32.abs(item.y - candidate_rows[ri].0) < Y_TOLERANCE {
+                candidate_rows[ri].1.push(idx)
+                found = true
+                break
+            }
+        }
+        if !found {
+            let row_items: Vec<u64> = []
+            row_items.push(idx)
+            candidate_rows.push((item.y, row_items))
+        }
+    }
+    if candidate_rows.len() == 0 { return }
+    for ri in 0..candidate_rows.len() {
+        candidate_rows[ri].1.sort_by { a, b => cmp_f32_total(items[a].x, items[b].x) }
+    }
+    candidate_rows.sort_by { a, b => cmp_f32_total(a.0, b.0) }
+    if candidate_rows[0].0 - top_row_y > MAX_GAP_TO_TABLE { return }
+    let selected_rows: Vec<(f32, Vec<u64>)> = []
+    selected_rows.push((candidate_rows[0].0, candidate_rows[0].1.clone()))
+    let prev_y = selected_rows[0].0
+    for ri in 1..candidate_rows.len() {
+        if selected_rows.len() >= MAX_HEADER_ROWS { break }
+        let row_y = candidate_rows[ri].0
+        if row_y - prev_y > MAX_INTER_HEADER_GAP { break }
+        prev_y = row_y
+        selected_rows.push((row_y, candidate_rows[ri].1.clone()))
+    }
+    if selected_rows.len() == 0 { return }
+    let assigned_rows: Vec<(f32, Vec<str>, Vec<u64>)> = []
+    let closest_row_populated: u64 = 0
+    let combined_cols: Set<u64> = Set.new()
+    for row_idx in 0..selected_rows.len() {
+        let row_y = selected_rows[row_idx].0
+        let row_items = selected_rows[row_idx].1.clone()
+        if row_items.len() > table.columns.len() { return }
+        let row_xs: Vec<f32> = []
+        for k in 0..row_items.len() { row_xs.push(items[row_items[k]].x) }
+        let assignments = align_positions_to_columns(row_xs, table.columns)
+        if assignments.len() != row_items.len() { return }
+        let row_cells: Vec<str> = []
+        for _ in 0..table.columns.len() { row_cells.push("") }
+        let row_indices: Vec<u64> = []
+        let populated_cols: Set<u64> = Set.new()
+        for k in 0..row_items.len() {
+            let idx = row_items[k]
+            let col_idx = assignments[k]
+            let text = items[idx].text.trim()
+            if text.len() == 0 { continue }
+            if col_idx < row_cells.len() {
+                if row_cells[col_idx].len() > 0 { row_cells[col_idx].push(" ") }
+                row_cells[col_idx].push(text)
+            }
+            row_indices.push(idx)
+            populated_cols.insert(col_idx)
+        }
+        if row_idx == 0 { closest_row_populated = populated_cols.len() }
+        for c in populated_cols.items_view() { combined_cols.insert(c) }
+        assigned_rows.push((row_y, row_cells, row_indices))
+    }
+    let required_cols = if table.columns.len() <= 4 { table.columns.len() } else { table.columns.len() - 1 }
+    if closest_row_populated < 2 || combined_cols.len() < required_cols { return }
+    let header_cells: Vec<str> = []
+    for _ in 0..table.columns.len() { header_cells.push("") }
+    let header_indices: Vec<u64> = []
+    let k = assigned_rows.len()
+    while k > 0 {
+        k -= 1
+        let row_cells = assigned_rows[k].1.clone()
+        let row_indices = assigned_rows[k].2.clone()
+        for col_idx in 0..row_cells.len() {
+            let cell_text = row_cells[col_idx]
+            if cell_text.len() == 0 { continue }
+            if header_cells[col_idx].len() > 0 { header_cells[col_idx].push(" ") }
+            header_cells[col_idx].push(cell_text)
+        }
+        for j in 0..row_indices.len() { header_indices.push(row_indices[j]) }
+    }
+    let header_y: f32 = top_row_y
+    let have_y = false
+    for i in 0..assigned_rows.len() {
+        let y = assigned_rows[i].0
+        if !have_y || y > header_y { header_y = y }
+        have_y = true
+    }
+    let new_rows: Vec<f32> = []
+    new_rows.push(header_y)
+    for i in 0..table.rows.len() { new_rows.push(table.rows[i]) }
+    table.rows = new_rows
+    let new_cells: Vec<Vec<str>> = []
+    new_cells.push(header_cells)
+    for i in 0..table.cells.len() { new_cells.push(table.cells[i].clone()) }
+    table.cells = new_cells
+    for i in 0..header_indices.len() { table.item_indices.push(header_indices[i]) }
+    table.item_indices.sort()
+    table.item_indices.dedup()
+}
+
+/// Build tables from structure-tree table descriptors by matching MCIDs to TextItems.
+pub fn detect_tables_from_struct_tree(
+    items: [TextItem],
+    struct_tables: [StructTable],
+    page: u32,
+) -> Vec<Table> {
+    if struct_tables.len() == 0 { return [] }
+    let mcid_to_items: Map<i64, Vec<u64>> = Map.new()
+    for idx in 0..items.len() {
+        let item = items[idx]
+        if item.page == page {
+            if item.mcid is .Some(mcid) {
+                let v: Vec<u64> = mcid_to_items.lookup(mcid) ?? []
+                v.push(idx)
+                mcid_to_items.insert(mcid, v)
+            }
+        }
+    }
+    let tables: Vec<Table> = []
+    for sti in 0..struct_tables.len() {
+        let st = struct_tables[sti]
+        let page_rows: Vec<StructTableRow> = []
+        for ri in 0..st.rows.len() {
+            let row = st.rows[ri]
+            let on_page = false
+            for ci in 0..row.cells.len() {
+                let cell = row.cells[ci]
+                for mi in 0..cell.mcids.len() {
+                    if cell.mcids[mi].1 == page { on_page = true; break }
+                }
+                if on_page { break }
+            }
+            if on_page { page_rows.push(row.clone()) }
+        }
+        if page_rows.len() < 2 { continue }
+        let num_cols: u64 = 0
+        for ri in 0..page_rows.len() {
+            let n = page_rows[ri].cells.len()
+            if n > num_cols { num_cols = n }
+        }
+        if num_cols < 2 { continue }
+        let raw_rows: Vec<Vec<MatchedCell>> = []
+        let total_cells: u64 = 0
+        let matched_cells: u64 = 0
+        for ri in 0..page_rows.len() {
+            let row = page_rows[ri]
+            let row_cells: Vec<MatchedCell> = []
+            for ci in 0..row.cells.len() {
+                let cell = row.cells[ci]
+                total_cells += 1
+                let cell_items: Vec<u64> = []
+                for mi in 0..cell.mcids.len() {
+                    let (mcid, p) = cell.mcids[mi]
+                    if p == page {
+                        if mcid_to_items.lookup(mcid) is .Some(indices) {
+                            for k in 0..indices.len() { cell_items.push(indices[k]) }
+                        }
+                    }
+                }
+                if cell_items.len() > 0 { matched_cells += 1 }
+                let all_text = ""
+                for k in 0..cell_items.len() { all_text.push(items[cell_items[k]].text) }
+                let rtl = is_rtl_text(all_text)
+                if rtl {
+                    sort_rtl_cell_items(items, mut cell_items)
+                } else {
+                    cell_items.sort_by { a, b =>
+                        let ay = items[a].line_y()
+                        let by = items[b].line_y()
+                        if by < ay { .Less }
+                        else if by > ay { .Greater }
+                        else if items[a].x < items[b].x { .Less }
+                        else if items[a].x > items[b].x { .Greater }
+                        else { .Equal }
+                    }
+                }
+                let text = ""
+                let last: Option<u64> = .None
+                for k in 0..cell_items.len() {
+                    let idx = cell_items[k]
+                    push_cell_item(mut text, mut last, items, idx, items[idx].text)
+                }
+                let item_indices: Vec<u64> = []
+                for k in 0..cell_items.len() { item_indices.push(cell_items[k]) }
+                let x: Option<f32> = .None
+                let y: Option<f32> = .None
+                for k in 0..cell_items.len() {
+                    let it = items[cell_items[k]]
+                    if x is .None || it.x < (x ?? it.x) { x = .Some(it.x) }
+                    if y is .None || it.y > (y ?? it.y) { y = .Some(it.y) }
+                }
+                row_cells.push(MatchedCell { text, item_indices, x, y })
+            }
+            raw_rows.push(row_cells)
+        }
+        let coverage = if total_cells > 0 { matched_cells.to_f32() / total_cells.to_f32() } else { 0.0 }
+        if total_cells == 0 || coverage < 0.3 { continue }
+        let has_ragged_rows = false
+        for ri in 0..raw_rows.len() {
+            let row = raw_rows[ri]
+            let with_x: u64 = 0
+            for ci in 0..row.len() {
+                if row[ci].x is .Some(_) { with_x += 1 }
+            }
+            if with_x < num_cols { has_ragged_rows = true; break }
+        }
+        let first_row_has_tagged_header = if page_rows.len() > 0 {
+            let row = page_rows[0]
+            let header_cells: u64 = 0
+            for ci in 0..row.cells.len() {
+                if row.cells[ci].is_header { header_cells += 1 }
+            }
+            header_cells * 2 >= row.cells.len()
+        } else {
+            false
+        }
+        let fallback_col_positions = legacy_column_positions(page_rows, mcid_to_items, items, page, num_cols)
+        let (legacy_cells, legacy_row_positions, legacy_item_indices) = left_align_struct_rows(raw_rows, num_cols)
+        legacy_item_indices.sort()
+        legacy_item_indices.dedup()
+        let legacy_table = Table.new(fallback_col_positions, legacy_row_positions, legacy_cells, legacy_item_indices)
+        let col_positions = infer_column_positions(raw_rows, fallback_col_positions, num_cols)
+        let (aligned_cells, aligned_row_positions, aligned_item_indices) = align_struct_rows(raw_rows, col_positions)
+        aligned_item_indices.sort()
+        aligned_item_indices.dedup()
+        let aligned_table = Table.new(col_positions, aligned_row_positions, aligned_cells, aligned_item_indices)
+        let item_count_before_header = aligned_table.item_indices.len()
+        let row_count_before_header = aligned_table.cells.len()
+        recover_unclaimed_header_row(mut aligned_table, items, has_ragged_rows && !first_row_has_tagged_header)
+        let recovered_header = aligned_table.item_indices.len() > item_count_before_header
+            || aligned_table.cells.len() > row_count_before_header
+        if recovered_header {
+            tables.push(aligned_table)
+        } else {
+            tables.push(legacy_table)
+        }
+    }
+    tables
+}
+
+// ─── TSR public APIs (lib.rs) ────────────────────────────────────────
+
+/// Input for `extract_tables_with_structure_mem`: one cropped table region
+/// plus the raw structure-recovery output for it.
+@derive(Show)
+pub struct TsrTableInput {
+    /// 0-indexed page number where the crop was taken from.
+    pub page: u32
+    /// Crop bbox on the page, `[x1, y1, x2, y2]` in PDF points with
+    /// top-left origin, relative to the visible page box.
+    pub crop_pdf_pt_bbox: [f32; 4]
+    /// DPI the crop image was rendered at.
+    pub render_dpi: f32
+    /// Raw structure tokens emitted by the TSR model, in document order.
+    pub structure_tokens: Vec<str>
+    /// One bbox per cell (document order, parallel to cell open-tags).
+    pub cell_bboxes: Vec<Vec<f32>>
+}
+
+/// Markdown for one extracted table plus a diagnostic flag describing
+/// which path produced it.
+@derive(Show)
+pub struct TableExtractionResult {
+    pub markdown: str
+    pub fallback_reason: Option<str>
+}
+
+/// Coordinate frame the extracted items of a page live in.
+@derive(Copy, Eq, Show)
+pub enum RegionCoordSpace {
+    Standard,
+    Rotated90Ccw,
+    Rotated90Cw,
+}
+
+/// Page rotation metadata used by the region helpers.
+@derive(Copy, Eq, Show)
+pub enum PageRotation {
+    Upright,
+    Ccw,
+    Cw,
+}
+
+pub fn RegionCoordSpace.from_rotation(rotation: PageRotation) -> RegionCoordSpace {
+    match rotation {
+        .Upright => .Standard,
+        .Ccw => .Rotated90Ccw,
+        .Cw => .Rotated90Cw,
+    }
+}
+
+@derive(Copy, Show)
+pub struct RegionBounds {
+    pub x_min: f32
+    pub y_min: f32
+    pub x_max: f32
+    pub y_max: f32
+}
+
+pub const REGION_MARGIN: f32 = 1.5
+
+/// Convert a top-left-origin region into bounds in the item frame.
+pub fn region_bounds(
+    rx1: f32,
+    ry1: f32,
+    rx2: f32,
+    ry2: f32,
+    page_height: f32,
+    coord_space: RegionCoordSpace,
+) -> RegionBounds {
+    let tx_min = std.f32.min(rx1, rx2)
+    let tx_max = std.f32.max(rx1, rx2)
+    let ty_min = std.f32.min(ry1, ry2)
+    let ty_max = std.f32.max(ry1, ry2)
+    let by_min = page_height - ty_max
+    let by_max = page_height - ty_min
+    match coord_space {
+        .Standard => RegionBounds { x_min: tx_min, y_min: by_min, x_max: tx_max, y_max: by_max },
+        .Rotated90Ccw => RegionBounds { x_min: by_min, x_max: by_max, y_min: -tx_max, y_max: -tx_min },
+        .Rotated90Cw => RegionBounds { x_min: -by_max, x_max: -by_min, y_min: tx_min, y_max: tx_max },
+    }
+}
+
+pub fn extracted_bbox_to_page_top_left(
+    bbox: [f32; 4],
+    page_height: f32,
+    coord_space: RegionCoordSpace,
+) -> [f32; 4] {
+    let x_min = std.f32.min(bbox[0], bbox[2])
+    let x_max = std.f32.max(bbox[0], bbox[2])
+    let y_min = std.f32.min(bbox[1], bbox[3])
+    let y_max = std.f32.max(bbox[1], bbox[3])
+    match coord_space {
+        .Standard => [x_min, page_height - y_max, x_max, page_height - y_min],
+        .Rotated90Ccw => [-y_max, page_height - x_max, -y_min, page_height - x_min],
+        .Rotated90Cw => [y_min, page_height + x_min, y_max, page_height + x_max],
+    }
+}
+
+pub fn ranges_overlap(a_min: f32, a_max: f32, b_min: f32, b_max: f32) -> bool {
+    a_max >= b_min && b_max >= a_min
+}
+
+pub fn region_item_overlap_area(item: TextItem, bounds: RegionBounds) -> f32 {
+    let item_x_max = item.x + effective_width(item)
+    let item_y_max = item.y + effective_height(item)
+    let x_overlap = std.f32.max(0.0, std.f32.min(item_x_max, bounds.x_max + REGION_MARGIN)
+        - std.f32.max(item.x, bounds.x_min - REGION_MARGIN))
+    let y_overlap = std.f32.max(0.0, std.f32.min(item_y_max, bounds.y_max + REGION_MARGIN)
+        - std.f32.max(item.y, bounds.y_min - REGION_MARGIN))
+    x_overlap * y_overlap
+}
+
+pub fn region_overlaps_item(item: TextItem, bounds: RegionBounds) -> bool {
+    let item_x_min = item.x
+    let item_x_max = item.x + effective_width(item)
+    let item_y_min = item.y
+    let item_y_max = item.y + effective_height(item)
+    let x_overlap = std.f32.max(0.0, std.f32.min(item_x_max, bounds.x_max + REGION_MARGIN)
+        - std.f32.max(item_x_min, bounds.x_min - REGION_MARGIN))
+    let y_overlap = std.f32.max(0.0, std.f32.min(item_y_max, bounds.y_max + REGION_MARGIN)
+        - std.f32.max(item_y_min, bounds.y_min - REGION_MARGIN))
+    x_overlap > 0.0 && y_overlap > 0.0
+}
+
+priv fn normalized_rect_edges(rect: PdfRect) -> (f32, f32, f32, f32) {
+    let x1 = rect.x
+    let x2 = rect.x + rect.width
+    let y1 = rect.y
+    let y2 = rect.y + rect.height
+    (std.f32.min(x1, x2), std.f32.min(y1, y2), std.f32.max(x1, x2), std.f32.max(y1, y2))
+}
+
+pub fn region_overlaps_rect(rect: PdfRect, bounds: RegionBounds) -> bool {
+    let (x_min, y_min, x_max, y_max) = normalized_rect_edges(rect)
+    ranges_overlap(x_min, x_max, bounds.x_min - REGION_MARGIN, bounds.x_max + REGION_MARGIN)
+        && ranges_overlap(y_min, y_max, bounds.y_min - REGION_MARGIN, bounds.y_max + REGION_MARGIN)
+}
+
+pub fn region_overlaps_line(line: PdfLine, bounds: RegionBounds) -> bool {
+    let x_min = std.f32.min(line.x1, line.x2)
+    let x_max = std.f32.max(line.x1, line.x2)
+    let y_min = std.f32.min(line.y1, line.y2)
+    let y_max = std.f32.max(line.y1, line.y2)
+    ranges_overlap(x_min, x_max, bounds.x_min - REGION_MARGIN, bounds.x_max + REGION_MARGIN)
+        && ranges_overlap(y_min, y_max, bounds.y_min - REGION_MARGIN, bounds.y_max + REGION_MARGIN)
+}
+
+pub fn tsr_region_contains_item(item: TextItem, bounds: RegionBounds) -> bool {
+    let item_x_min = item.x
+    let item_x_max = item.x + effective_width(item)
+    let item_y_min = item.y
+    let item_y_max = item.y + effective_height(item)
+    let center_x = (item_x_min + item_x_max) * 0.5
+    let center_y = (item_y_min + item_y_max) * 0.5
+    if center_x >= bounds.x_min && center_x <= bounds.x_max
+        && center_y >= bounds.y_min && center_y <= bounds.y_max
+    {
+        return true
+    }
+    let x_overlap = std.f32.max(0.0, std.f32.min(item_x_max, bounds.x_max) - std.f32.max(item_x_min, bounds.x_min))
+    let y_overlap = std.f32.max(0.0, std.f32.min(item_y_max, bounds.y_max) - std.f32.max(item_y_min, bounds.y_min))
+    let item_width = std.f32.max(item_x_max - item_x_min, 0.1)
+    let item_height = std.f32.max(item_y_max - item_y_min, 0.1)
+    x_overlap / item_width >= 0.6 && y_overlap / item_height >= 0.6
+}
+
+pub fn infer_region_coord_space(items: [TextItem]) -> RegionCoordSpace {
+    let negative_y: u64 = 0
+    for i in 0..items.len() {
+        if items[i].y < 0.0 { negative_y += 1 }
+    }
+    if items.len() > 0 && negative_y * 2 >= items.len() { .Rotated90Ccw } else { .Standard }
+}
+
+pub fn collect_text_from_matched_items(matched: Vec<TextItem>, adaptive_threshold: f32) -> str {
+    if matched.len() == 0 { return "" }
+    let sorted = matched.clone()
+    sorted.sort_by { a, b =>
+        let ay = a.line_y()
+        let by = b.line_y()
+        if by < ay { .Less }
+        else if by > ay { .Greater }
+        else if a.x < b.x { .Less }
+        else if a.x > b.x { .Greater }
+        else { .Equal }
+    }
+    let all_text = ""
+    for i in 0..sorted.len() { all_text.push(sorted[i].text) }
+    let region_rtl = is_rtl_text(all_text)
+    let y_tolerance: f32 = 3.0
+    let lines: Vec<TextLine> = []
+    for i in 0..sorted.len() {
+        let item = sorted[i].clone()
+        let should_merge = lines.len() > 0 && lines[lines.len() - 1].page == item.page
+            && std.f32.abs(lines[lines.len() - 1].y - item.line_y()) < y_tolerance
+        if should_merge {
+            lines[lines.len() - 1].items.push(item)
+        } else {
+            let y = item.line_y()
+            let page = item.page
+            let items: Vec<TextItem> = []
+            items.push(item)
+            lines.push(TextLine { items, y, page, adaptive_threshold })
+        }
+    }
+    for i in 0..lines.len() {
+        let sorted_items = sort_line_items(lines[i].items.clone(), region_rtl)
+        lines[i].items = sorted_items
+    }
+    let output = ""
+    for i in 0..lines.len() {
+        if i > 0 { output.push("\n") }
+        output.push(line_plain_text(lines[i]))
+    }
+    output
+}
+
+pub fn collect_text_in_region(
+    items: [TextItem],
+    rx1: f32,
+    ry1: f32,
+    rx2: f32,
+    ry2: f32,
+    page_height: f32,
+) -> str {
+    let coord_space = infer_region_coord_space(items)
+    collect_text_in_region_with_options(items, rx1, ry1, rx2, ry2, page_height, coord_space, 0.10)
+}
+
+pub fn collect_text_in_region_in_frame(
+    items: [TextItem],
+    rx1: f32,
+    ry1: f32,
+    rx2: f32,
+    ry2: f32,
+    page_height: f32,
+    rotation: PageRotation,
+) -> str {
+    collect_text_in_region_with_options(items, rx1, ry1, rx2, ry2, page_height, RegionCoordSpace.from_rotation(rotation), 0.10)
+}
+
+pub fn collect_text_in_region_with_options(
+    items: [TextItem],
+    rx1: f32,
+    ry1: f32,
+    rx2: f32,
+    ry2: f32,
+    page_height: f32,
+    coord_space: RegionCoordSpace,
+    adaptive_threshold: f32,
+) -> str {
+    let bounds = region_bounds(rx1, ry1, rx2, ry2, page_height, coord_space)
+    let matched: Vec<TextItem> = []
+    for i in 0..items.len() {
+        if region_overlaps_item(items[i], bounds) { matched.push(items[i].clone()) }
+    }
+    collect_text_from_matched_items(matched, adaptive_threshold)
+}
+
+pub fn collect_text_in_tsr_cell(
+    items: [TextItem],
+    rx1: f32,
+    ry1: f32,
+    rx2: f32,
+    ry2: f32,
+    page_height: f32,
+    coord_space: RegionCoordSpace,
+    adaptive_threshold: f32,
+) -> str {
+    let bounds = region_bounds(rx1, ry1, rx2, ry2, page_height, coord_space)
+    let matched: Vec<TextItem> = []
+    for i in 0..items.len() {
+        if tsr_region_contains_item(items[i], bounds) { matched.push(items[i].clone()) }
+    }
+    collect_text_from_matched_items(matched, adaptive_threshold)
+}
+
+pub fn split_item_into_token_subitems(item: TextItem) -> Vec<TextItem> {
+    let total_chars = count_cps(item.text)
+    if total_chars == 0 { return [] }
+    if !is_upright(item) {
+        let out: Vec<TextItem> = []
+        out.push(item.clone())
+        return out
+    }
+    let item_w = if item.width > 0.0 || item.advance_known {
+        item.width
+    } else {
+        total_chars.to_f32() * item.font_size * 0.5
+    }
+    let char_w = item_w / total_chars.to_f32()
+    let tokens: Vec<TextItem> = []
+    let current_token = ""
+    let current_start_idx: Option<u64> = .None
+    let idx: u64 = 0
+    for ch in item.text.chars() {
+        if std.text.is_whitespace(ch) {
+            if current_start_idx is .Some(start_idx) {
+                if current_token.len() > 0 {
+                    let sub = item.clone()
+                    sub.text = current_token.clone()
+                    sub.x = item.x + start_idx.to_f32() * char_w
+                    sub.width = (idx - start_idx).to_f32() * char_w
+                    tokens.push(sub)
+                }
+                current_token.clear()
+                current_start_idx = .None
+            }
+        } else {
+            if current_start_idx is .None { current_start_idx = .Some(idx) }
+            std.text.push_scalar(mut current_token, ch)
+        }
+        idx += 1
+    }
+    if current_start_idx is .Some(start_idx) {
+        if current_token.len() > 0 {
+            let sub = item.clone()
+            sub.text = current_token.clone()
+            sub.x = item.x + start_idx.to_f32() * char_w
+            sub.width = (total_chars - start_idx).to_f32() * char_w
+            tokens.push(sub)
+        }
+    }
+    tokens
+}
+
+pub fn tsr_assignment_caps(cells: [StructuredCell]) -> (f32, f32) {
+    let widths: Vec<f32> = []
+    let heights: Vec<f32> = []
+    for i in 0..cells.len() {
+        let x1 = cells[i].page_pt_bbox[0]
+        let y1 = cells[i].page_pt_bbox[1]
+        let x2 = cells[i].page_pt_bbox[2]
+        let y2 = cells[i].page_pt_bbox[3]
+        let w = std.f32.abs(x2 - x1)
+        let h = std.f32.abs(y2 - y1)
+        if w > 0.0 && h > 0.0 {
+            widths.push(w)
+            heights.push(h)
+        }
+    }
+    if widths.len() == 0 { return (0.0, 0.0) }
+    widths.sort_by { a, b => cmp_f32_total(a, b) }
+    heights.sort_by { a, b => cmp_f32_total(a, b) }
+    let median_w = widths[widths.len() / 2]
+    let median_h = heights[heights.len() / 2]
+    (std.f32.max(median_w, 5.0), std.f32.max(median_h, 5.0))
+}
+
+pub fn tsr_assign_orphan_items(
+    items: [TextItem],
+    mut cells: Vec<StructuredCell>,
+    claimed: Set<u64>,
+    page_height: f32,
+    coord_space: RegionCoordSpace,
+) {
+    if cells.len() == 0 { return }
+    let (cap_x0, cap_y0) = tsr_assignment_caps(cells.view_of())
+    if cap_x0 <= 0.0 || cap_y0 <= 0.0 { return }
+    let cap_x = match coord_space { .Standard => cap_x0, .Rotated90Ccw | .Rotated90Cw => cap_y0 }
+    let cap_y = match coord_space { .Standard => cap_y0, .Rotated90Ccw | .Rotated90Cw => cap_x0 }
+    let y_tolerance = std.f32.max(cap_y * 0.5, 3.0)
+    let cell_bounds: Vec<Option<RegionBounds>> = []
+    for i in 0..cells.len() {
+        if cells[i].text.len() > 0 {
+            cell_bounds.push(.None)
+        } else {
+            let x1 = cells[i].page_pt_bbox[0]
+            let y1 = cells[i].page_pt_bbox[1]
+            let x2 = cells[i].page_pt_bbox[2]
+            let y2 = cells[i].page_pt_bbox[3]
+            if x1 >= x2 || y1 >= y2 {
+                cell_bounds.push(.None)
+            } else {
+                cell_bounds.push(.Some(region_bounds(x1, y1, x2, y2, page_height, coord_space)))
+            }
+        }
+    }
+    let stage2_first_y: Map<u64, f32> = Map.new()
+    for i in 0..items.len() {
+        if claimed.contains(i) { continue }
+        let item = items[i]
+        let item_w = effective_width(item)
+        if item.text.trim().len() == 0 { continue }
+        let cx = item.x + item_w * 0.5
+        let cy = item.y + effective_height(item) * 0.5
+        let best: Option<(u64, f32)> = .None
+        for ci in 0..cell_bounds.len() {
+            if cell_bounds[ci] is .Some(bounds) {
+                if stage2_first_y.lookup(ci) is .Some(first_y) {
+                    if std.f32.abs(first_y - cy) > y_tolerance { continue }
+                }
+                let dx = std.f32.max(std.f32.max(bounds.x_min - cx, 0.0), cx - bounds.x_max)
+                let dy = std.f32.max(std.f32.max(bounds.y_min - cy, 0.0), cy - bounds.y_max)
+                if dx > cap_x || dy > cap_y { continue }
+                let dist_sq = dx * dx + dy * dy
+                if best is .None || dist_sq < (best ?? (0u64, 0.0)).1 {
+                    best = .Some((ci, dist_sq))
+                }
+            }
+        }
+        if best is .Some((ci, _)) {
+            let trimmed = item.text.trim()
+            if cells[ci].text.len() == 0 {
+                cells[ci].text = trimmed.clone()
+            } else {
+                cells[ci].text.push(" ")
+                cells[ci].text.push(trimmed)
+            }
+            if stage2_first_y.lookup(ci) is .None { stage2_first_y.insert(ci, cy) }
+        }
+    }
+}
+
+priv fn replace_newlines_with_space(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == '\n' || c == '\r' { out.push(" ") } else { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+/// Extract structured cells using externally-supplied structure recovery.
+pub fn extract_tables_with_structure_cells_mem(
+    buffer: [u8],
+    inputs: [TsrTableInput],
+) -> Result<Vec<Vec<StructuredCell>>, PdfError> {
+    validate_pdf_bytes(buffer)?
+    let d = load_pdf_mem_with_struct_fix(buffer)?
+    let needed_pages: Vec<u32> = []
+    for i in 0..inputs.len() {
+        let p = inputs[i].page + 1
+        let found = false
+        for k in 0..needed_pages.len() { if needed_pages[k] == p { found = true; break } }
+        if !found { needed_pages.push(p) }
+    }
+    let items_by_page: Map<u32, Vec<TextItem>> = Map.new()
+    let page_heights: Map<u32, f32> = Map.new()
+    let page_thresholds: Map<u32, f32> = Map.new()
+    for pi in 0..needed_pages.len() {
+        let page_1idx = needed_pages[pi]
+        if page_1idx == 0 || page_1idx > d.pages.len().to_u32() { continue }
+        let (bx0, by0, bx1, by1) = page_box(mut d, d.pages[page_1idx.to_u64() - 1])
+        let page_h = by1 - by0
+        let ex = extract_page(mut d, d.pages[page_1idx.to_u64() - 1], page_1idx, false)
+        let page_items: Vec<TextItem> = []
+        for k in 0..ex.items.len() {
+            let it = ex.items[k].clone()
+            it.x -= bx0
+            it.y -= by0
+            page_items.push(it)
+        }
+        let threshold = fix_letterspaced_items(mut page_items)
+        if threshold > 0.10 { page_thresholds.insert(page_1idx, threshold) }
+        page_heights.insert(page_1idx, page_h)
+        items_by_page.insert(page_1idx, page_items)
+    }
+    let results: Vec<Vec<StructuredCell>> = []
+    for ii in 0..inputs.len() {
+        let input = inputs[ii]
+        let page_1idx = input.page + 1
+        if items_by_page.lookup(page_1idx) is .None {
+            results.push([])
+            continue
+        }
+        let page_items: Vec<TextItem> = items_by_page.lookup(page_1idx) ?? []
+        let page_h = page_heights.lookup(page_1idx) ?? 792.0
+        let adaptive_threshold = page_thresholds.lookup(page_1idx) ?? 0.10
+        let coords: RegionCoordSpace = .Standard
+        let crop_origin = [input.crop_pdf_pt_bbox[0], input.crop_pdf_pt_bbox[1]]
+        let slots = parse_structure(input.structure_tokens)
+        if slots.len() == 0 {
+            results.push([])
+            continue
+        }
+        let cells: Vec<StructuredCell> = []
+        for si in 0..slots.len() {
+            let slot = slots[si]
+            let page_pt_bbox: [f32; 4] = if slot.bbox_idx < input.cell_bboxes.len() {
+                if polygon_to_aabb(input.cell_bboxes[slot.bbox_idx].clone()) is .Some(aabb_px) {
+                    cell_px_to_page_pt(aabb_px, input.render_dpi, crop_origin)
+                } else {
+                    [0.0, 0.0, 0.0, 0.0]
+                }
+            } else {
+                [0.0, 0.0, 0.0, 0.0]
+            }
+            cells.push(StructuredCell {
+                row: slot.row, col: slot.col, rowspan: slot.rowspan, colspan: slot.colspan,
+                is_header: slot.is_header, text: "", page_pt_bbox,
+            })
+        }
+        normalize_cell_bands(mut cells)
+        let cell_meta: Vec<Option<(RegionBounds, f32, f32)>> = []
+        for ci in 0..cells.len() {
+            let x1 = cells[ci].page_pt_bbox[0]
+            let y1 = cells[ci].page_pt_bbox[1]
+            let x2 = cells[ci].page_pt_bbox[2]
+            let y2 = cells[ci].page_pt_bbox[3]
+            if x1 >= x2 || y1 >= y2 {
+                cell_meta.push(.None)
+            } else {
+                let bounds = region_bounds(x1, y1, x2, y2, page_h, coords)
+                let cx = (bounds.x_min + bounds.x_max) * 0.5
+                let cy = (bounds.y_min + bounds.y_max) * 0.5
+                cell_meta.push(.Some((bounds, cx, cy)))
+            }
+        }
+        let per_cell_items: Vec<Vec<TextItem>> = []
+        for _ in 0..cells.len() { per_cell_items.push([]) }
+        let orphan_token_subitems: Vec<TextItem> = []
+        for item_idx in 0..page_items.len() {
+            let token_subitems = split_item_into_token_subitems(page_items[item_idx].clone())
+            for ti in 0..token_subitems.len() {
+                let token_item = token_subitems[ti].clone()
+                let token_w = effective_width(token_item)
+                let token_cx = token_item.x + token_w * 0.5
+                let token_cy = token_item.y + effective_height(token_item) * 0.5
+                let best: Option<(u64, f32)> = .None
+                for cell_idx in 0..cell_meta.len() {
+                    if cell_meta[cell_idx] is .Some(meta) {
+                        let (bounds, ccx, ccy) = meta
+                        if !tsr_region_contains_item(token_item, bounds) { continue }
+                        let dx = token_cx - ccx
+                        let dy = token_cy - ccy
+                        let dist_sq = dx * dx + dy * dy
+                        if best is .None || dist_sq < (best ?? (0u64, 0.0)).1 {
+                            best = .Some((cell_idx, dist_sq))
+                        }
+                    }
+                }
+                if best is .Some((ci, _)) {
+                    per_cell_items[ci].push(token_item.clone())
+                } else {
+                    orphan_token_subitems.push(token_item.clone())
+                }
+            }
+        }
+        for ci in 0..cells.len() {
+            let text = collect_text_from_matched_items(per_cell_items[ci].clone(), adaptive_threshold)
+            cells[ci].text = replace_newlines_with_space(text)
+        }
+        let claimed: Set<u64> = Set.new()
+        tsr_assign_orphan_items(orphan_token_subitems, mut cells, claimed, page_h, coords)
+        results.push(cells)
+    }
+    .Ok(results)
+}
+
+/// Extract markdown tables using externally-supplied structure recovery.
+pub fn extract_tables_with_structure_mem(
+    buffer: [u8],
+    inputs: [TsrTableInput],
+) -> Result<Vec<str>, PdfError> {
+    let cells_lists = extract_tables_with_structure_cells_mem(buffer, inputs)?
+    let out: Vec<str> = []
+    for i in 0..cells_lists.len() {
+        if cells_lists[i].len() == 0 {
+            out.push("")
+        } else {
+            out.push(cells_to_markdown(cells_lists[i].view_of()))
+        }
+    }
+    .Ok(out)
+}
+
+// ─── TSR quality checks and auto fallback ────────────────────────────
+
+@derive(Show)
+pub enum TsrQualityIssue {
+    PhantomEmptyRow,
+    MultiRowInCell { expanded_cells: Option<Vec<StructuredCell>> },
+}
+
+pub fn TsrQualityIssue.reason(issue: TsrQualityIssue) -> str {
+    match issue {
+        .PhantomEmptyRow => "phantom_empty_row",
+        .MultiRowInCell { .. } => "multi_row_in_cell",
+    }
+}
+
+pub struct TsrCellTextLine {
+    center_y: f32
+    half_height: f32
+    items: Vec<TextItem>
+}
+
+priv fn tsr_cell_text_line_new(item: TextItem) -> TsrCellTextLine {
+    let center_y = item.y + effective_height(item) * 0.5
+    let half_height = std.f32.max(effective_height(item) * 0.5, 2.5)
+    let items: Vec<TextItem> = []
+    items.push(item.clone())
+    TsrCellTextLine { center_y, half_height, items }
+}
+
+priv fn tsr_cell_text_line_add(mut line: TsrCellTextLine, item: TextItem) {
+    let center_y = item.y + effective_height(item) * 0.5
+    let existing = line.items.len().to_f32()
+    line.center_y = (line.center_y * existing + center_y) / (existing + 1.0)
+    line.half_height = std.f32.max(line.half_height, std.f32.max(effective_height(item) * 0.5, 2.5))
+    line.items.push(item.clone())
+}
+
+priv fn tsr_cell_text_line_bottom_y(line: TsrCellTextLine) -> f32 {
+    let bottom: f32 = std.f32.INFINITY
+    for i in 0..line.items.len() {
+        let y = line.items[i].y
+        if y < bottom { bottom = y }
+    }
+    bottom
+}
+
+pub struct TsrRowExpansion {
+    bands: Vec<f32>
+    tolerance: f32
+}
+
+pub fn collect_items_in_tsr_cell(
+    items: [TextItem],
+    cell: StructuredCell,
+    page_height: f32,
+    coord_space: RegionCoordSpace,
+) -> Vec<TextItem> {
+    let x1 = cell.page_pt_bbox[0]
+    let y1 = cell.page_pt_bbox[1]
+    let x2 = cell.page_pt_bbox[2]
+    let y2 = cell.page_pt_bbox[3]
+    if x1 >= x2 || y1 >= y2 { return [] }
+    let bounds = region_bounds(x1, y1, x2, y2, page_height, coord_space)
+    let out: Vec<TextItem> = []
+    for i in 0..items.len() {
+        if items[i].text.trim().len() > 0 && tsr_region_contains_item(items[i], bounds) {
+            out.push(items[i].clone())
+        }
+    }
+    out
+}
+
+pub fn cluster_tsr_cell_text_lines(items: Vec<TextItem>) -> Vec<TsrCellTextLine> {
+    if items.len() == 0 { return [] }
+    let sorted = items.clone()
+    sorted.sort_by { a, b =>
+        let ay = a.y + a.height * 0.5
+        let by = b.y + b.height * 0.5
+        if by < ay { .Less }
+        else if by > ay { .Greater }
+        else if a.x < b.x { .Less }
+        else if a.x > b.x { .Greater }
+        else { .Equal }
+    }
+    let lines: Vec<TsrCellTextLine> = []
+    for i in 0..sorted.len() {
+        let item = sorted[i].clone()
+        let item_top = item.y + effective_height(item)
+        let item_half_height = std.f32.max(effective_height(item) * 0.5, 2.5)
+        if lines.len() > 0 {
+            let li = lines.len() - 1
+            let last_bottom = tsr_cell_text_line_bottom_y(lines[li])
+            let last_half = lines[li].half_height
+            let gap = last_bottom - item_top
+            if gap <= std.f32.max(last_half, item_half_height) {
+                tsr_cell_text_line_add(mut lines[li], item)
+                continue
+            }
+        }
+        lines.push(tsr_cell_text_line_new(item))
+    }
+    lines
+}
+
+pub fn build_tsr_row_expansion(
+    row_cells: [u64],
+    cells: [StructuredCell],
+    cell_lines: [Vec<TsrCellTextLine>],
+) -> Option<TsrRowExpansion> {
+    if row_cells.len() == 0 { return .None }
+    let has_spanning_cell = false
+    for i in 0..row_cells.len() {
+        let idx = row_cells[i]
+        if cells[idx].rowspan > 1 || cells[idx].colspan > 1 { has_spanning_cell = true; break }
+    }
+    if has_spanning_cell { return .None }
+    let multiline_cells: u64 = 0
+    for i in 0..row_cells.len() {
+        if cell_lines[row_cells[i]].len() >= 2 { multiline_cells += 1 }
+    }
+    if row_cells.len() >= 2 && multiline_cells < 2 { return .None }
+    if row_cells.len() == 1 && multiline_cells == 0 { return .None }
+    let centers: Vec<(f32, f32)> = []
+    for i in 0..row_cells.len() {
+        let lines = cell_lines[row_cells[i]]
+        for li in 0..lines.len() {
+            centers.push((lines[li].center_y, lines[li].half_height))
+        }
+    }
+    if centers.len() < 2 { return .None }
+    centers.sort_by { a, b => cmp_f32_total(b.0, a.0) }
+    let half_heights: Vec<f32> = []
+    for i in 0..centers.len() { half_heights.push(centers[i].1) }
+    half_heights.sort_by { a, b => cmp_f32_total(a, b) }
+    let tolerance = std.f32.max(half_heights[half_heights.len() / 2] * 0.8, 3.0)
+    let bands: Vec<(f32, u64)> = []
+    for i in 0..centers.len() {
+        let center = centers[i].0
+        let found = false
+        for bi in 0..bands.len() {
+            if std.f32.abs(bands[bi].0 - center) <= tolerance {
+                let count = bands[bi].1
+                bands[bi].0 = (bands[bi].0 * count.to_f32() + center) / (count.to_f32() + 1.0)
+                bands[bi].1 = count + 1
+                found = true
+                break
+            }
+        }
+        if !found { bands.push((center, 1)) }
+    }
+    if bands.len() < 2 || bands.len() > 4 { return .None }
+    let min_support: u64 = if row_cells.len() >= 2 { 2 } else { 1 }
+    let supported = true
+    for bi in 0..bands.len() {
+        let band = bands[bi].0
+        let support: u64 = 0
+        for i in 0..row_cells.len() {
+            let lines = cell_lines[row_cells[i]]
+            let has = false
+            for li in 0..lines.len() {
+                if std.f32.abs(lines[li].center_y - band) <= tolerance { has = true; break }
+            }
+            if has { support += 1 }
+        }
+        if support < min_support { supported = false; break }
+    }
+    if !supported { return .None }
+    bands.sort_by { a, b => cmp_f32_total(b.0, a.0) }
+    let band_centers: Vec<f32> = []
+    for i in 0..bands.len() { band_centers.push(bands[i].0) }
+    .Some(TsrRowExpansion { bands: band_centers, tolerance })
+}
+
+pub fn text_for_tsr_band(
+    lines: [TsrCellTextLine],
+    band: f32,
+    tolerance: f32,
+    adaptive_threshold: f32,
+) -> str {
+    let matched: Vec<TextItem> = []
+    for li in 0..lines.len() {
+        if std.f32.abs(lines[li].center_y - band) <= tolerance {
+            for k in 0..lines[li].items.len() { matched.push(lines[li].items[k].clone()) }
+        }
+    }
+    if matched.len() == 0 { return "" }
+    matched.sort_by { a, b =>
+        if b.y < a.y { .Less }
+        else if b.y > a.y { .Greater }
+        else if a.x < b.x { .Less }
+        else if a.x > b.x { .Greater }
+        else { .Equal }
+    }
+    let text = collect_text_from_matched_items(matched, adaptive_threshold)
+    replace_newlines_with_space(text)
+}
+
+pub fn slice_cell_bbox_for_expanded_row(
+    cell: StructuredCell,
+    row_idx: u64,
+    row_count: u64,
+) -> [f32; 4] {
+    let bbox = cell.page_pt_bbox
+    let top = std.f32.min(bbox[1], bbox[3])
+    let bottom = std.f32.max(bbox[1], bbox[3])
+    let height = bottom - top
+    if height <= 0.0 || row_count == 0 { return bbox }
+    let step = height / row_count.to_f32()
+    bbox[1] = top + step * row_idx.to_f32()
+    bbox[3] = if row_idx + 1 == row_count { bottom } else { top + step * (row_idx + 1).to_f32() }
+    bbox
+}
+
+pub fn try_expand_multi_row_cells(
+    cells: [StructuredCell],
+    items: [TextItem],
+    page_height: f32,
+    coord_space: RegionCoordSpace,
+    adaptive_threshold: f32,
+) -> Option<Vec<StructuredCell>> {
+    if cells.len() == 0 { return .None }
+    let cell_lines: Vec<Vec<TsrCellTextLine>> = []
+    for i in 0..cells.len() {
+        if cells[i].rowspan > 1 {
+            cell_lines.push([])
+        } else {
+            let cell_items = collect_items_in_tsr_cell(items, cells[i], page_height, coord_space)
+            cell_lines.push(cluster_tsr_cell_text_lines(cell_items))
+        }
+    }
+    let cells_by_row: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..cells.len() {
+        let row = cells[i].row
+        let v: Vec<u64> = cells_by_row.lookup(row) ?? []
+        v.push(i)
+        cells_by_row.insert(row, v)
+    }
+    let rows = cells_by_row.keys_view().to_vec()
+    rows.sort()
+    let expansions: Map<u64, TsrRowExpansion> = Map.new()
+    for ri in 0..rows.len() {
+        let row = rows[ri]
+        let covered_by_rowspan = false
+        for ci in 0..cells.len() {
+            if cells[ci].rowspan > 1 && cells[ci].row <= row && row < cells[ci].row + cells[ci].rowspan {
+                covered_by_rowspan = true
+                break
+            }
+        }
+        if covered_by_rowspan { continue }
+        let row_cells: Vec<u64> = cells_by_row.lookup(row) ?? []
+        if build_tsr_row_expansion(row_cells, cells, cell_lines) is .Some(expansion) {
+            expansions.insert(row, expansion)
+        }
+    }
+    if expansions.len() == 0 { return .None }
+    let expanded: Vec<StructuredCell> = []
+    let row_shift: u64 = 0
+    for ri in 0..rows.len() {
+        let row = rows[ri]
+        let row_cells: Vec<u64> = cells_by_row.lookup(row) ?? []
+        if expansions.lookup(row) is .Some(expansion) {
+            for band_idx in 0..expansion.bands.len() {
+                let band = expansion.bands[band_idx]
+                for k in 0..row_cells.len() {
+                    let cell_idx = row_cells[k]
+                    let cell = cells[cell_idx].clone()
+                    cell.row = row + row_shift + band_idx
+                    cell.rowspan = 1
+                    cell.text = text_for_tsr_band(cell_lines[cell_idx], band, expansion.tolerance, adaptive_threshold)
+                    cell.page_pt_bbox = slice_cell_bbox_for_expanded_row(cell, band_idx, expansion.bands.len())
+                    expanded.push(cell)
+                }
+            }
+            row_shift += expansion.bands.len() - 1
+        } else {
+            for k in 0..row_cells.len() {
+                let cell = cells[row_cells[k]].clone()
+                cell.row += row_shift
+                expanded.push(cell)
+            }
+        }
+    }
+    let original_rows: u64 = 0
+    for i in 0..cells.len() {
+        let end = cells[i].row + std.num.max<u64>(cells[i].rowspan, 1)
+        if end > original_rows { original_rows = end }
+    }
+    let expanded_rows: u64 = 0
+    for i in 0..expanded.len() {
+        let end = expanded[i].row + std.num.max<u64>(expanded[i].rowspan, 1)
+        if end > expanded_rows { expanded_rows = end }
+    }
+    if expanded_rows > original_rows { .Some(expanded) } else { .None }
+}
+
+pub fn is_wrapped_tsr_label_cell(cell: StructuredCell, first_row: u64, first_col: u64) -> bool {
+    cell.is_header || cell.row == first_row || cell.col == first_col
+}
+
+pub fn detect_tsr_quality_issue(
+    buffer: [u8],
+    input: TsrTableInput,
+    cells: [StructuredCell],
+) -> Result<Option<TsrQualityIssue>, PdfError> {
+    if cells.len() == 0 { return .Ok(.None) }
+    let max_row: u64 = 0
+    for i in 0..cells.len() { if cells[i].row > max_row { max_row = cells[i].row } }
+    if max_row >= 2 {
+        let row_has_content: Vec<bool> = []
+        for _ in 0..(max_row + 1) { row_has_content.push(false) }
+        for i in 0..cells.len() {
+            if cells[i].text.trim().len() > 0 { row_has_content[cells[i].row] = true }
+        }
+        for r in 1..max_row {
+            if !row_has_content[r] && row_has_content[r - 1] && row_has_content[r + 1] {
+                return .Ok(.Some(.PhantomEmptyRow))
+            }
+        }
+    }
+    let d = load_pdf_mem_with_struct_fix(buffer)?
+    let page_1idx = input.page + 1
+    if page_1idx == 0 || page_1idx > d.pages.len().to_u32() { return .Ok(.None) }
+    let (bx0, by0, bx1, by1) = page_box(mut d, d.pages[page_1idx.to_u64() - 1])
+    let page_h = by1 - by0
+    let ex = extract_page(mut d, d.pages[page_1idx.to_u64() - 1], page_1idx, false)
+    let items: Vec<TextItem> = []
+    for i in 0..ex.items.len() {
+        let it = ex.items[i].clone()
+        it.x -= bx0
+        it.y -= by0
+        items.push(it)
+    }
+    let adaptive_threshold = fix_letterspaced_items(mut items)
+    let coords: RegionCoordSpace = .Standard
+    let expanded_cells = try_expand_multi_row_cells(cells, items, page_h, coords, adaptive_threshold)
+    let first_row: u64 = if cells.len() > 0 { cells[0].row } else { 0 }
+    let first_col: u64 = if cells.len() > 0 { cells[0].col } else { 0 }
+    for i in 0..cells.len() {
+        if cells[i].row < first_row { first_row = cells[i].row }
+        if cells[i].col < first_col { first_col = cells[i].col }
+    }
+    for i in 0..cells.len() {
+        let cell = cells[i]
+        if cell.rowspan > 1 { continue }
+        if cell.text.trim().len() == 0 { continue }
+        let cell_items = collect_items_in_tsr_cell(items, cell, page_h, coords)
+        if cell_items.len() < 2 { continue }
+        if cluster_tsr_cell_text_lines(cell_items).len() < 2 { continue }
+        if expanded_cells is .Some(_) {
+            return .Ok(.Some(.MultiRowInCell { expanded_cells }))
+        }
+        if !is_wrapped_tsr_label_cell(cell, first_row, first_col) {
+            return .Ok(.Some(.MultiRowInCell { expanded_cells: .None }))
+        }
+    }
+    .Ok(.None)
+}
+
+// ─── Letterspacing helpers (text_utils.rs) ───────────────────────────
+
+priv fn is_letterspaced(text: str) -> bool {
+    let trimmed = text.trim()
+    let chars: Vec<std.text.Char> = []
+    for c in trimmed.chars() { chars.push(c) }
+    if chars.len() < 3 { return false }
+    for i in 0..chars.len() {
+        if i % 2 == 0 {
+            if chars[i] == 32u32 { return false }
+        } else {
+            if chars[i] != 32u32 { return false }
+        }
+    }
+    true
+}
+
+pub fn collect_gap_ratios(items: [TextItem]) -> Vec<f32> {
+    let ratios: Vec<f32> = []
+    for i in 0..items.len() {
+        if i + 1 >= items.len() { break }
+        let prev = items[i]
+        let curr = items[i + 1]
+        let prev_c = last_cp(prev.text.trim())
+        let curr_c = first_cp(curr.text.trim())
+        if (prev_c is .Some(c) && is_cjk_char(c)) || (curr_c is .Some(c) && is_cjk_char(c)) { continue }
+        if prev.width <= 0.0 || prev.font_size <= 0.0 { continue }
+        let gap = if prev.x <= curr.x {
+            curr.x - (prev.x + prev.width)
+        } else {
+            prev.x - (curr.x + curr.width)
+        }
+        let ratio = gap / prev.font_size
+        if ratio >= 0.0 && ratio <= 3.0 { ratios.push(ratio) }
+    }
+    ratios
+}
+
+pub fn compute_canva_join_threshold(items: [TextItem]) -> f32 {
+    let DEFAULT: f32 = 0.10
+    let MIN_SAMPLES: u64 = 8
+    let ratios = collect_gap_ratios(items)
+    if ratios.len() < MIN_SAMPLES { return DEFAULT }
+    let sorted = ratios.clone()
+    sorted.sort_by { a, b => cmp_f32_total(a, b) }
+    if sorted[sorted.len() - 1] < 0.40 || sorted[0] < 0.40 { return DEFAULT }
+    let median = sorted[sorted.len() / 2]
+    std.f32.min(std.f32.max(median * 1.55, 0.50), 2.0)
+}
+
+pub fn fix_letterspaced_items(mut items: Vec<TextItem>) -> f32 {
+    let DEFAULT: f32 = 0.10
+    if items.len() == 0 { return DEFAULT }
+    let letterspaced_count: u64 = 0
+    let total_text_items: u64 = 0
+    for i in 0..items.len() {
+        let trimmed = items[i].text.trim()
+        if trimmed.len() == 0 || trimmed.len() < 3 { continue }
+        total_text_items += 1
+        if is_letterspaced(items[i].text) { letterspaced_count += 1 }
+    }
+    if total_text_items < 4 || letterspaced_count * 2 < total_text_items {
+        let single_char_count: u64 = 0
+        for i in 0..items.len() {
+            if count_cps(items[i].text.trim()) == 1 { single_char_count += 1 }
+        }
+        if items.len() >= 10 && single_char_count * 2 >= items.len() {
+            let threshold = compute_canva_join_threshold(items)
+            if threshold > 0.40 { return threshold }
+        }
+        return DEFAULT
+    }
+    let threshold = compute_canva_join_threshold(items)
+    for i in 0..items.len() {
+        if is_letterspaced(items[i].text) {
+            let fixed = ""
+            for c in items[i].text.chars() {
+                if c != 32u32 { std.text.push_scalar(mut fixed, c) }
+            }
+            items[i].text = fixed
+        }
+    }
+    threshold
+}
+
+// ─── Simplified heuristic fallback for auto mode ─────────────────────
+
+priv fn heuristic_table_markdown_for_region(buffer: [u8], input: TsrTableInput) -> str {
+    let d = match load_pdf_mem_with_struct_fix(buffer) {
+        .Ok(doc) => doc,
+        .Err(_) => return "",
+    }
+    let page_1idx = input.page + 1
+    if page_1idx == 0 || page_1idx > d.pages.len().to_u32() { return "" }
+    let (bx0, by0, bx1, by1) = page_box(mut d, d.pages[page_1idx.to_u64() - 1])
+    let page_h = by1 - by0
+    let page_w = bx1 - bx0
+    let ex = extract_page(mut d, d.pages[page_1idx.to_u64() - 1], page_1idx, false)
+    let items: Vec<TextItem> = []
+    for i in 0..ex.items.len() {
+        let it = ex.items[i].clone()
+        it.x -= bx0
+        it.y -= by0
+        items.push(it)
+    }
+    let rects: Vec<PdfRect> = []
+    for i in 0..ex.rects.len() {
+        let r = ex.rects[i]
+        r.x -= bx0
+        r.y -= by0
+        rects.push(r)
+    }
+    let lines: Vec<PdfLine> = []
+    for i in 0..ex.lines.len() {
+        let l = ex.lines[i]
+        l.x1 -= bx0
+        l.y1 -= by0
+        l.x2 -= bx0
+        l.y2 -= by0
+        lines.push(l)
+    }
+    let bounds = region_bounds(
+        input.crop_pdf_pt_bbox[0], input.crop_pdf_pt_bbox[1],
+        input.crop_pdf_pt_bbox[2], input.crop_pdf_pt_bbox[3],
+        page_h, .Standard,
+    )
+    let matched: Vec<TextItem> = []
+    for i in 0..items.len() {
+        if region_overlaps_item(items[i], bounds) { matched.push(items[i].clone()) }
+    }
+    if matched.len() == 0 { return "" }
+    let region_rects: Vec<PdfRect> = []
+    for i in 0..rects.len() {
+        if region_overlaps_rect(rects[i], bounds) { region_rects.push(rects[i]) }
+    }
+    let region_lines: Vec<PdfLine> = []
+    for i in 0..lines.len() {
+        if region_overlaps_line(lines[i], bounds) { region_lines.push(lines[i]) }
+    }
+    let base_font_size = most_common_font_size(matched)
+    if region_rects.len() > 0 {
+        let (rect_tables, _) = detect_tables_from_rects(matched, region_rects, page_1idx)
+        for i in 0..rect_tables.len() {
+            let md = table_to_markdown(rect_tables[i].clone())
+            if md.trim().len() > 0 { return md }
+        }
+    }
+    if region_lines.len() > 0 {
+        let line_tables = detect_tables_from_lines(matched, region_lines, page_1idx)
+        for i in 0..line_tables.len() {
+            let md = table_to_markdown(line_tables[i].clone())
+            if md.trim().len() > 0 { return md }
+        }
+    }
+    let detected = detect_tables_with_page_width(matched, base_font_size, false, page_w)
+    for i in 0..detected.len() {
+        let md = table_to_markdown(detected[i].clone())
+        if md.trim().len() > 0 { return md }
+    }
+    if try_build_table_from_columns(matched, page_1idx) is .Some(table) {
+        let md = table_to_markdown(table)
+        if md.trim().len() > 0 { return md }
+    }
+    ""
+}
+
+priv fn most_common_font_size(items: [TextItem]) -> f32 {
+    let freq: Map<i64, u64> = Map.new()
+    for i in 0..items.len() {
+        let key = (items[i].font_size * 10.0).to_i64()
+        let c = freq.lookup(key) ?? 0
+        freq.insert(key, c + 1)
+    }
+    let best_key: i64 = 0
+    let best_count: u64 = 0
+    for k in freq.keys_view() {
+        let c = freq.lookup(k) ?? 0
+        if c > best_count { best_count = c; best_key = k }
+    }
+    if best_count == 0 { 12.0 } else { best_key.to_f32() / 10.0 }
+}
+
+/// Auto-fallback variant of `extract_tables_with_structure_mem`.
+pub fn extract_tables_with_structure_auto_mem(
+    buffer: [u8],
+    inputs: [TsrTableInput],
+) -> Result<Vec<TableExtractionResult>, PdfError> {
+    let tsr_cells = extract_tables_with_structure_cells_mem(buffer, inputs)?
+    let results: Vec<TableExtractionResult> = []
+    for i in 0..inputs.len() {
+        let cells = tsr_cells[i].clone()
+        let tsr_md = if cells.len() == 0 { "" } else { cells_to_markdown(cells.view_of()) }
+        let issue = match detect_tsr_quality_issue(buffer, inputs[i].clone(), cells) {
+            .Ok(opt) => opt,
+            .Err(_) => {
+                results.push(TableExtractionResult { markdown: tsr_md, fallback_reason: .Some("detection_error") })
+                continue
+            },
+        }
+        match issue {
+            .None => {
+                results.push(TableExtractionResult { markdown: tsr_md, fallback_reason: .None })
+            },
+            .Some(issue) => {
+                let reason = issue.reason()
+                let handled = false
+                match issue {
+                    .MultiRowInCell { expanded_cells: .Some(expanded_cells) } => {
+                        let expanded_md = cells_to_markdown(expanded_cells.view_of())
+                        if expanded_md.trim().len() > 0 {
+                            results.push(TableExtractionResult {
+                                markdown: expanded_md,
+                                fallback_reason: .Some("multi_row_in_cell_expanded"),
+                            })
+                            handled = true
+                        }
+                    },
+                    _ => {},
+                }
+                if handled { continue }
+                let heuristic_md = heuristic_table_markdown_for_region(buffer, inputs[i].clone())
+                if heuristic_md.trim().len() == 0 {
+                    let suffix = reason.clone()
+                    suffix.push("_heuristic_empty")
+                    results.push(TableExtractionResult { markdown: tsr_md, fallback_reason: .Some(suffix) })
+                } else {
+                    results.push(TableExtractionResult { markdown: heuristic_md, fallback_reason: .Some(reason) })
+                }
+            },
+        }
+    }
+    .Ok(results)
+}
+
+// ─── Markdown integration helpers ────────────────────────────────────
+
+pub struct PageTaggedTables {
+    pub page: u32
+    pub tables: Vec<Table>
+}
+
+/// Structure-tree tables for one page, gated at >= 50% item coverage.
+pub fn tagged_tables_for_page(items: [TextItem], struct_tables: [StructTable], page: u32) -> Vec<Table> {
+    let st_tables = detect_tables_from_struct_tree(items, struct_tables, page)
+    let page_item_count: u64 = 0
+    for i in 0..items.len() {
+        if items[i].page == page && items[i].text.trim().len() > 0 { page_item_count += 1 }
+    }
+    let denom = std.num.max<u64>(page_item_count, 1)
+    let out: Vec<Table> = []
+    for i in 0..st_tables.len() {
+        let coverage = st_tables[i].item_indices.len().to_f32() / denom.to_f32()
+        if coverage >= 0.5 { out.push(st_tables[i].clone()) }
+    }
+    out
+}
+
+/// Structure-tree tables for every page in a document.
+pub fn tagged_tables_document(
+    items: [TextItem],
+    struct_tables: [StructTable],
+    page_count: u32,
+) -> Vec<PageTaggedTables> {
+    let out: Vec<PageTaggedTables> = []
+    for p in 1..=page_count {
+        let page_items: Vec<TextItem> = []
+        for i in 0..items.len() {
+            if items[i].page == p { page_items.push(items[i].clone()) }
+        }
+        let tables = tagged_tables_for_page(page_items, struct_tables, p)
+        if tables.len() > 0 { out.push(PageTaggedTables { page: p, tables }) }
+    }
+    out
+}
+
+/// Per-page MCID -> StructRole map for a loaded document.
+pub fn structure_roles_for_page(mut d: PdfDoc, page: u32) -> Map<i64, StructRole> {
+    let tree = match StructTree.from_doc(mut d) {
+        .Some(t) => t,
+        .None => return Map.new<i64, StructRole>(),
+    }
+    let page_ids = doc_page_ids(d)
+    let roles = tree.mcid_to_roles(page_ids)
+    roles.lookup(page) ?? Map.new<i64, StructRole>()
+}
+
+/// Tagged tables in a loaded document.
+pub fn structure_tables_for_page(mut d: PdfDoc) -> Vec<StructTable> {
+    let tree = match StructTree.from_doc(mut d) {
+        .Some(t) => t,
+        .None => return [],
+    }
+    let page_ids = doc_page_ids(d)
+    tree.extract_tables(page_ids)
+}
+
+/// Extract one page's raw (unmerged) items and annotate them with MCIDs.
+pub fn extract_page_items_with_mcid(mut d: PdfDoc, page_1idx: u32) -> Vec<TextItem> {
+    if page_1idx == 0 || page_1idx > d.pages.len().to_u32() { return [] }
+    let ex = extract_page(mut d, d.pages[page_1idx.to_u64() - 1], page_1idx, false)
+    annotate_items_with_mcid(mut d, move ex.items)
+}
