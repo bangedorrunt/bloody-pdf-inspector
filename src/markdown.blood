@@ -61,6 +61,16 @@ pub fn to_markdown_from_items_with_rects(items: Vec<TextItem>, options: Markdown
     to_markdown_from_items_with_rects_and_lines(items, options, rects, lines, page_count)
 }
 
+pub fn to_markdown_from_items_with_rects_and_page_count(
+    items: Vec<TextItem>,
+    options: MarkdownOptions,
+    rects: Vec<PdfRect>,
+    document_page_count: u32,
+) -> str {
+    let lines: Vec<PdfLine> = []
+    to_markdown_from_items_with_rects_and_lines(items, options, rects, lines, document_page_count)
+}
+
 pub fn to_markdown_from_items_with_rects_and_lines(
     items: Vec<TextItem>,
     options: MarkdownOptions,
