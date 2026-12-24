@@ -1,0 +1,174 @@
+namespace pdf_inspector
+
+fn lt_item(text: str, x: f32, y: f32, width: f32, font_size: f32, page: u32) -> TextItem {
+    TextItem {
+        text: text.clone(), x, y, width, height: font_size, rotation: 0.0,
+        advance_known: true, font: "F1", font_tag: "", legacy_symbol_rewrite: false,
+        font_size, page, is_bold: false, is_italic: false, font_weight: .None,
+        bold_source: .None, fixed_pitch: .None, fill_color: .None, stroke_color: .None,
+        render_mode: .None, is_underline: false, is_strikeout: false, layout_strikeout: false,
+        item_type: .Text, mcid: .None, baseline_shift: 0.0,
+    }
+}
+
+fn lt_styled_item(text: str, x: f32, y: f32, width: f32, font_size: f32, page: u32, font: str, bold: bool) -> TextItem {
+    let item = lt_item(text, x, y, width, font_size, page)
+    item.font = font.clone()
+    item.is_bold = bold
+    item
+}
+
+fn lt_line(text: str, font_size: f32, page: u32, font: str, bold: bool) -> TextLine {
+    let item = lt_styled_item(text, 50.0, 700.0, 200.0, font_size, page, font, bold)
+    TextLine { items: [item], y: 700.0, page, adaptive_threshold: 0.10 }
+}
+
+test "layout: split_side_by_side detects two columns" {
+    let items: Vec<TextItem> = []
+    for i in 0..25u64 {
+        items.push(lt_item("left column text", 50.0, 700.0 - i.to_f32() * 12.0, 100.0, 10.0, 1u32))
+        items.push(lt_item("right column text", 300.0, 700.0 - i.to_f32() * 12.0, 100.0, 10.0, 1u32))
+    }
+    let bands = split_side_by_side(items)
+    assert bands.len() == 2u64
+    assert bands[0].0 == 50.0
+    assert std.f32.abs(bands[0].1 - 175.0) < 0.01
+    assert std.f32.abs(bands[1].0 - 175.0) < 0.01
+    assert bands[1].1 == 300.0
+}
+
+test "layout: split_side_by_side ignores single column" {
+    let items: Vec<TextItem> = []
+    for i in 0..50u64 {
+        items.push(lt_item("single column text", 50.0, 700.0 - i.to_f32() * 12.0, 100.0, 10.0, 1u32))
+    }
+    let bands = split_side_by_side(items)
+    assert bands.len() == 0u64
+}
+
+test "layout: compute_layout_complexity detects two columns" {
+    let items: Vec<TextItem> = []
+    for i in 0..20u64 {
+        items.push(lt_item("left column text", 50.0, 700.0 - i.to_f32() * 12.0, 150.0, 10.0, 1u32))
+        items.push(lt_item("right column text", 300.0, 694.0 - i.to_f32() * 12.0, 150.0, 10.0, 1u32))
+    }
+    let rects: Vec<PdfRect> = []
+    let lines: Vec<PdfLine> = []
+    let complexity = compute_layout_complexity(items, rects, lines)
+    assert complexity.is_complex
+    assert complexity.pages_with_columns.len() == 1u64
+    assert complexity.pages_with_columns[0] == 1u32
+}
+
+test "layout: complexity uses column_items for columns and chart regions exclude items" {
+    let items: Vec<TextItem> = []
+    for i in 0..20u64 {
+        items.push(lt_item("left column text", 50.0, 700.0 - i.to_f32() * 12.0, 150.0, 10.0, 1u32))
+        items.push(lt_item("right column text", 300.0, 694.0 - i.to_f32() * 12.0, 150.0, 10.0, 1u32))
+    }
+    let rects: Vec<PdfRect> = []
+    let lines: Vec<PdfLine> = []
+    let empty_columns: Vec<TextItem> = []
+    let no_column_items = compute_layout_complexity_with_chart_regions(items.clone(), empty_columns, rects.clone(), lines.clone(), Map.new())
+    assert no_column_items.pages_with_columns.len() == 0u64
+
+    let chart_regions: Map<u32, Vec<(f32, f32, f32, f32)>> = Map.new()
+    let regions: Vec<(f32, f32, f32, f32)> = []
+    regions.push((40.0, 400.0, 220.0, 720.0))
+    chart_regions.insert(1u32, regions)
+    let charted = compute_layout_complexity_with_chart_regions(items.clone(), items.clone(), rects.clone(), lines.clone(), chart_regions)
+    assert charted.pages_with_columns.len() == 0u64
+
+    let plain = compute_layout_complexity_with_chart_regions(items.clone(), items, rects, lines, Map.new())
+    assert plain.pages_with_columns.len() == 1u64
+}
+
+test "layout: extract_pages_markdown_mem computes complexity on full document" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/thermo-freon12.pdf")?
+        let requested: Vec<u32> = []
+        requested.push(0u32)
+        let r = extract_pages_markdown_mem(data, .Some(requested))?
+        assert r.pages.len() == 1u64
+        assert r.pages_with_tables.len() == 2u64
+        assert r.pages_with_tables[0] == 2u32
+        assert r.pages_with_tables[1] == 3u32
+        assert r.pages_with_columns.len() == 2u64
+        assert r.pages_with_columns[0] == 2u32
+        assert r.pages_with_columns[1] == 3u32
+        assert r.is_complex
+    }
+}
+
+test "layout: document-wide page number filtering removes folios across pages" {
+    let items: Vec<TextItem> = []
+    for p in 1u32..=3u32 {
+        items.push(lt_item("Body paragraph text on the page.", 72.0, 400.0, 300.0, 10.0, p))
+        items.push(lt_item("$p", 300.0, 40.0, 10.0, 10.0, p))
+    }
+    let (kept, removed_pages, mask) = filter_markdown_page_numbers_with_removed_pages(items, 3u32)
+    assert kept.len() == 3u64
+    assert removed_pages.len() == 3u64
+    assert removed_pages[0] == 1u32
+    assert removed_pages[1] == 2u32
+    assert removed_pages[2] == 3u32
+    assert mask.len() == 6u64
+    assert !mask[0]
+    assert mask[1]
+    assert !mask[2]
+    assert mask[3]
+    assert !mask[4]
+    assert mask[5]
+}
+
+test "layout: heading tiers ignore digit-only lines and map levels" {
+    let lines: Vec<TextLine> = []
+    lines.push(lt_line("30", 30.0, 1u32, "F1", true))
+    lines.push(lt_line("Big Title", 24.0, 1u32, "F1", true))
+    lines.push(lt_line("Section One", 18.0, 1u32, "F1", true))
+    lines.push(lt_line("Section Two", 18.0, 1u32, "F1", true))
+    lines.push(lt_line("Body text", 12.0, 1u32, "F1", false))
+    let tiers = compute_heading_tiers(lines, 12.0)
+    assert tiers.len() == 2u64
+    assert tiers[0] == 24.0
+    assert tiers[1] == 18.0
+    assert detect_header_level(24.0, 12.0, tiers.clone(), true) is .Some(1u64)
+    assert detect_header_level(18.0, 12.0, tiers.clone(), true) is .Some(2u64)
+    assert detect_header_level(12.0, 12.0, tiers, false) is .None
+}
+
+test "layout: classify_heading_sequences assigns numbering depth" {
+    let lines: Vec<TextLine> = []
+    lines.push(lt_line("1. Introduction", 12.0, 1u32, "F2", true))
+    lines.push(lt_line("Body text one.", 12.0, 1u32, "F1", false))
+    lines.push(lt_line("Body text two.", 12.0, 1u32, "F1", false))
+    lines.push(lt_line("Body text three.", 12.0, 1u32, "F1", false))
+    lines.push(lt_line("1.1. Background", 12.0, 1u32, "F2", true))
+    lines.push(lt_line("Body text four.", 12.0, 1u32, "F1", false))
+    lines.push(lt_line("Body text five.", 12.0, 1u32, "F1", false))
+    lines.push(lt_line("Body text six.", 12.0, 1u32, "F1", false))
+    lines.push(lt_line("2. Methods", 12.0, 1u32, "F2", true))
+    lines.push(lt_line("Body text seven.", 12.0, 1u32, "F1", false))
+    let tiers: Vec<f32> = []
+    let isolated: Vec<u64> = []
+    let excluded: Vec<u64> = []
+    let decisions = classify_heading_sequences(lines, 12.0, tiers, isolated, excluded)
+    assert decisions.len() == 2u64
+    assert decisions[0].0 == 0u64
+    assert decisions[0].1 == 1u64
+    assert decisions[1].0 == 4u64
+    assert decisions[1].1 == 2u64
+}
+
+test "layout: classify_heading_sequences skips isolated numbered heading" {
+    let lines: Vec<TextLine> = []
+    lines.push(lt_line("1. Introduction", 12.0, 1u32, "F2", true))
+    lines.push(lt_line("Body text one.", 12.0, 1u32, "F1", false))
+    lines.push(lt_line("Body text two.", 12.0, 1u32, "F1", false))
+    lines.push(lt_line("Body text three.", 12.0, 1u32, "F1", false))
+    let tiers: Vec<f32> = []
+    let isolated: Vec<u64> = []
+    let excluded: Vec<u64> = []
+    let decisions = classify_heading_sequences(lines, 12.0, tiers, isolated, excluded)
+    assert decisions.len() == 0u64
+}
