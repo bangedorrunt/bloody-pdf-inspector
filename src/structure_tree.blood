@@ -1,0 +1,1661 @@
+namespace pdf_inspector
+
+// Tagged PDF structure tree parser (port of reference/pdf-inspector/src/structure_tree.rs)
+// plus the public structure-element API from lib.rs and an MCID annotator that
+// maps content-stream marked-content blocks onto extracted TextItems.
+
+// ─── Standard structure types ────────────────────────────────────────
+
+/// Standard PDF structure element types (ISO 32000-1, Table 333–340).
+@derive(Eq, Show)
+pub enum StructRole {
+    Document
+    Part
+    Art
+    Sect
+    Div
+    BlockQuote
+    Caption
+    TOC
+    TOCI
+    Index
+    NonStruct
+    Private
+    H
+    H1
+    H2
+    H3
+    H4
+    H5
+    H6
+    P
+    L
+    LI
+    Lbl
+    LBody
+    Table
+    TR
+    TH
+    TD
+    THead
+    TBody
+    TFoot
+    Span
+    Quote
+    Note
+    Reference
+    BibEntry
+    Code
+    Link
+    Annot
+    Figure
+    Formula
+    Form
+    Ruby
+    RB
+    RT
+    RP
+    Warichu
+    WT
+    WP
+    Other { name: str }
+}
+
+/// Content roles whose text must never be promoted to a heading by the
+/// visual heuristic. Heading roles and generic container/flow roles are
+/// excluded so the heuristic can still fire there; Figure is deliberately
+/// not in this set.
+pub fn StructRole.is_non_heading_content(role: StructRole) -> bool {
+    match role {
+        .L | .LI | .Lbl | .LBody | .BlockQuote | .Quote | .Caption | .TOC | .TOCI | .Index
+        | .Note | .Reference | .BibEntry | .Code | .Formula | .Form | .Table | .TR | .TH | .TD
+        | .THead | .TBody | .TFoot => true,
+        _ => false,
+    }
+}
+
+/// The standard structure type name for this role ("H1", "P", "Table", …).
+pub fn StructRole.name(role: StructRole) -> str {
+    match role {
+        .Document => "Document",
+        .Part => "Part",
+        .Art => "Art",
+        .Sect => "Sect",
+        .Div => "Div",
+        .BlockQuote => "BlockQuote",
+        .Caption => "Caption",
+        .TOC => "TOC",
+        .TOCI => "TOCI",
+        .Index => "Index",
+        .NonStruct => "NonStruct",
+        .Private => "Private",
+        .H => "H",
+        .H1 => "H1",
+        .H2 => "H2",
+        .H3 => "H3",
+        .H4 => "H4",
+        .H5 => "H5",
+        .H6 => "H6",
+        .P => "P",
+        .L => "L",
+        .LI => "LI",
+        .Lbl => "Lbl",
+        .LBody => "LBody",
+        .Table => "Table",
+        .TR => "TR",
+        .TH => "TH",
+        .TD => "TD",
+        .THead => "THead",
+        .TBody => "TBody",
+        .TFoot => "TFoot",
+        .Span => "Span",
+        .Quote => "Quote",
+        .Note => "Note",
+        .Reference => "Reference",
+        .BibEntry => "BibEntry",
+        .Code => "Code",
+        .Link => "Link",
+        .Annot => "Annot",
+        .Figure => "Figure",
+        .Formula => "Formula",
+        .Form => "Form",
+        .Ruby => "Ruby",
+        .RB => "RB",
+        .RT => "RT",
+        .RP => "RP",
+        .Warichu => "Warichu",
+        .WT => "WT",
+        .WP => "WP",
+        .Other { name } => name.clone(),
+    }
+}
+
+pub fn StructRole.from_name(name: str) -> StructRole {
+    match name {
+        "Document" => .Document,
+        "Part" => .Part,
+        "Art" => .Art,
+        "Sect" => .Sect,
+        "Div" => .Div,
+        "BlockQuote" => .BlockQuote,
+        "Caption" => .Caption,
+        "TOC" => .TOC,
+        "TOCI" => .TOCI,
+        "Index" => .Index,
+        "NonStruct" => .NonStruct,
+        "Private" => .Private,
+        "H" => .H,
+        "H1" => .H1,
+        "H2" => .H2,
+        "H3" => .H3,
+        "H4" => .H4,
+        "H5" => .H5,
+        "H6" => .H6,
+        "P" => .P,
+        "L" => .L,
+        "LI" => .LI,
+        "Lbl" => .Lbl,
+        "LBody" => .LBody,
+        "Table" => .Table,
+        "TR" => .TR,
+        "TH" => .TH,
+        "TD" => .TD,
+        "THead" => .THead,
+        "TBody" => .TBody,
+        "TFoot" => .TFoot,
+        "Span" => .Span,
+        "Quote" => .Quote,
+        "Note" => .Note,
+        "Reference" => .Reference,
+        "BibEntry" => .BibEntry,
+        "Code" => .Code,
+        "Link" => .Link,
+        "Annot" => .Annot,
+        "Figure" => .Figure,
+        "Formula" => .Formula,
+        "Form" => .Form,
+        "Ruby" => .Ruby,
+        "RB" => .RB,
+        "RT" => .RT,
+        "RP" => .RP,
+        "Warichu" => .Warichu,
+        "WT" => .WT,
+        "WP" => .WP,
+        other => .Other { name: other.clone() },
+    }
+}
+
+/// Resolve a possibly-custom tag name through a role map (max 8 hops).
+pub fn StructRole.from_name_with_role_map(name: str, role_map: Map<str, str>) -> StructRole {
+    let current = name.clone()
+    for _ in 0..8 {
+        let role = StructRole.from_name(current)
+        if role is .Other { .. } {
+            if role_map.lookup(current) is .Some(mapped) {
+                current = mapped
+            } else {
+                return role
+            }
+        } else {
+            return role
+        }
+    }
+    .Other { name: name.clone() }
+}
+
+// ─── Marked content reference ────────────────────────────────────────
+
+/// A leaf reference linking a structure element to content-stream content.
+@derive(Copy, Eq, Show)
+pub struct MarkedContentRef {
+    pub mcid: i64
+    pub page_id: Option<(u32, u16)>
+}
+
+// ─── Structure element ───────────────────────────────────────────────
+
+/// A node in the PDF structure tree.
+pub struct StructElement {
+    pub role: StructRole
+    pub alt_text: Option<str>
+    pub actual_text: Option<str>
+    pub lang: Option<str>
+    pub content_refs: Vec<MarkedContentRef>
+    pub children: Vec<StructElement>
+}
+
+// ─── Structure tree (top level) ──────────────────────────────────────
+
+/// Parsed PDF structure tree.
+pub struct StructTree {
+    pub children: Vec<StructElement>
+}
+
+/// A flattened view of a structure element for linear traversal.
+@derive(Show)
+pub struct FlatStructElement {
+    pub role: StructRole
+    pub depth: u64
+    pub alt_text: Option<str>
+    pub content_refs: Vec<MarkedContentRef>
+    pub child_count: u64
+}
+
+/// A table cell extracted from the structure tree.
+@derive(Show)
+pub struct StructTableCell {
+    pub is_header: bool
+    pub mcids: Vec<(i64, u32)>
+}
+
+/// A table row extracted from the structure tree.
+@derive(Show)
+pub struct StructTableRow {
+    pub cells: Vec<StructTableCell>
+}
+
+/// A complete table extracted from the structure tree.
+@derive(Show)
+pub struct StructTable {
+    pub rows: Vec<StructTableRow>
+}
+
+/// One structure-tree element reference from a tagged PDF, resolved to a
+/// page and Marked Content ID.
+@derive(Eq, Show)
+pub struct StructureElement {
+    pub page: u32
+    pub mcid: i64
+    pub role: str
+}
+
+// ─── Traversal budget ────────────────────────────────────────────────
+
+pub const MAX_DEPTH: u64 = 64
+pub const MAX_STRUCT_NODES: u64 = 500_000
+pub const MAX_STRUCT_WORK: u64 = 2_000_000
+
+pub struct StructWalk {
+    pub budget: u64
+    pub work: u64
+    pub active: Vec<(u32, u16)>
+    pub truncated: bool
+    pub stalled: bool
+}
+
+pub fn StructWalk.new() -> StructWalk {
+    StructWalk {
+        budget: MAX_STRUCT_NODES,
+        work: MAX_STRUCT_WORK,
+        active: [],
+        truncated: false,
+        stalled: false,
+    }
+}
+
+pub fn StructWalk.spend_work(mut w: StructWalk) -> bool {
+    if w.work == 0 {
+        w.truncated = true
+        return false
+    }
+    w.work -= 1
+    true
+}
+
+pub fn StructWalk.note_skipped(mut w: StructWalk) {
+    w.truncated = true
+}
+
+pub fn StructWalk.charge(mut w: StructWalk) -> bool {
+    if w.budget == 0 {
+        w.truncated = true
+        return false
+    }
+    w.budget -= 1
+    true
+}
+
+pub fn StructWalk.charge_n(mut w: StructWalk, n: u64) -> bool {
+    if w.budget < n {
+        w.truncated = true
+        w.stalled = true
+        return false
+    }
+    w.budget -= n
+    true
+}
+
+pub fn StructWalk.exhausted(mut w: StructWalk) -> bool {
+    if w.budget == 0 || w.stalled {
+        w.truncated = true
+        true
+    } else {
+        false
+    }
+}
+
+priv fn walk_active_has(w: StructWalk, id: (u32, u16)) -> bool {
+    for i in 0..w.active.len() {
+        if w.active[i].0 == id.0 && w.active[i].1 == id.1 { return true }
+    }
+    false
+}
+
+priv fn walk_active_insert(mut w: StructWalk, id: (u32, u16)) -> bool {
+    if walk_active_has(w, id) { return false }
+    w.active.push(id)
+    true
+}
+
+priv fn walk_active_remove(mut w: StructWalk, id: (u32, u16)) {
+    let out: Vec<(u32, u16)> = []
+    for i in 0..w.active.len() {
+        if !(w.active[i].0 == id.0 && w.active[i].1 == id.1) { out.push(w.active[i]) }
+    }
+    w.active = out
+}
+
+// ─── PDF object helpers ──────────────────────────────────────────────
+
+priv fn dict_entries_copy(mut d: PdfDoc, dict_id: pdf.ObjId) -> Vec<(str, pdf.ObjId)> {
+    let out: Vec<(str, pdf.ObjId)> = []
+    let rid = pdf.resolve_obj(d.data, mut d.doc, dict_id) ?? dict_id
+    let obj = pdf.arena_get(d.doc.arena, rid)
+    match obj {
+        .Dict { start, len } => {
+            let ents = d.doc.arena.entries.view_of()
+            let s = start.to_u64()
+            let n = len.to_u64()
+            if s <= ents.len() && n <= ents.len() - s {
+                for i in 0..n {
+                    let e = ents[s + i]
+                    let key = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), e.key)
+                    out.push((key, e.val))
+                }
+            }
+        },
+        .Stream { dict, .. } => {
+            return dict_entries_copy(mut d, dict)
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn get_page_ref(mut d: PdfDoc, dict_id: pdf.ObjId) -> Option<(u32, u16)> {
+    let .Some(pg) = dict_get(mut d, dict_id, "Pg") else { return .None }
+    match pdf.arena_get(d.doc.arena, pg) {
+        .Ref { num, gen } => .Some((num, gen)),
+        _ => {
+            let resolved = pdf.resolve_obj(d.data, mut d.doc, pg) ?? pg
+            match pdf.arena_get(d.doc.arena, resolved) {
+                .Ref { num, gen } => .Some((num, gen)),
+                _ => .None,
+            }
+        },
+    }
+}
+
+priv fn get_text_string(mut d: PdfDoc, dict_id: pdf.ObjId, key: str) -> Option<str> {
+    let .Some(bytes) = dict_get_str_bytes(mut d, dict_id, key) else { return .None }
+    .Some(decode_text_string(bytes))
+}
+
+priv fn is_mcr_dict(mut d: PdfDoc, dict_id: pdf.ObjId) -> bool {
+    match dict_get_name(mut d, dict_id, "Type") {
+        .Some(n) => n == "MCR",
+        .None => false,
+    }
+}
+
+priv fn is_objr_dict(mut d: PdfDoc, dict_id: pdf.ObjId) -> bool {
+    match dict_get_name(mut d, dict_id, "Type") {
+        .Some(n) => n == "OBJR",
+        .None => false,
+    }
+}
+
+priv fn parse_role_map(mut d: PdfDoc, struct_root: pdf.ObjId) -> Map<str, str> {
+    let map: Map<str, str> = Map.new()
+    let .Some(rm_id) = dict_get_dict(mut d, struct_root, "RoleMap") else { return map }
+    let entries = dict_entries_copy(mut d, rm_id)
+    for i in 0..entries.len() {
+        let key = entries[i].0.clone()
+        let val_id = entries[i].1
+        if obj_name(mut d, val_id) is .Some(name) {
+            map.insert(key, name)
+        }
+    }
+    map
+}
+
+// ─── Structure tree parsing ──────────────────────────────────────────
+
+pub fn StructTree.from_doc(mut d: PdfDoc) -> Option<StructTree> {
+    let .Some((root_num, _root_gen)) = d.doc.root_ref else { return .None }
+    let catalog = try { pdf.get_obj(d.data, mut d.doc, root_num)? } catch {
+        e => { let _ = pdf.format_pdf_error(e); return .None },
+    }
+    let .Some(str_obj) = dict_get(mut d, catalog, "StructTreeRoot") else { return .None }
+    let .Some(struct_root) = dict_get_dict(mut d, catalog, "StructTreeRoot") else { return .None }
+    let role_map = parse_role_map(mut d, struct_root)
+    let walk = StructWalk.new()
+    match pdf.arena_get(d.doc.arena, str_obj) {
+        .Ref { num, gen } => { let _ = walk_active_insert(mut walk, (num, gen)) },
+        _ => {},
+    }
+    let children = parse_kids(mut d, struct_root, role_map, .None, 0, mut walk)
+    if children.len() == 0 { return .None }
+    .Some(StructTree { children })
+}
+
+priv fn parse_kids(
+    mut d: PdfDoc,
+    dict_id: pdf.ObjId,
+    role_map: Map<str, str>,
+    inherited_page: Option<(u32, u16)>,
+    depth: u64,
+    mut walk: StructWalk,
+) -> Vec<StructElement> {
+    if depth >= MAX_DEPTH { walk.note_skipped(); return [] }
+    if walk.exhausted() { return [] }
+    let .Some(k_obj) = dict_get(mut d, dict_id, "K") else { return [] }
+    let page_id: Option<(u32, u16)> = match get_page_ref(mut d, dict_id) {
+        .Some(p) => .Some(p),
+        .None => inherited_page,
+    }
+    let children: Vec<StructElement> = []
+    let k_copy = pdf.arena_get(d.doc.arena, k_obj)
+    match k_copy {
+        .Array { .. } => {
+            if obj_array_items(mut d, k_obj) is .Some(arr) {
+                for i in 0..arr.len() {
+                    if walk.exhausted() || !walk.spend_work() { break }
+                    let item = arr[i]
+                    process_kid_item(mut d, item, role_map, page_id, depth, mut children, mut walk)
+                }
+            }
+        },
+        _ => {
+            process_kid_item(mut d, k_obj, role_map, page_id, depth, mut children, mut walk)
+        },
+    }
+    children
+}
+
+priv fn process_kid_item(
+    mut d: PdfDoc,
+    item: pdf.ObjId,
+    role_map: Map<str, str>,
+    inherited_page: Option<(u32, u16)>,
+    depth: u64,
+    mut out: Vec<StructElement>,
+    mut walk: StructWalk,
+) {
+    if walk.exhausted() { return }
+    if depth >= MAX_DEPTH { walk.note_skipped(); return }
+    let ref_id: Option<(u32, u16)> = match pdf.arena_get(d.doc.arena, item) {
+        .Ref { num, gen } => .Some((num, gen)),
+        _ => .None,
+    }
+    if ref_id is .Some(id) {
+        if !walk_active_insert(mut walk, id) {
+            walk.note_skipped()
+            return
+        }
+    }
+    let resolved = pdf.resolve_obj(d.data, mut d.doc, item) ?? item
+    parse_kid(mut d, resolved, role_map, inherited_page, depth, mut out, mut walk)
+    if ref_id is .Some(id) { walk_active_remove(mut walk, id) }
+}
+
+priv fn parse_kid(
+    mut d: PdfDoc,
+    obj: pdf.ObjId,
+    role_map: Map<str, str>,
+    inherited_page: Option<(u32, u16)>,
+    depth: u64,
+    mut out: Vec<StructElement>,
+    mut walk: StructWalk,
+) {
+    let o = pdf.arena_get(d.doc.arena, obj)
+    match o {
+        .Int(mcid) => {
+            if !walk.charge_n(2) { return }
+            let refs: Vec<MarkedContentRef> = []
+            refs.push(MarkedContentRef { mcid, page_id: inherited_page })
+            out.push(StructElement {
+                role: .Span,
+                alt_text: .None,
+                actual_text: .None,
+                lang: .None,
+                content_refs: refs,
+                children: [],
+            })
+        },
+        .Dict { .. } => parse_struct_element_dict(mut d, obj, role_map, inherited_page, depth, mut out, mut walk),
+        .Stream { dict, .. } => parse_struct_element_dict(mut d, dict, role_map, inherited_page, depth, mut out, mut walk),
+        _ => {},
+    }
+}
+
+priv fn parse_struct_element_dict(
+    mut d: PdfDoc,
+    dict_id: pdf.ObjId,
+    role_map: Map<str, str>,
+    inherited_page: Option<(u32, u16)>,
+    depth: u64,
+    mut out: Vec<StructElement>,
+    mut walk: StructWalk,
+) {
+    if depth >= MAX_DEPTH { walk.note_skipped(); return }
+
+    if is_mcr_dict(mut d, dict_id) {
+        if dict_get_int(mut d, dict_id, "MCID") is .Some(mcid) {
+            if !walk.charge_n(2) { return }
+            let page_id: Option<(u32, u16)> = match get_page_ref(mut d, dict_id) {
+                .Some(p) => .Some(p),
+                .None => inherited_page,
+            }
+            let refs: Vec<MarkedContentRef> = []
+            refs.push(MarkedContentRef { mcid, page_id })
+            out.push(StructElement {
+                role: .Span,
+                alt_text: .None,
+                actual_text: .None,
+                lang: .None,
+                content_refs: refs,
+                children: [],
+            })
+        }
+        return
+    }
+
+    if is_objr_dict(mut d, dict_id) { return }
+
+    let .Some(s_obj) = dict_get(mut d, dict_id, "S") else { return }
+    let .Some(role_name) = obj_name(mut d, s_obj) else { return }
+
+    if !walk.charge() { return }
+
+    let role = StructRole.from_name_with_role_map(role_name, role_map)
+    let page_id: Option<(u32, u16)> = match get_page_ref(mut d, dict_id) {
+        .Some(p) => .Some(p),
+        .None => inherited_page,
+    }
+    let alt_text = get_text_string(mut d, dict_id, "Alt")
+    let actual_text = get_text_string(mut d, dict_id, "ActualText")
+    let lang = get_text_string(mut d, dict_id, "Lang")
+
+    let content_refs: Vec<MarkedContentRef> = []
+    let children: Vec<StructElement> = []
+
+    if dict_get(mut d, dict_id, "K") is .Some(k_obj) {
+        let k_resolved = pdf.resolve_obj(d.data, mut d.doc, k_obj) ?? k_obj
+        let k_copy = pdf.arena_get(d.doc.arena, k_resolved)
+        match k_copy {
+            .Int(mcid) => {
+                if walk.charge() {
+                    content_refs.push(MarkedContentRef { mcid, page_id })
+                }
+            },
+            .Array { .. } => {
+                if obj_array_items(mut d, k_resolved) is .Some(arr) {
+                    for i in 0..arr.len() {
+                        if walk.exhausted() || !walk.spend_work() { break }
+                        let item = arr[i]
+                        let ref_id: Option<(u32, u16)> = match pdf.arena_get(d.doc.arena, item) {
+                            .Ref { num, gen } => .Some((num, gen)),
+                            _ => .None,
+                        }
+                        let resolved = pdf.resolve_obj(d.data, mut d.doc, item) ?? item
+                        let ro = pdf.arena_get(d.doc.arena, resolved)
+                        match ro {
+                            .Int(mcid) => {
+                                if walk.charge() {
+                                    content_refs.push(MarkedContentRef { mcid, page_id })
+                                }
+                            },
+                            .Dict { .. } => {
+                                if is_mcr_dict(mut d, resolved) {
+                                    if dict_get_int(mut d, resolved, "MCID") is .Some(mcid) {
+                                        if walk.charge() {
+                                            let pg: Option<(u32, u16)> = match get_page_ref(mut d, resolved) {
+                                                .Some(p) => .Some(p),
+                                                .None => page_id,
+                                            }
+                                            content_refs.push(MarkedContentRef { mcid, page_id: pg })
+                                        }
+                                    }
+                                } else if is_objr_dict(mut d, resolved) {
+                                } else {
+                                    recurse_struct_child(mut d, ref_id, resolved, role_map, page_id, depth, mut children, mut walk)
+                                }
+                            },
+                            .Stream { dict, .. } => {
+                                recurse_struct_child(mut d, ref_id, dict, role_map, page_id, depth, mut children, mut walk)
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            },
+            .Dict { .. } => {
+                if is_mcr_dict(mut d, k_resolved) {
+                    if dict_get_int(mut d, k_resolved, "MCID") is .Some(mcid) {
+                        if walk.charge() {
+                            let pg: Option<(u32, u16)> = match get_page_ref(mut d, k_resolved) {
+                                .Some(p) => .Some(p),
+                                .None => page_id,
+                            }
+                            content_refs.push(MarkedContentRef { mcid, page_id: pg })
+                        }
+                    }
+                } else {
+                    let ref_id: Option<(u32, u16)> = match pdf.arena_get(d.doc.arena, k_obj) {
+                        .Ref { num, gen } => .Some((num, gen)),
+                        _ => .None,
+                    }
+                    recurse_struct_child(mut d, ref_id, k_resolved, role_map, page_id, depth, mut children, mut walk)
+                }
+            },
+            _ => {},
+        }
+    }
+
+    out.push(StructElement { role, alt_text, actual_text, lang, content_refs, children })
+}
+
+priv fn recurse_struct_child(
+    mut d: PdfDoc,
+    ref_id: Option<(u32, u16)>,
+    dict_id: pdf.ObjId,
+    role_map: Map<str, str>,
+    inherited_page: Option<(u32, u16)>,
+    depth: u64,
+    mut out: Vec<StructElement>,
+    mut walk: StructWalk,
+) {
+    if walk.exhausted() { return }
+    if ref_id is .Some(id) {
+        if !walk_active_insert(mut walk, id) {
+            walk.note_skipped()
+            return
+        }
+    }
+    parse_struct_element_dict(mut d, dict_id, role_map, inherited_page, depth + 1, mut out, mut walk)
+    if ref_id is .Some(id) { walk_active_remove(mut walk, id) }
+}
+
+// ─── Structure tree queries ──────────────────────────────────────────
+
+/// 1-indexed page number -> (object number, generation) for a loaded doc.
+pub fn doc_page_ids(d: PdfDoc) -> Vec<(u32, (u32, u16))> {
+    let out: Vec<(u32, (u32, u16))> = []
+    for i in 0..d.pages.len() {
+        out.push(((i + 1).to_u32(), (d.pages[i].obj_num, d.pages[i].gen)))
+    }
+    out
+}
+
+/// Build per-page MCID -> StructRole lookup.
+pub fn StructTree.mcid_to_roles(tree: StructTree, page_ids: Vec<(u32, (u32, u16))>) -> Map<u32, Map<i64, StructRole>> {
+    let flat: Vec<(u32, i64, StructRole)> = []
+    collect_mcid_roles_flat(tree.children.view_of(), page_ids, mut flat)
+    let result: Map<u32, Map<i64, StructRole>> = Map.new()
+    for i in 0..flat.len() {
+        let page = flat[i].0
+        let mcid = flat[i].1
+        let role = flat[i].2.clone()
+        let inner = result.lookup(page) ?? Map.new<i64, StructRole>()
+        inner.insert(mcid, role)
+        result.insert(page, inner)
+    }
+    result
+}
+
+priv fn collect_mcid_roles_flat(
+    elements: [StructElement],
+    page_ids: Vec<(u32, (u32, u16))>,
+    mut out: Vec<(u32, i64, StructRole)>,
+) {
+    for i in 0..elements.len() {
+        let elem = elements[i]
+        for r in 0..elem.content_refs.len() {
+            let mcref = elem.content_refs[r]
+            if mcref.page_id is .Some(pid) {
+                for p in 0..page_ids.len() {
+                    if page_ids[p].1 == pid {
+                        out.push((page_ids[p].0, mcref.mcid, elem.role.clone()))
+                        break
+                    }
+                }
+            }
+        }
+        collect_mcid_roles_flat(elem.children.view_of(), page_ids, mut out)
+    }
+}
+
+/// Count total marked-content references across the tree.
+pub fn StructTree.mcid_count(tree: StructTree) -> u64 {
+    count_mcids(tree.children.view_of())
+}
+
+priv fn count_mcids(elements: [StructElement]) -> u64 {
+    let total: u64 = 0
+    for i in 0..elements.len() {
+        total += elements[i].content_refs.len()
+        total += count_mcids(elements[i].children.view_of())
+    }
+    total
+}
+
+/// Build a flat list of structure elements with their roles and MCIDs,
+/// preserving document order.
+pub fn StructTree.flatten(tree: StructTree) -> Vec<FlatStructElement> {
+    let out: Vec<FlatStructElement> = []
+    flatten_recursive(tree.children.view_of(), mut out, 0)
+    out
+}
+
+priv fn flatten_recursive(elements: [StructElement], mut out: Vec<FlatStructElement>, depth: u64) {
+    for i in 0..elements.len() {
+        let elem = elements[i]
+        out.push(FlatStructElement {
+            role: elem.role.clone(),
+            depth,
+            alt_text: elem.alt_text.clone(),
+            content_refs: elem.content_refs.clone(),
+            child_count: elem.children.len(),
+        })
+        flatten_recursive(elem.children.view_of(), mut out, depth + 1)
+    }
+}
+
+/// Extract table structures from the tagged PDF tree.
+pub fn StructTree.extract_tables(tree: StructTree, page_ids: Vec<(u32, (u32, u16))>) -> Vec<StructTable> {
+    let tables: Vec<StructTable> = []
+    collect_tables(tree.children.view_of(), page_ids, mut tables)
+    tables
+}
+
+priv fn collect_tables(elements: [StructElement], page_ids: Vec<(u32, (u32, u16))>, mut tables: Vec<StructTable>) {
+    for i in 0..elements.len() {
+        let elem = elements[i]
+        if elem.role is .Table {
+            let rows: Vec<StructTableRow> = []
+            collect_rows(elem.children.view_of(), page_ids, mut rows)
+            let any_nonempty = false
+            for r in 0..rows.len() {
+                if rows[r].cells.len() > 0 { any_nonempty = true; break }
+            }
+            if rows.len() >= 2 && any_nonempty {
+                tables.push(StructTable { rows })
+            }
+        } else {
+            collect_tables(elem.children.view_of(), page_ids, mut tables)
+        }
+    }
+}
+
+priv fn collect_rows(elements: [StructElement], page_ids: Vec<(u32, (u32, u16))>, mut rows: Vec<StructTableRow>) {
+    for i in 0..elements.len() {
+        let elem = elements[i]
+        match elem.role {
+            .TR => {
+                let cells: Vec<StructTableCell> = []
+                for c in 0..elem.children.len() {
+                    let child = elem.children[c]
+                    if child.role is .TD || child.role is .TH {
+                        let is_header = child.role is .TH
+                        let mcids: Vec<(i64, u32)> = []
+                        collect_mcids_recursive(child, page_ids, mut mcids)
+                        cells.push(StructTableCell { is_header, mcids })
+                    }
+                }
+                rows.push(StructTableRow { cells })
+            },
+            .THead | .TBody | .TFoot => {
+                collect_rows(elem.children.view_of(), page_ids, mut rows)
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn collect_mcids_recursive(elem: StructElement, page_ids: Vec<(u32, (u32, u16))>, mut mcids: Vec<(i64, u32)>) {
+    for r in 0..elem.content_refs.len() {
+        let mcref = elem.content_refs[r]
+        if mcref.page_id is .Some(pid) {
+            for p in 0..page_ids.len() {
+                if page_ids[p].1 == pid {
+                    mcids.push((mcref.mcid, page_ids[p].0))
+                    break
+                }
+            }
+        }
+    }
+    for c in 0..elem.children.len() {
+        collect_mcids_recursive(elem.children[c], page_ids, mut mcids)
+    }
+}
+
+// ─── PDF byte pre-processing ─────────────────────────────────────────
+
+priv fn find_bytes_from(haystack: [u8], needle: [u8], start: u64) -> Option<u64> {
+    if needle.len() == 0 { return .Some(start) }
+    if haystack.len() < needle.len() { return .None }
+    let i = start
+    while i + needle.len() <= haystack.len() {
+        let ok = true
+        for j in 0..needle.len() {
+            if haystack[i + j] != needle[j] { ok = false; break }
+        }
+        if ok { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn bytes_eq_str(bytes: [u8], s: str) -> bool {
+    if bytes.len() != s.len() { return false }
+    for i in 0..bytes.len() {
+        if bytes[i] != s.byte(i) { return false }
+    }
+    true
+}
+
+/// Fix malformed structure element `/S` entries in raw PDF bytes.
+///
+/// Some PDF generators (notably fpdf2) write bare names like `/S Code`
+/// instead of `/S /Code`. This scans for `/S <bare_word>` inside struct
+/// element dictionaries and prepends `/` for known structure type names.
+pub fn fix_bare_struct_names(buf: [u8]) -> Vec<u8> {
+    if !contains_bytes(buf, b"/StructTreeRoot") { return buf.to_vec() }
+    let KNOWN_NAMES: [str; 49] = [
+        "Document", "Part", "Art", "Sect", "Div", "BlockQuote", "Caption", "TOC", "TOCI",
+        "Index", "NonStruct", "Private", "H", "H1", "H2", "H3", "H4", "H5", "H6", "P", "L",
+        "LI", "Lbl", "LBody", "Table", "TR", "TH", "TD", "THead", "TBody", "TFoot", "Span",
+        "Quote", "Note", "Reference", "BibEntry", "Code", "Link", "Annot", "Figure", "Formula",
+        "Form", "Ruby", "RB", "RT", "RP", "Warichu", "WT", "WP",
+    ]
+    let out = std.bytes.Bytes.with_capacity(buf.len() + 64)
+    let last_copied: u64 = 0
+    let pos: u64 = 0
+    let matched_any = false
+    while pos + 3 < buf.len() {
+        let .Some(idx) = find_bytes_from(buf, b"/S ", pos) else { break }
+        let after = idx + 3
+        if after < buf.len() && buf[after] == '/' {
+            pos = after
+            continue
+        }
+        let matched = false
+        for ni in 0..KNOWN_NAMES.len() {
+            let name = KNOWN_NAMES[ni]
+            let end = after + name.len()
+            if end <= buf.len() && bytes_eq_str(buf[after..end], name) {
+                let delim_ok = end >= buf.len() || buf[end] == '\n' || buf[end] == '\r'
+                    || buf[end] == ' ' || buf[end] == '/' || buf[end] == '>'
+                if delim_ok {
+                    out.push_bytes(buf[last_copied..after])
+                    out.push_byte('/')
+                    out.push_str(name)
+                    last_copied = end
+                    pos = end
+                    matched = true
+                    matched_any = true
+                    break
+                }
+            }
+        }
+        if !matched { pos = after }
+    }
+    if !matched_any { return buf.to_vec() }
+    out.push_bytes(buf[last_copied..])
+    out.into_vec()
+}
+
+/// Load a PDF from memory after applying the bare-structure-name fix.
+pub fn load_pdf_mem_with_struct_fix(buffer: [u8]) -> Result<PdfDoc, PdfError> {
+    let fixed = fix_bare_struct_names(buffer)
+    load_pdf_mem(fixed)
+}
+
+// ─── Public structure-element API ────────────────────────────────────
+
+/// Extract structure-tree element references from a tagged PDF in memory.
+pub fn extract_structure_elements_mem(buffer: [u8], pages: Option<Vec<u32>>) -> Result<Vec<StructureElement>, PdfError> {
+    validate_pdf_bytes(buffer)?
+    let doc = load_pdf_mem_with_struct_fix(buffer)?
+    let .Some(tree) = StructTree.from_doc(mut doc) else { return .Ok([]) }
+    let page_ids = doc_page_ids(doc)
+    let roles = tree.mcid_to_roles(page_ids)
+    let elements: Vec<StructureElement> = []
+    for page in roles.keys_view() {
+        if pages is .Some(filter) {
+            let wanted = false
+            for k in 0..filter.len() {
+                if filter[k] == page { wanted = true; break }
+            }
+            if !wanted { continue }
+        }
+        if roles.get_view(page) is .Some(inner) {
+            for mcid in inner.keys_view() {
+                if inner.get_view(mcid) is .Some(role) {
+                    elements.push(StructureElement { page, mcid, role: role.name() })
+                }
+            }
+        }
+    }
+    elements.sort_by { a, b =>
+        if a.page < b.page { .Less }
+        else if a.page > b.page { .Greater }
+        else if a.mcid < b.mcid { .Less }
+        else if a.mcid > b.mcid { .Greater }
+        else { .Equal }
+    }
+    .Ok(elements)
+}
+
+/// Path-based wrapper for `extract_structure_elements_mem`.
+pub fn extract_structure_elements(path: str, pages: Option<Vec<u32>>) -> Result<Vec<StructureElement>, PdfError> needs { std.sys.Fs } {
+    let res: Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(path)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(buffer) => extract_structure_elements_mem(buffer, pages),
+        .Err(_) => .Err(.Io { message: "failed to read file" }),
+    }
+}
+
+// ─── Content-stream MCID annotation ──────────────────────────────────
+//
+// The Phase 1 content-stream interpreter does not parse BDC property
+// dictionaries, so TextItem.mcid is always None. This scanner re-reads the
+// page content stream with a small tokenizer that keeps `<< ... >>` dicts,
+// tracks the MCID stack and text state, and records each text-showing run's
+// MCID, text and origin. `annotate_items_with_mcid` then matches those runs
+// onto the already-extracted TextItems by text and position.
+
+priv enum CsTok {
+    Num(f64)
+    Str(Vec<u8>)
+    Name(str)
+    Array(Vec<CsTok>)
+    Dict(Option<i64>)
+    Op(str)
+}
+
+priv struct CsRun {
+    mcid: Option<i64>
+    text: str
+    x: f32
+    y: f32
+    font_size: f32
+}
+
+priv struct CsSaved {
+    ctm: [f32; 6]
+    tm: [f32; 6]
+    tlm: [f32; 6]
+    leading: f32
+    font_name: str
+    font_size: f32
+    char_spacing: f32
+    word_spacing: f32
+    horizontal_scale: f32
+    text_rise: f32
+    render_mode: i32
+    in_text: bool
+}
+
+priv struct CsState {
+    ctm: [f32; 6]
+    tm: [f32; 6]
+    tlm: [f32; 6]
+    leading: f32
+    font_name: str
+    font_size: f32
+    char_spacing: f32
+    word_spacing: f32
+    horizontal_scale: f32
+    text_rise: f32
+    render_mode: i32
+    in_text: bool
+    mcid_stack: Vec<Option<i64>>
+}
+
+priv fn cs_state_new() -> CsState {
+    CsState {
+        ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        tm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        tlm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        leading: 0.0,
+        font_name: "",
+        font_size: 12.0,
+        char_spacing: 0.0,
+        word_spacing: 0.0,
+        horizontal_scale: 1.0,
+        text_rise: 0.0,
+        render_mode: 0,
+        in_text: false,
+        mcid_stack: [],
+    }
+}
+
+priv fn cs_skip_ws(data: [u8], pos: u64) -> u64 {
+    let p = pos
+    while p < data.len() {
+        let b = data[p]
+        if is_pdf_ws(b) {
+            p += 1
+        } else if b == '%' {
+            while p < data.len() && data[p] != '\n' && data[p] != '\r' { p += 1 }
+        } else {
+            break
+        }
+    }
+    p
+}
+
+priv fn cs_parse_literal_string(data: [u8], start: u64) -> (Vec<u8>, u64) {
+    let out: Vec<u8> = []
+    let i = start + 1
+    let depth: u64 = 1
+    while i < data.len() {
+        let b = data[i]
+        if b == '\\' {
+            i += 1
+            if i >= data.len() { break }
+            let e = data[i]
+            i += 1
+            if e == 'n' { out.push(10u8) }
+            else if e == 'r' { out.push(13u8) }
+            else if e == 't' { out.push(9u8) }
+            else if e == 'b' { out.push(8u8) }
+            else if e == 'f' { out.push(12u8) }
+            else if e == '(' { out.push(40u8) }
+            else if e == ')' { out.push(41u8) }
+            else if e == '\\' { out.push(92u8) }
+            else if e == '\r' {
+                if i < data.len() && data[i] == '\n' { i += 1 }
+            } else if e == '\n' {
+            } else if e >= '0' && e <= '7' {
+                let v: u32 = (e - '0').to_u32()
+                let k: u64 = 0
+                while k < 2 && i < data.len() && data[i] >= '0' && data[i] <= '7' {
+                    v = v * 8u32 + (data[i] - '0').to_u32()
+                    i += 1
+                    k += 1
+                }
+                out.push((v & 0xFFu32).to_u8())
+            } else {
+                out.push(e)
+            }
+        } else if b == '(' {
+            depth += 1
+            out.push(b)
+            i += 1
+        } else if b == ')' {
+            depth -= 1
+            if depth == 0 { i += 1; break }
+            out.push(b)
+            i += 1
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    (out, i)
+}
+
+priv fn cs_parse_hex_string(data: [u8], start: u64) -> (Vec<u8>, u64) {
+    let out: Vec<u8> = []
+    let i = start + 1
+    let hi: Option<u8> = .None
+    while i < data.len() {
+        let b = data[i]
+        if b == '>' { return (out, i + 1) }
+        if is_pdf_ws(b) { i += 1; continue }
+        let .Some(v) = hex_value(b) else { i += 1; continue }
+        if hi is .Some(h) {
+            out.push(h * 16u8 + v.to_u8())
+            hi = .None
+        } else {
+            hi = .Some(v.to_u8())
+        }
+        i += 1
+    }
+    if hi is .Some(h) { out.push(h * 16u8) }
+    (out, i)
+}
+
+priv fn cs_parse_name(data: [u8], start: u64) -> (str, u64) {
+    let out: str = ""
+    let i = start + 1
+    while i < data.len() {
+        let b = data[i]
+        if is_pdf_ws(b) || is_pdf_delim(b) { break }
+        if b == '#' && i + 2 < data.len() {
+            let .Some(h) = hex_value(data[i + 1]) else { out.push(std.text.from_scalar(b.to_u32())); i += 1; continue }
+            let .Some(l) = hex_value(data[i + 2]) else { out.push(std.text.from_scalar(b.to_u32())); i += 1; continue }
+            std.text.push_scalar(mut out, h * 16u32 + l)
+            i += 3
+        } else {
+            std.text.push_scalar(mut out, b.to_u32())
+            i += 1
+        }
+    }
+    (out, i)
+}
+
+priv fn cs_parse_number(data: [u8], start: u64) -> (f64, u64) {
+    let i = start
+    while i < data.len() {
+        let b = data[i]
+        if (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' { i += 1 } else { break }
+    }
+    let s = std.text.from_utf8_lossy(data[start..i])
+    let v = std.num.parse_f64(s) catch { std.Malformed { .. } => 0.0 }
+    (v, i)
+}
+
+priv fn cs_parse_dict_mcid(data: [u8], start: u64) -> (Option<i64>, u64) {
+    let i = start + 2
+    let depth: u64 = 1
+    while i < data.len() && depth > 0 {
+        let b = data[i]
+        if b == '<' && i + 1 < data.len() && data[i + 1] == '<' {
+            depth += 1
+            i += 2
+        } else if b == '>' && i + 1 < data.len() && data[i + 1] == '>' {
+            depth -= 1
+            i += 2
+        } else if b == '(' {
+            let (_, ni) = cs_parse_literal_string(data, i)
+            i = ni
+        } else if b == '<' {
+            let (_, ni) = cs_parse_hex_string(data, i)
+            i = ni
+        } else {
+            i += 1
+        }
+    }
+    let end = i
+    let body_end = if end >= 2 { end - 2 } else { start + 2 }
+    let mcid = cs_find_mcid(data, start + 2, body_end)
+    (mcid, end)
+}
+
+priv fn cs_find_mcid(data: [u8], from: u64, to: u64) -> Option<i64> {
+    let i = from
+    while i + 5 <= to {
+        if data[i] == '/' && data[i + 1] == 'M' && data[i + 2] == 'C' && data[i + 3] == 'I' && data[i + 4] == 'D' {
+            let p = i + 5
+            while p < to && is_pdf_ws(data[p]) { p += 1 }
+            let neg = false
+            if p < to && data[p] == '-' { neg = true; p += 1 }
+            let start = p
+            let acc: i64 = 0
+            while p < to && data[p] >= '0' && data[p] <= '9' {
+                acc = acc * 10i64 + (data[p] - '0').to_i64()
+                p += 1
+            }
+            if p > start {
+                if neg { return .Some(-acc) }
+                return .Some(acc)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn cs_skip_inline_image(data: [u8], start: u64) -> u64 {
+    let i = start
+    while i + 2 <= data.len() {
+        if data[i] == 'I' && data[i + 1] == 'D' && (i == 0 || is_pdf_ws(data[i - 1])) {
+            i += 2
+            break
+        }
+        i += 1
+    }
+    while i + 2 <= data.len() {
+        if data[i] == 'E' && data[i + 1] == 'I' && is_pdf_ws(data[i - 1])
+            && (i + 2 >= data.len() || is_pdf_ws(data[i + 2]) || is_pdf_delim(data[i + 2]))
+        {
+            return i + 2
+        }
+        i += 1
+    }
+    data.len()
+}
+
+priv fn cs_parse_operand(data: [u8], pos: u64) -> Option<(CsTok, u64)> {
+    let p = cs_skip_ws(data, pos)
+    if p >= data.len() { return .None }
+    let b = data[p]
+    if b == '(' {
+        let (bytes, ni) = cs_parse_literal_string(data, p)
+        return .Some((.Str(bytes), ni))
+    }
+    if b == '<' {
+        if p + 1 < data.len() && data[p + 1] == '<' {
+            let (mcid, ni) = cs_parse_dict_mcid(data, p)
+            return .Some((.Dict(mcid), ni))
+        }
+        let (bytes, ni) = cs_parse_hex_string(data, p)
+        return .Some((.Str(bytes), ni))
+    }
+    if b == '/' {
+        let (name, ni) = cs_parse_name(data, p)
+        return .Some((.Name(name), ni))
+    }
+    if b == '[' {
+        let items: Vec<CsTok> = []
+        let i = p + 1
+        while i < data.len() {
+            let q = cs_skip_ws(data, i)
+            if q >= data.len() { break }
+            if data[q] == ']' { return .Some((.Array(items), q + 1)) }
+            let .Some((op, ni)) = cs_parse_operand(data, q) else { i = q + 1; continue }
+            items.push(op)
+            i = ni
+        }
+        return .Some((.Array(items), i))
+    }
+    if (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' {
+        let (v, ni) = cs_parse_number(data, p)
+        return .Some((.Num(v), ni))
+    }
+    .None
+}
+
+priv fn cs_scan(data: [u8]) -> Vec<CsTok> {
+    let toks: Vec<CsTok> = []
+    let i: u64 = 0
+    while i < data.len() {
+        let p = cs_skip_ws(data, i)
+        if p >= data.len() { break }
+        let b = data[p]
+        if b == ']' || b == '>' || b == ')' || b == '}' {
+            i = p + 1
+            continue
+        }
+        if b == '(' || b == '<' || b == '/' || b == '[' || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' {
+            let .Some((op, ni)) = cs_parse_operand(data, p) else { i = p + 1; continue }
+            toks.push(op)
+            i = ni
+            continue
+        }
+        let start = p
+        let q = p
+        while q < data.len() && !is_pdf_ws(data[q]) && !is_pdf_delim(data[q]) { q += 1 }
+        let kw = std.text.from_utf8_lossy(data[start..q])
+        i = q
+        if kw.len() == 0 { i = p + 1; continue }
+        if kw == "BI" {
+            i = cs_skip_inline_image(data, i)
+            continue
+        }
+        if kw == "true" || kw == "false" || kw == "null" { continue }
+        toks.push(.Op(kw))
+    }
+    toks
+}
+
+priv fn cs_operand_num(tok: CsTok) -> Option<f32> {
+    match tok {
+        .Num(v) => .Some(v.to_f32()),
+        _ => .None,
+    }
+}
+
+priv fn cs_operand_name(tok: CsTok) -> Option<str> {
+    match tok {
+        .Name(n) => .Some(n.clone()),
+        _ => .None,
+    }
+}
+
+priv fn cs_operand_bytes(tok: CsTok) -> Option<Vec<u8>> {
+    match tok {
+        .Str(b) => .Some(b.clone()),
+        _ => .None,
+    }
+}
+
+priv fn cs_current_mcid(st: CsState) -> Option<i64> {
+    let i = st.mcid_stack.len()
+    while i > 0 {
+        i -= 1
+        if st.mcid_stack[i] is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+priv fn cs_show_string(mut st: CsState, fonts: Vec<FontInfo>, raw: Vec<u8>, mut runs: Vec<CsRun>) {
+    let font = find_font(fonts, st.font_name) ?? FontInfo.default()
+    let (text, _stats) = decode_operand_bytes(font, raw)
+    let width_ts = string_width_ts(font, raw, st.font_size, st.char_spacing, st.word_spacing)
+    let combined = multiply_matrices(rise_adjusted(st.tm, st.text_rise), st.ctm)
+    let rendered_size = effective_font_size(st.font_size, combined)
+    let mcid = cs_current_mcid(st)
+    if st.render_mode != 3 && text.trim().len() > 0 {
+        runs.push(CsRun { mcid, text: expand_ligatures(text), x: combined[4], y: combined[5], font_size: rendered_size })
+    }
+    let cursor = width_ts * st.horizontal_scale
+    st.tm[4] += cursor * st.tm[0]
+    st.tm[5] += cursor * st.tm[1]
+}
+
+priv fn cs_show_array(mut st: CsState, fonts: Vec<FontInfo>, arr: Vec<CsTok>, mut runs: Vec<CsRun>) {
+    let font = find_font(fonts, st.font_name) ?? FontInfo.default()
+    let space_threshold = std.f32.max(font.space_width.to_f32() * font.units_scale * 1000.0 * 0.4, 80.0)
+    let word_gap = space_threshold
+    let invisible = st.render_mode == 3
+    let sub_start_tm = st.tm
+    let sub_text: str = ""
+    let sub_width_ts: f32 = 0.0
+    for i in 0..arr.len() {
+        match arr[i] {
+            .Num(n) => {
+                let nf = n.to_f32()
+                let disp = -nf / 1000.0 * st.font_size
+                let cursor = disp * st.horizontal_scale
+                if disp > 0.0 && (-nf) > word_gap && sub_text.len() > 0 && !sub_text.ends_with(" ") {
+                    sub_text.push(" ")
+                }
+                st.tm[4] += cursor * st.tm[0]
+                st.tm[5] += cursor * st.tm[1]
+                sub_width_ts += disp
+            },
+            .Str(raw) => {
+                let (text, _stats) = decode_operand_bytes(font, raw)
+                let w = string_width_ts(font, raw, st.font_size, st.char_spacing, st.word_spacing)
+                sub_text.push(text)
+                let cursor = w * st.horizontal_scale
+                st.tm[4] += cursor * st.tm[0]
+                st.tm[5] += cursor * st.tm[1]
+                sub_width_ts += w
+            },
+            _ => {},
+        }
+    }
+    if !invisible && sub_text.trim().len() > 0 {
+        let combined = multiply_matrices(rise_adjusted(sub_start_tm, st.text_rise), st.ctm)
+        let rendered_size = effective_font_size(st.font_size, combined)
+        let mcid = cs_current_mcid(st)
+        runs.push(CsRun { mcid, text: expand_ligatures(sub_text), x: combined[4], y: combined[5], font_size: rendered_size })
+    }
+}
+
+priv fn cs_next_line(mut st: CsState) {
+    let tl = if st.leading != 0.0 { st.leading } else { st.font_size * 1.2 }
+    st.tlm[4] += (-tl) * st.tlm[2]
+    st.tlm[5] += (-tl) * st.tlm[3]
+    st.tm = st.tlm
+}
+
+priv fn cs_interpret_runs(mut d: PdfDoc, page: pdf.PageInfo, _page_num: u32) -> Vec<CsRun> {
+    let fonts = build_page_fonts(mut d, page)
+    let content = page_content_bytes(mut d, page)
+    let toks = cs_scan(content)
+    let st = cs_state_new()
+    let operands: Vec<CsTok> = []
+    let runs: Vec<CsRun> = []
+    let stack: Vec<CsSaved> = []
+    for tok in move toks {
+        match tok {
+            .Op(name) => {
+                match name {
+                    "q" => {
+                        stack.push(CsSaved {
+                            ctm: st.ctm, tm: st.tm, tlm: st.tlm, leading: st.leading,
+                            font_name: st.font_name.clone(), font_size: st.font_size,
+                            char_spacing: st.char_spacing, word_spacing: st.word_spacing,
+                            horizontal_scale: st.horizontal_scale, text_rise: st.text_rise,
+                            render_mode: st.render_mode, in_text: st.in_text,
+                        })
+                    },
+                    "Q" => {
+                        if stack.len() > 0 {
+                            let s = stack.pop() ?? CsSaved {
+                                ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                                tm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                                tlm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                                leading: 0.0, font_name: "", font_size: 12.0,
+                                char_spacing: 0.0, word_spacing: 0.0, horizontal_scale: 1.0,
+                                text_rise: 0.0, render_mode: 0, in_text: false,
+                            }
+                            st.ctm = s.ctm
+                            st.tm = s.tm
+                            st.tlm = s.tlm
+                            st.leading = s.leading
+                            st.font_name = s.font_name
+                            st.font_size = s.font_size
+                            st.char_spacing = s.char_spacing
+                            st.word_spacing = s.word_spacing
+                            st.horizontal_scale = s.horizontal_scale
+                            st.text_rise = s.text_rise
+                            st.render_mode = s.render_mode
+                            st.in_text = s.in_text
+                        }
+                    },
+                    "cm" => {
+                        if operands.len() >= 6 {
+                            let m: [f32; 6] = [
+                                cs_operand_num(operands[0]) ?? 1.0,
+                                cs_operand_num(operands[1]) ?? 0.0,
+                                cs_operand_num(operands[2]) ?? 0.0,
+                                cs_operand_num(operands[3]) ?? 1.0,
+                                cs_operand_num(operands[4]) ?? 0.0,
+                                cs_operand_num(operands[5]) ?? 0.0,
+                            ]
+                            st.ctm = multiply_matrices(m, st.ctm)
+                        }
+                    },
+                    "BT" => {
+                        st.in_text = true
+                        st.tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+                        st.tlm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+                        st.render_mode = 0
+                    },
+                    "ET" => { st.in_text = false },
+                    "Tf" => {
+                        if operands.len() >= 2 {
+                            if cs_operand_name(operands[0]) is .Some(n) { st.font_name = n }
+                            if cs_operand_num(operands[1]) is .Some(sz) { st.font_size = sz }
+                        }
+                    },
+                    "TL" => {
+                        if operands.len() >= 1 {
+                            if cs_operand_num(operands[0]) is .Some(v) { st.leading = v }
+                        }
+                    },
+                    "Tr" => {
+                        if operands.len() >= 1 {
+                            if cs_operand_num(operands[0]) is .Some(v) { st.render_mode = v.to_i32() }
+                        }
+                    },
+                    "Tc" => {
+                        if operands.len() >= 1 {
+                            if cs_operand_num(operands[0]) is .Some(v) { st.char_spacing = v }
+                        }
+                    },
+                    "Tw" => {
+                        if operands.len() >= 1 {
+                            if cs_operand_num(operands[0]) is .Some(v) { st.word_spacing = v }
+                        }
+                    },
+                    "Tz" => {
+                        if operands.len() >= 1 {
+                            if cs_operand_num(operands[0]) is .Some(v) {
+                                if std.f32.is_finite(v) { st.horizontal_scale = v / 100.0 }
+                            }
+                        }
+                    },
+                    "Ts" => {
+                        if operands.len() >= 1 {
+                            if cs_operand_num(operands[0]) is .Some(v) { st.text_rise = v }
+                        }
+                    },
+                    "Td" | "TD" => {
+                        if operands.len() >= 2 {
+                            let tx = cs_operand_num(operands[0]) ?? 0.0
+                            let ty = cs_operand_num(operands[1]) ?? 0.0
+                            st.tlm[4] += tx * st.tlm[0] + ty * st.tlm[2]
+                            st.tlm[5] += tx * st.tlm[1] + ty * st.tlm[3]
+                            st.tm = st.tlm
+                            if name == "TD" { st.leading = -ty }
+                        }
+                    },
+                    "Tm" => {
+                        if operands.len() >= 6 {
+                            let m: [f32; 6] = [
+                                cs_operand_num(operands[0]) ?? 1.0,
+                                cs_operand_num(operands[1]) ?? 0.0,
+                                cs_operand_num(operands[2]) ?? 0.0,
+                                cs_operand_num(operands[3]) ?? 1.0,
+                                cs_operand_num(operands[4]) ?? 0.0,
+                                cs_operand_num(operands[5]) ?? 0.0,
+                            ]
+                            st.tm = m
+                            st.tlm = m
+                        }
+                    },
+                    "T*" => cs_next_line(mut st),
+                    "Tj" => {
+                        if st.in_text && operands.len() >= 1 {
+                            if cs_operand_bytes(operands[0]) is .Some(raw) {
+                                cs_show_string(mut st, fonts, raw, mut runs)
+                            }
+                        }
+                    },
+                    "TJ" => {
+                        if st.in_text && operands.len() >= 1 {
+                            match operands[0].clone() {
+                                .Array(arr) => cs_show_array(mut st, fonts, arr, mut runs),
+                                _ => {},
+                            }
+                        }
+                    },
+                    "'" => {
+                        if st.in_text {
+                            cs_next_line(mut st)
+                            if operands.len() >= 1 {
+                                if cs_operand_bytes(operands[0]) is .Some(raw) {
+                                    cs_show_string(mut st, fonts, raw, mut runs)
+                                }
+                            }
+                        }
+                    },
+                    "\"" => {
+                        if st.in_text {
+                            if operands.len() >= 3 {
+                                if cs_operand_num(operands[0]) is .Some(v) { st.word_spacing = v }
+                                if cs_operand_num(operands[1]) is .Some(v) { st.char_spacing = v }
+                            }
+                            cs_next_line(mut st)
+                            if operands.len() >= 3 {
+                                if cs_operand_bytes(operands[2]) is .Some(raw) {
+                                    cs_show_string(mut st, fonts, raw, mut runs)
+                                }
+                            }
+                        }
+                    },
+                    "BDC" => {
+                        if operands.len() >= 2 {
+                            match operands[1].clone() {
+                                .Dict(mcid_opt) => st.mcid_stack.push(mcid_opt),
+                                _ => st.mcid_stack.push(.None),
+                            }
+                        } else {
+                            st.mcid_stack.push(.None)
+                        }
+                    },
+                    "BMC" => { st.mcid_stack.push(.None) },
+                    "EMC" => {
+                        if st.mcid_stack.len() > 0 { let _ = st.mcid_stack.pop() ?? .None }
+                    },
+                    _ => {},
+                }
+                operands.clear()
+            },
+            other => operands.push(other),
+        }
+    }
+    runs
+}
+
+/// Assign MCIDs to extracted items by matching them against the page's
+/// content-stream marked-content text runs. Items that already carry an MCID
+/// are left untouched.
+pub fn annotate_items_with_mcid(mut d: PdfDoc, move items: Vec<TextItem>) -> Vec<TextItem> {
+    let pages: Vec<u32> = []
+    for i in 0..items.len() {
+        let p = items[i].page
+        let seen = false
+        for k in 0..pages.len() {
+            if pages[k] == p { seen = true; break }
+        }
+        if !seen { pages.push(p) }
+    }
+    pages.sort()
+    for pi in 0..pages.len() {
+        let p = pages[pi]
+        if p == 0u32 || p.to_u64() > d.pages.len() { continue }
+        let page = d.pages[(p - 1u32).to_u64()]
+        let runs = cs_interpret_runs(mut d, page, p)
+        if runs.len() == 0 { continue }
+        for i in 0..items.len() {
+            if items[i].page != p { continue }
+            if items[i].mcid is .Some(_) { continue }
+            let item_text = items[i].text.trim()
+            if item_text.len() == 0 { continue }
+            let best_idx: Option<u64> = .None
+            let best_score: f32 = 1.0e30
+            for r in 0..runs.len() {
+                let run = runs[r]
+                if run.mcid is .None { continue }
+                let run_text = run.text.trim()
+                if run_text.len() == 0 { continue }
+                let exact = item_text == run_text
+                let contains = !exact && (item_text.contains(run_text) || run_text.contains(item_text))
+                if !exact && !contains { continue }
+                let dx = std.f32.abs(items[i].x - run.x)
+                let dy = std.f32.abs(items[i].y - run.y)
+                let ok = false
+                if exact && dx <= 3.0 && dy <= 3.0 {
+                    ok = true
+                } else if contains {
+                    let item_right = items[i].x + items[i].width + 2.0
+                    let item_top = items[i].y + items[i].height + 2.0
+                    if run.x >= items[i].x - 2.0 && run.x <= item_right
+                        && run.y >= items[i].y - 2.0 && run.y <= item_top
+                    {
+                        ok = true
+                    }
+                }
+                if ok {
+                    let score = dx + dy
+                    if best_idx is .None || score < best_score {
+                        best_idx = .Some(r)
+                        best_score = score
+                    }
+                }
+            }
+            if best_idx is .Some(r) {
+                items[i].mcid = runs[r].mcid
+            }
+        }
+    }
+    items
+}
+
+/// Extract all pages' items and annotate them with content-stream MCIDs.
+pub fn extract_document_with_mcid(mut d: PdfDoc, page_filter: Option<Vec<u32>>) -> DocExtraction {
+    let ex = extract_document(mut d, page_filter)
+    let items = ex.items
+    let annotated = annotate_items_with_mcid(mut d, move items)
+    DocExtraction { items: annotated, rects: ex.rects, lines: ex.lines, cmap_stats: ex.cmap_stats }
+}

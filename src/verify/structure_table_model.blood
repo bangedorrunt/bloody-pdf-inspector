@@ -1,0 +1,441 @@
+namespace pdf_inspector.verify.structure_table_model
+
+/// Abstract SLANet structure-token parser + markdown renderer: parse a small
+/// table structure into cells, then render it to a pipe table and check the
+/// grid shape and header separator.
+@derive(Eq, Ord, Hash, Copy)
+pub struct StructTableState {
+    pub phase: u8
+    pub rows: u8
+    pub cols: u8
+    pub header_rows: u8
+    pub rowspan: bool
+    pub cells: u8
+    pub header_cells: u8
+    pub second_row_first_col: u8
+    pub grid_rows: u8
+    pub grid_cols: u8
+    pub separator_after_row: u8
+    pub markdown_lines: u8
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum StructTableAct {
+    Parse { rows: u8, cols: u8, header_rows: u8, rowspan: bool }
+    Render
+}
+
+/// `bug` 0 honest; 1 ignore rowspan occupancy; 2 ignore thead/th headers;
+/// 3 markdown drops a column; 4 separator always after row 0;
+/// 5 markdown drops a row.
+@derive(Copy)
+pub struct StructTableModel {
+    pub bug: u8,
+}
+
+priv fn initial_state() -> StructTableState {
+    StructTableState {
+        phase: 0u8, rows: 0u8, cols: 0u8, header_rows: 0u8, rowspan: false,
+        cells: 0u8, header_cells: 0u8, second_row_first_col: 0u8,
+        grid_rows: 0u8, grid_cols: 0u8, separator_after_row: 0u8, markdown_lines: 0u8,
+    }
+}
+
+priv fn action_name(a: StructTableAct) -> str {
+    match a {
+        StructTableAct.Parse { rows, cols, header_rows, rowspan } =>
+            "parse ${rows} ${cols} ${header_rows} ${rowspan}",
+        StructTableAct.Render => "render",
+    }
+}
+
+impl verify.Named<StructTableAct> for StructTableModel {
+    fn action_name(_m: Self, a: StructTableAct) -> str { action_name(a) }
+}
+
+priv fn expected_cells(rows: u8, cols: u8, rowspan: bool) -> u8 {
+    if rowspan { rows * cols - 1u8 } else { rows * cols }
+}
+
+priv fn expected_header_cells(cols: u8, header_rows: u8, rowspan: bool) -> u8 {
+    if header_rows == 0u8 { return 0u8 }
+    if rowspan && header_rows >= 2u8 {
+        return cols + (cols - 1u8) + (header_rows - 2u8) * cols
+    }
+    header_rows * cols
+}
+
+priv fn expected_second_row_first_col(rows: u8, rowspan: bool) -> u8 {
+    if rows >= 2u8 && rowspan { 1u8 } else { 0u8 }
+}
+
+priv fn expected_separator(header_rows: u8) -> u8 {
+    if header_rows > 0u8 { header_rows - 1u8 } else { 0u8 }
+}
+
+priv fn model_step(m: StructTableModel, s: StructTableState, a: StructTableAct) -> Option<StructTableState> {
+    match a {
+        StructTableAct.Parse { rows, cols, header_rows, rowspan } => {
+            if s.phase != 0u8 || rows < 1u8 || rows > 3u8 || cols < 1u8 || cols > 3u8 { return .None }
+            if header_rows > rows { return .None }
+            if rowspan && (rows < 2u8 || cols < 2u8) { return .None }
+            let cells = expected_cells(rows, cols, rowspan)
+            let header_cells = if m.bug == 2u8 { 0u8 } else { expected_header_cells(cols, header_rows, rowspan) }
+            let second_row_first_col = if m.bug == 1u8 { 0u8 } else { expected_second_row_first_col(rows, rowspan) }
+            .Some(StructTableState {
+                phase: 1u8, rows, cols, header_rows, rowspan,
+                cells, header_cells, second_row_first_col,
+                grid_rows: 0u8, grid_cols: 0u8, separator_after_row: 0u8, markdown_lines: 0u8,
+            })
+        },
+        StructTableAct.Render => {
+            if s.phase != 1u8 { return .None }
+            let grid_rows = if m.bug == 5u8 { s.rows - 1u8 } else { s.rows }
+            let grid_cols = if m.bug == 3u8 { s.cols - 1u8 } else { s.cols }
+            let separator_after_row = if m.bug == 4u8 { 0u8 } else { expected_separator(s.header_rows) }
+            .Some(StructTableState {
+                phase: 2u8, grid_rows, grid_cols, separator_after_row,
+                markdown_lines: grid_rows + 1u8, ..s
+            })
+        },
+    }
+}
+
+priv fn model_check(s: StructTableState, mut broken: Vec<verify.FailureId>) {
+    if s.phase > 2u8 {
+        broken.push(verify.FailureId.invariant("phase-range", verify.FailureKind.Custom("bad-phase")))
+    }
+    if s.phase == 0u8 {
+        if s.rows != 0u8 || s.cols != 0u8 || s.header_rows != 0u8 || s.rowspan
+            || s.cells != 0u8 || s.header_cells != 0u8 || s.second_row_first_col != 0u8
+            || s.grid_rows != 0u8 || s.grid_cols != 0u8 || s.separator_after_row != 0u8 || s.markdown_lines != 0u8
+        {
+            broken.push(verify.FailureId.invariant("idle-clean", verify.FailureKind.Custom("idle-dirty")))
+        }
+        return
+    }
+    if s.rows < 1u8 || s.rows > 3u8 || s.cols < 1u8 || s.cols > 3u8 || s.header_rows > s.rows {
+        broken.push(verify.FailureId.invariant("input-range", verify.FailureKind.Custom("bad-input")))
+    }
+    if s.rowspan && (s.rows < 2u8 || s.cols < 2u8) {
+        broken.push(verify.FailureId.invariant("input-range", verify.FailureKind.Custom("bad-input")))
+    }
+    let want_cells = expected_cells(s.rows, s.cols, s.rowspan)
+    if s.cells != want_cells {
+        broken.push(verify.FailureId.invariant("parse-cells", verify.FailureKind.Custom("bad-cells")))
+    }
+    let want_header_cells = expected_header_cells(s.cols, s.header_rows, s.rowspan)
+    if s.header_cells != want_header_cells {
+        broken.push(verify.FailureId.invariant("header-count", verify.FailureKind.Custom("bad-header")))
+    }
+    let want_shift = expected_second_row_first_col(s.rows, s.rowspan)
+    if s.second_row_first_col != want_shift {
+        broken.push(verify.FailureId.invariant("rowspan-shift", verify.FailureKind.Custom("bad-rowspan")))
+    }
+    if s.phase == 1u8 {
+        if s.grid_rows != 0u8 || s.grid_cols != 0u8 || s.separator_after_row != 0u8 || s.markdown_lines != 0u8 {
+            broken.push(verify.FailureId.invariant("parsed-clean", verify.FailureKind.Custom("parsed-dirty")))
+        }
+        return
+    }
+    if s.grid_rows != s.rows || s.grid_cols != s.cols {
+        broken.push(verify.FailureId.invariant("grid-shape", verify.FailureKind.Custom("bad-grid")))
+    }
+    if s.separator_after_row != expected_separator(s.header_rows) {
+        broken.push(verify.FailureId.invariant("separator-row", verify.FailureKind.Custom("bad-separator")))
+    }
+    if s.markdown_lines != s.grid_rows + 1u8 {
+        broken.push(verify.FailureId.invariant("markdown-lines", verify.FailureKind.Custom("bad-lines")))
+    }
+}
+
+impl verify.Model<StructTableState, StructTableAct> for StructTableModel {
+    fn init(_m: Self, mut out: Vec<StructTableState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(_m: Self, s: StructTableState, mut out: Vec<StructTableAct>) {
+        if s.phase == 0u8 {
+            for rows in 1..=3u8 {
+                for cols in 1..=3u8 {
+                    for header_rows in 0..=rows {
+                        for rowspan in [false, true] {
+                            if rowspan && (rows < 2u8 || cols < 2u8) { continue }
+                            out.push(StructTableAct.Parse { rows, cols, header_rows, rowspan })
+                        }
+                    }
+                }
+            }
+        } else if s.phase == 1u8 {
+            out.push(StructTableAct.Render)
+        }
+    }
+
+    fn step(m: Self, s: StructTableState, a: StructTableAct) -> Option<StructTableState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: StructTableState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conformance SUT over real parse_structure / cells_to_markdown
+// ---------------------------------------------------------------------------
+
+pub struct StructTableSut {
+    pub phase: u8
+    pub rows: u8
+    pub cols: u8
+    pub header_rows: u8
+    pub rowspan: bool
+    pub cells: u8
+    pub header_cells: u8
+    pub second_row_first_col: u8
+    pub grid_rows: u8
+    pub grid_cols: u8
+    pub separator_after_row: u8
+    pub markdown_lines: u8
+    pub structured: Vec<pdf_inspector.StructuredCell>,
+    pub markdown: str,
+}
+
+priv fn new_sut() -> StructTableSut {
+    StructTableSut {
+        phase: 0u8, rows: 0u8, cols: 0u8, header_rows: 0u8, rowspan: false,
+        cells: 0u8, header_cells: 0u8, second_row_first_col: 0u8,
+        grid_rows: 0u8, grid_cols: 0u8, separator_after_row: 0u8, markdown_lines: 0u8,
+        structured: [], markdown: "",
+    }
+}
+
+priv fn build_tokens(rows: u8, cols: u8, header_rows: u8, rowspan: bool) -> Vec<str> {
+    let tokens: Vec<str> = []
+    tokens.push("<table>")
+    if header_rows > 0u8 { tokens.push("<thead>") } else { tokens.push("<tbody>") }
+    for r in 0..rows {
+        tokens.push("<tr>")
+        let c_start: u8 = if rowspan && r == 1u8 { 1u8 } else { 0u8 }
+        for c in c_start..cols {
+            if r == 0u8 && c == 0u8 && rowspan {
+                tokens.push("<td")
+                tokens.push(" rowspan=\"2\"")
+                tokens.push(">")
+                tokens.push("</td>")
+            } else if r < header_rows {
+                tokens.push("<th></th>")
+            } else {
+                tokens.push("<td></td>")
+            }
+        }
+        tokens.push("</tr>")
+        if header_rows > 0u8 && r + 1u8 == header_rows {
+            tokens.push("</thead>")
+            tokens.push("<tbody>")
+        }
+    }
+    tokens.push("</tbody>")
+    tokens.push("</table>")
+    tokens
+}
+
+priv fn parse_markdown_shape(md: str) -> (u8, u8, u8, u8) {
+    let data_rows: u8 = 0u8
+    let cols: u8 = 0u8
+    let separator_after: u8 = 0u8
+    let total_lines: u8 = 0u8
+    let saw_first = false
+    let lines = md.split("\n")
+    for line in lines {
+        let t = line.trim()
+        if t.len() == 0u64 { continue }
+        if !t.starts_with("|") { continue }
+        total_lines += 1u8
+        if t.contains("---") {
+            separator_after = if data_rows > 0u8 { data_rows - 1u8 } else { 0u8 }
+        } else {
+            if !saw_first {
+                let pipes: u64 = 0u64
+                for c in t.chars() { if c == 124u32 { pipes += 1u64 } }
+                cols = if pipes > 0u64 { (pipes - 1u64).to_u8() } else { 0u8 }
+                saw_first = true
+            }
+            data_rows += 1u8
+        }
+    }
+    (data_rows, cols, separator_after, total_lines)
+}
+
+impl verify.Sut<StructTableState, StructTableAct> for StructTableSut {
+    fn reset(mut sut: Self) {
+        sut.phase = 0u8
+        sut.rows = 0u8
+        sut.cols = 0u8
+        sut.header_rows = 0u8
+        sut.rowspan = false
+        sut.cells = 0u8
+        sut.header_cells = 0u8
+        sut.second_row_first_col = 0u8
+        sut.grid_rows = 0u8
+        sut.grid_cols = 0u8
+        sut.separator_after_row = 0u8
+        sut.markdown_lines = 0u8
+        sut.structured = []
+        sut.markdown = ""
+    }
+
+    fn apply(mut sut: Self, a: StructTableAct) fails { verify.Refused } {
+        match a {
+            StructTableAct.Parse { rows, cols, header_rows, rowspan } => {
+                if sut.phase != 0u8 || rows < 1u8 || rows > 3u8 || cols < 1u8 || cols > 3u8 { fail verify.Refused {} }
+                if header_rows > rows { fail verify.Refused {} }
+                if rowspan && (rows < 2u8 || cols < 2u8) { fail verify.Refused {} }
+                let tokens = build_tokens(rows, cols, header_rows, rowspan)
+                let slots = pdf_inspector.parse_structure(tokens)
+                let cells: Vec<pdf_inspector.StructuredCell> = []
+                let header_cells: u8 = 0u8
+                let second_row_first_col: u8 = 0u8
+                let saw_row1 = false
+                for i in 0..slots.len() {
+                    let slot = slots[i]
+                    if slot.is_header { header_cells += 1u8 }
+                    if slot.row == 1u64 && !saw_row1 {
+                        second_row_first_col = slot.col.to_u8()
+                        saw_row1 = true
+                    }
+                    cells.push(pdf_inspector.StructuredCell {
+                        row: slot.row, col: slot.col, rowspan: slot.rowspan, colspan: slot.colspan,
+                        is_header: slot.is_header, text: "x", page_pt_bbox: [0.0f32, 0.0, 0.0, 0.0],
+                    })
+                }
+                sut.rows = rows
+                sut.cols = cols
+                sut.header_rows = header_rows
+                sut.rowspan = rowspan
+                sut.cells = slots.len().to_u8()
+                sut.header_cells = header_cells
+                sut.second_row_first_col = second_row_first_col
+                sut.structured = cells
+                sut.phase = 1u8
+            },
+            StructTableAct.Render => {
+                if sut.phase != 1u8 { fail verify.Refused {} }
+                let md = pdf_inspector.cells_to_markdown(sut.structured.view_of())
+                let (gr, gc, sep, lines) = parse_markdown_shape(md)
+                sut.grid_rows = gr
+                sut.grid_cols = gc
+                sut.separator_after_row = sep
+                sut.markdown_lines = lines
+                sut.markdown = md
+                sut.phase = 2u8
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> StructTableState {
+        StructTableState {
+            phase: sut.phase, rows: sut.rows, cols: sut.cols, header_rows: sut.header_rows,
+            rowspan: sut.rowspan, cells: sut.cells, header_cells: sut.header_cells,
+            second_row_first_col: sut.second_row_first_col, grid_rows: sut.grid_rows,
+            grid_cols: sut.grid_cols, separator_after_row: sut.separator_after_row,
+            markdown_lines: sut.markdown_lines,
+        }
+    }
+}
+
+/// Deliberately broken SUT over the real structure parser/renderer.
+pub struct BrokenStructTableSut {
+    pub phase: u8
+    pub rows: u8
+    pub cols: u8
+    pub header_rows: u8
+    pub rowspan: bool
+    pub cells: u8
+    pub header_cells: u8
+    pub second_row_first_col: u8
+    pub grid_rows: u8
+    pub grid_cols: u8
+    pub separator_after_row: u8,
+    pub markdown_lines: u8,
+    pub structured: Vec<pdf_inspector.StructuredCell>,
+    pub markdown: str,
+    pub bug: u8,
+}
+
+impl verify.Sut<StructTableState, StructTableAct> for BrokenStructTableSut {
+    fn reset(mut sut: Self) {
+        sut.phase = 0u8
+        sut.rows = 0u8
+        sut.cols = 0u8
+        sut.header_rows = 0u8
+        sut.rowspan = false
+        sut.cells = 0u8
+        sut.header_cells = 0u8
+        sut.second_row_first_col = 0u8
+        sut.grid_rows = 0u8
+        sut.grid_cols = 0u8
+        sut.separator_after_row = 0u8
+        sut.markdown_lines = 0u8
+        sut.structured = []
+        sut.markdown = ""
+    }
+
+    fn apply(mut sut: Self, a: StructTableAct) fails { verify.Refused } {
+        match a {
+            StructTableAct.Parse { rows, cols, header_rows, rowspan } => {
+                if sut.phase != 0u8 || rows < 1u8 || rows > 3u8 || cols < 1u8 || cols > 3u8 { fail verify.Refused {} }
+                if header_rows > rows { fail verify.Refused {} }
+                if rowspan && (rows < 2u8 || cols < 2u8) { fail verify.Refused {} }
+                let tokens = build_tokens(rows, cols, header_rows, rowspan)
+                let slots = pdf_inspector.parse_structure(tokens)
+                let cells: Vec<pdf_inspector.StructuredCell> = []
+                let header_cells: u8 = 0u8
+                let second_row_first_col: u8 = 0u8
+                let saw_row1 = false
+                for i in 0..slots.len() {
+                    let slot = slots[i]
+                    if slot.is_header { header_cells += 1u8 }
+                    if slot.row == 1u64 && !saw_row1 {
+                        second_row_first_col = slot.col.to_u8()
+                        saw_row1 = true
+                    }
+                    cells.push(pdf_inspector.StructuredCell {
+                        row: slot.row, col: slot.col, rowspan: slot.rowspan, colspan: slot.colspan,
+                        is_header: slot.is_header, text: "x", page_pt_bbox: [0.0f32, 0.0, 0.0, 0.0],
+                    })
+                }
+                sut.rows = rows
+                sut.cols = cols
+                sut.header_rows = header_rows
+                sut.rowspan = rowspan
+                sut.cells = slots.len().to_u8()
+                sut.header_cells = if sut.bug == 2u8 { 0u8 } else { header_cells }
+                sut.second_row_first_col = if sut.bug == 1u8 { 0u8 } else { second_row_first_col }
+                sut.structured = cells
+                sut.phase = 1u8
+            },
+            StructTableAct.Render => {
+                if sut.phase != 1u8 { fail verify.Refused {} }
+                let md = pdf_inspector.cells_to_markdown(sut.structured.view_of())
+                let (gr, gc, sep, lines) = parse_markdown_shape(md)
+                sut.grid_rows = if sut.bug == 5u8 { if gr > 0u8 { gr - 1u8 } else { 0u8 } } else { gr }
+                sut.grid_cols = if sut.bug == 3u8 { if gc > 0u8 { gc - 1u8 } else { 0u8 } } else { gc }
+                sut.separator_after_row = if sut.bug == 4u8 { 0u8 } else { sep }
+                sut.markdown_lines = if sut.bug == 5u8 { if lines > 0u8 { lines - 1u8 } else { 0u8 } } else { lines }
+                sut.markdown = md
+                sut.phase = 2u8
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> StructTableState {
+        StructTableState {
+            phase: sut.phase, rows: sut.rows, cols: sut.cols, header_rows: sut.header_rows,
+            rowspan: sut.rowspan, cells: sut.cells, header_cells: sut.header_cells,
+            second_row_first_col: sut.second_row_first_col, grid_rows: sut.grid_rows,
+            grid_cols: sut.grid_cols, separator_after_row: sut.separator_after_row,
+            markdown_lines: sut.markdown_lines,
+        }
+    }
+}
