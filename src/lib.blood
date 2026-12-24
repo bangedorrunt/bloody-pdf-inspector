@@ -52,39 +52,90 @@ pub fn process_pdf_mem_with_options_timed(buffer: [u8], options: PdfOptions) -> 
     }
 }
 
+priv fn has_data_table(tables: Vec<Table>) -> bool {
+    for t in tables { if t.kind is .Data { return true } }
+    false
+}
+
 priv fn compute_layout_complexity(items: Vec<TextItem>, rects: Vec<PdfRect>, lines: Vec<PdfLine>) -> LayoutComplexity {
-    let pages: Vec<u32> = []
+    let page_chart_regions: Map<u32, Vec<(f32, f32, f32, f32)>> = Map.new()
+    let pairs = chart_regions_by_page(items.clone(), rects.clone(), lines.clone())
+    for pair in pairs { page_chart_regions.insert(pair.0, pair.1.clone()) }
+    compute_layout_complexity_with_chart_regions(items.clone(), items, rects, lines, page_chart_regions)
+}
+
+priv fn compute_layout_complexity_with_chart_regions(
+    items: Vec<TextItem>,
+    column_items: Vec<TextItem>,
+    rects: Vec<PdfRect>,
+    lines: Vec<PdfLine>,
+    page_chart_regions: Map<u32, Vec<(f32, f32, f32, f32)>>,
+) -> LayoutComplexity {
+    let seen_pages: Vec<u32> = []
     for i in 0..items.len() {
         let p = items[i].page
-        let seen = false
-        for k in 0..pages.len() { if pages[k] == p { seen = true; break } }
-        if !seen { pages.push(p) }
+        if !contains_page(seen_pages, p) { seen_pages.push(p) }
     }
-    pages.sort()
-    let stats = calculate_font_stats_from_items(items.clone())
-    let base_size = stats.most_common_size
+    seen_pages.sort()
+    let font_stats = calculate_font_stats_from_items(items.clone())
+    let base_size = font_stats.most_common_size
+
     let pages_with_tables: Vec<u32> = []
-    let pages_with_columns: Vec<u32> = []
-    for pi in 0..pages.len() {
-        let page = pages[pi]
+    for pi in 0..seen_pages.len() {
+        let page = seen_pages[pi]
         let page_items: Vec<TextItem> = []
-        let page_rects: Vec<PdfRect> = []
-        let page_lines: Vec<PdfLine> = []
         for i in 0..items.len() { if items[i].page == page { page_items.push(items[i].clone()) } }
-        for i in 0..rects.len() { if rects[i].page == page { page_rects.push(rects[i]) } }
-        for i in 0..lines.len() { if lines[i].page == page { page_lines.push(lines[i]) } }
-        if page_items.len() == 0u64 { continue }
-        let (tables, _claimed) = detect_page_tables(page_items.clone(), page_rects, page_lines, page, base_size)
-        let has_data_table = false
-        for ti in 0..tables.len() {
-            if tables[ti].kind is .Data { has_data_table = true; break }
+        let page_content_width = content_width(page_items)
+        let bands = split_side_by_side(page_items)
+        let chart_regions = page_chart_regions.lookup(page) ?? []
+        let single = bands.len() == 0u64
+        let band_ranges: Vec<(f32, f32)> = if single { [(0.0, 0.0)] } else { bands }
+        let found_table = false
+        for bi in 0..band_ranges.len() {
+            let (x_lo, x_hi) = band_ranges[bi]
+            let margin: f32 = 2.0
+            let band_items: Vec<TextItem> = []
+            for item in page_items.clone() {
+                let in_band = single || (item.x >= x_lo - margin && item.x < x_hi + margin)
+                if in_band && !item_is_in_chart_region(item, chart_regions) { band_items.push(item.clone()) }
+            }
+            let band_rects: Vec<PdfRect> = if single {
+                let out: Vec<PdfRect> = []
+                for r in rects { if r.page == page { out.push(r) } }
+                out
+            } else {
+                filter_rects_to_band(rects, page, x_lo, x_hi)
+            }
+            let band_lines: Vec<PdfLine> = if single {
+                let out: Vec<PdfLine> = []
+                for l in lines { if l.page == page { out.push(l) } }
+                out
+            } else {
+                filter_lines_to_band(lines, page, x_lo, x_hi)
+            }
+            let (rect_tables, _hints) = detect_tables_from_rects(band_items, band_rects, page)
+            if has_data_table(rect_tables) { found_table = true; break }
+            let line_tables = detect_tables_from_lines(band_items, band_lines, page)
+            if has_data_table(line_tables) { found_table = true; break }
+            let heuristic_tables = detect_tables_with_page_width(band_items, base_size, false, page_content_width)
+            if has_data_table(heuristic_tables) { found_table = true; break }
         }
-        if has_data_table {
-            pages_with_tables.push(page)
-        } else {
-            let cols = layout_detect_columns(page_items, page)
-            if cols.len() >= 2u64 { pages_with_columns.push(page) }
+        if found_table { pages_with_tables.push(page) }
+    }
+
+    let pages_with_columns: Vec<u32> = []
+    for pi in 0..seen_pages.len() {
+        let page = seen_pages[pi]
+        let chart_regions = page_chart_regions.lookup(page) ?? []
+        let page_column_items: Vec<TextItem> = []
+        for i in 0..column_items.len() {
+            let item = column_items[i]
+            if item.page == page && !item_is_in_chart_region(item, chart_regions) {
+                page_column_items.push(item.clone())
+            }
         }
+        let cols = detect_columns(page_column_items, page, contains_page(pages_with_tables, page))
+        if cols.len() >= 2u64 { pages_with_columns.push(page) }
     }
     let is_complex = pages_with_tables.len() > 0u64 || pages_with_columns.len() > 0u64
     LayoutComplexity { is_complex, pages_with_tables, pages_with_columns }
@@ -291,11 +342,18 @@ priv fn process_document(mut d: PdfDoc, options: PdfOptions) -> Result<PdfProces
         if st.unmapped > 0 { cmap_unmapped = true }
     }
 
-    let layout = compute_layout_complexity(ex.items.clone(), ex.rects.clone(), ex.lines.clone())
+    let (layout_items, removed_pages, removal_mask) = filter_markdown_page_numbers_with_removed_pages(ex.items.clone(), page_count)
+    let chart_pairs = chart_regions_by_page(ex.items.clone(), ex.rects.clone(), ex.lines.clone())
+    let chart_regions: Map<u32, Vec<(f32, f32, f32, f32)>> = Map.new()
+    for pair in chart_pairs { chart_regions.insert(pair.0, pair.1.clone()) }
+    let layout = compute_layout_complexity_with_chart_regions(ex.items.clone(), layout_items, ex.rects.clone(), ex.lines.clone(), chart_regions.clone())
     let (struct_roles, struct_tables) = structure_context(mut d)
     let markdown: Option<str> = .None
     if !(options.mode is .Analyze) {
-        let md = to_markdown_from_items_with_rects_and_lines_context(ex.items, options.markdown, ex.rects, ex.lines, page_count, struct_roles, struct_tables)
+        let md = to_markdown_from_items_with_rects_and_lines_full(
+            ex.items, options.markdown, ex.rects, ex.lines, page_count, struct_roles, struct_tables,
+            Map.new(), removed_pages, removal_mask, true, chart_regions, true,
+        )
         markdown = .Some(md)
     }
 
@@ -459,7 +517,11 @@ pub fn extract_pages_markdown_mem(buffer: [u8], pages: Option<Vec<u32>>) -> Resu
             let page_count = doc.pages.len().to_u32()
             let all = extract_document(mut doc, .None)
             let quality = analyze_text_quality(all.items.clone())
-            let font_stats = calculate_font_stats_from_items(all.items.clone())
+            let (filtered_items, removed_pages, removal_mask) = filter_markdown_page_numbers_with_removed_pages(all.items.clone(), page_count)
+            let chart_pairs = chart_regions_by_page(all.items.clone(), all.rects.clone(), all.lines.clone())
+            let chart_regions: Map<u32, Vec<(f32, f32, f32, f32)>> = Map.new()
+            for pair in chart_pairs { chart_regions.insert(pair.0, pair.1.clone()) }
+            let font_stats = calculate_font_stats_from_items(filtered_items)
             let md_options = MarkdownOptions.default()
             md_options.base_font_size = .Some(font_stats.most_common_size)
             md_options.include_page_numbers = false
@@ -472,8 +534,7 @@ pub fn extract_pages_markdown_mem(buffer: [u8], pages: Option<Vec<u32>>) -> Resu
                 for p in 0..page_count { requested.push(p) }
             }
 
-            let (struct_roles, struct_tables) = structure_context(mut doc)
-            let all_layout = compute_layout_complexity(all.items.clone(), all.rects.clone(), all.lines.clone())
+            let all_layout = compute_layout_complexity_with_chart_regions(all.items.clone(), filtered_items, all.rects.clone(), all.lines.clone(), chart_regions.clone())
             let layout_tables = all_layout.pages_with_tables.clone()
             let layout_columns = all_layout.pages_with_columns.clone()
             let layout_complex = all_layout.is_complex
@@ -490,10 +551,15 @@ pub fn extract_pages_markdown_mem(buffer: [u8], pages: Option<Vec<u32>>) -> Resu
                 }
                 let p1 = p0 + 1u32
                 let page_items: Vec<TextItem> = []
+                let page_mask: Vec<bool> = []
                 let page_rects: Vec<PdfRect> = []
                 let page_lines: Vec<PdfLine> = []
                 for i in 0..all.items.len() {
-                    if all.items[i].page == p1 { page_items.push(all.items[i].clone()) }
+                    if all.items[i].page == p1 {
+                        page_items.push(all.items[i].clone())
+                        let m = if i < removal_mask.len() { removal_mask[i] } else { false }
+                        page_mask.push(m)
+                    }
                 }
                 for i in 0..all.rects.len() {
                     if all.rects[i].page == p1 { page_rects.push(all.rects[i]) }
@@ -508,10 +574,11 @@ pub fn extract_pages_markdown_mem(buffer: [u8], pages: Option<Vec<u32>>) -> Resu
                 let has_invisible_text_layer = signals.has_invisible_text_layer
                 let md = if has_text_quality_issue {
                     ""
-                } else if page_items.len() > 0 {
-                    to_markdown_from_items_with_rects_and_lines_context(page_items, md_options, page_rects, page_lines, page_count, struct_roles.clone(), struct_tables.clone())
                 } else {
-                    ""
+                    to_markdown_from_items_with_rects_and_lines_full(
+                        page_items, md_options, page_rects, page_lines, page_count, .None, [],
+                        Map.new(), removed_pages.clone(), page_mask, true, chart_regions.clone(), true,
+                    )
                 }
                 let has_decoding_issue = has_text_quality_issue
                     || (!md.is_empty() && (is_cid_garbage(md) || detect_encoding_issues(md)))
