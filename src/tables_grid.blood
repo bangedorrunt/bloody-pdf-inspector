@@ -234,7 +234,7 @@ pub fn recover_header_row(mut table: Table, all_items: [TextItem], small_font_th
         }
     }
     if header_candidates.len() == 0 { return }
-    header_candidates.sort_by { a, b => if all_items[b].y > all_items[a].y { .Less } else if all_items[b].y < all_items[a].y { .Greater } else { .Equal } }
+    header_candidates.sort_by { a, b => if all_items[a].y > all_items[b].y { .Less } else if all_items[a].y < all_items[b].y { .Greater } else { .Equal } }
     let header_y_groups: Vec<(f32, Vec<u64>)> = []
     for idx in header_candidates {
         let item = all_items[idx]

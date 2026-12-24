@@ -552,13 +552,41 @@ priv fn is_ligature_cp(text: str) -> bool {
 }
 
 /// Decode a shown string through a font, returning text and CMap stats.
+pub fn clean_symbol_pua(text: str) -> str {
+    let has = false
+    for c in text.chars() {
+        let cp = char_u32(c)
+        if cp >= 0xF000u32 && cp <= 0xF0FFu32 { has = true; break }
+    }
+    if !has { return text.clone() }
+    let out = ""
+    for c in text.chars() {
+        let cp = char_u32(c)
+        if cp >= 0xF000u32 && cp <= 0xF0FFu32 {
+            let low = cp - 0xF000u32
+            if low == 0xA1u32 || low == 0xA7u32 || low == 0xB7u32 {
+                std.text.push_scalar(mut out, 0x2022u32)
+            } else if low == 0xFCu32 {
+                std.text.push_scalar(mut out, 0x2713u32)
+            } else if low >= 0x20u32 && low <= 0xFFu32 {
+                std.text.push_scalar(mut out, low)
+            } else {
+                std.text.push_scalar(mut out, cp)
+            }
+        } else {
+            std.text.push_scalar(mut out, cp)
+        }
+    }
+    out
+}
+
 pub fn decode_operand_bytes(f: FontInfo, bytes: [u8]) -> (str, CidDecodeStats) {
     let out: str = ""
     let stats = CidDecodeStats.default()
     if f.is_cid {
         if f.to_unicode is .Some(cmap) {
             let (text, st) = cmap.decode(bytes)
-            return (text, st)
+            return (clean_symbol_pua(text), st)
         }
         // No ToUnicode: Identity-H passthrough or replacement characters.
         let i: u64 = 0
@@ -577,7 +605,7 @@ pub fn decode_operand_bytes(f: FontInfo, bytes: [u8]) -> (str, CidDecodeStats) {
             }
             i += 2
         }
-        return (out, stats)
+        return (clean_symbol_pua(out), stats)
     }
     // Simple font: one byte per code.
     let has_diff = simple_has_diff_match(f, bytes)
@@ -623,7 +651,7 @@ pub fn decode_operand_bytes(f: FontInfo, bytes: [u8]) -> (str, CidDecodeStats) {
             std.text.push_scalar(mut out, b.to_u32())
         }
     }
-    (out, stats)
+    (clean_symbol_pua(out), stats)
 }
 
 priv fn simple_has_diff_match(f: FontInfo, bytes: [u8]) -> bool {

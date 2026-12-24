@@ -1,0 +1,441 @@
+namespace pdf_inspector
+
+// Word gaps written as character spacing, and letter gaps written as TJ
+// offsets. Ported from reference/pdf-inspector/src/extractor/word_gaps.rs.
+
+pub fn word_gap_threshold(font_info: Option<FontInfo>) -> f32 {
+    match font_info {
+        .Some(fi) => {
+            let space_em = fi.space_width.to_f32() * fi.units_scale
+            std.f32.max(space_em * 1000.0 * 0.4, 80.0)
+        },
+        .None => 120.0,
+    }
+}
+
+pub fn spacing_is_word_gap(spacing_ts: f32, font_size: f32, threshold: f32) -> bool {
+    font_size > 0.0 && spacing_ts / font_size * 1000.0 > threshold
+}
+
+pub fn spacing_taken_back(taken_back_ts: f32, spacing_ts: f32, font_size: f32) -> bool {
+    spacing_ts > 0.0
+        && taken_back_ts >= spacing_ts * 0.7
+        && taken_back_ts <= spacing_ts + std.f32.abs(font_size) * 0.12
+}
+
+pub fn offset_takes_spacing_back(element: Operand, spacing_ts: f32, font_size: f32) -> bool {
+    match element {
+        .Num(n) => {
+            let offset = n.to_f32()
+            offset > 0.0 && spacing_taken_back(offset / 1000.0 * font_size, spacing_ts, font_size)
+        },
+        _ => false,
+    }
+}
+
+pub fn is_space_code(code: [u8]) -> bool {
+    if code.len() == 1 && code[0] == 32u8 { return true }
+    code.len() == 2 && code[0] == 0u8 && code[1] == 32u8
+}
+
+pub fn spacing_after(code: [u8], char_spacing: f32, word_spacing: f32) -> f32 {
+    char_spacing + if is_space_code(code) { word_spacing } else { 0.0 }
+}
+
+pub fn is_ws_cp(c: u32) -> bool {
+    c == 9u32 || c == 10u32 || c == 11u32 || c == 12u32 || c == 13u32 || c == 32u32 || c == 0xA0u32
+        || (c >= 0x2000u32 && c <= 0x200Au32) || c == 0x2028u32 || c == 0x2029u32 || c == 0x202Fu32
+        || c == 0x205Fu32 || c == 0x3000u32
+}
+
+pub fn text_is_blank(s: str) -> bool {
+    for c in s.chars() {
+        if !is_ws_cp(c) { return false }
+    }
+    true
+}
+
+pub fn junction_takes_space(prev_last: Option<u32>, next_first: Option<u32>) -> bool {
+    let .Some(prev) = prev_last else { return false }
+    let .Some(next) = next_first else { return false }
+    if is_ws_cp(prev) || is_ws_cp(next) { return false }
+    if is_spaceless_cjk(prev) || is_spaceless_cjk(next) || is_rtl_char(prev) || is_rtl_char(next) { return false }
+    !(next == 46u32 || next == 44u32 || next == 59u32 || next == 58u32 || next == 33u32 || next == 63u32
+        || next == 41u32 || next == 93u32 || next == 125u32 || next == 37u32 || next == 0x2019u32
+        || next == 0x201Du32 || next == 0xBBu32)
+}
+
+pub struct WordGapCandidate {
+    pub spaced_text: str
+    pub trailing_spacing_ts: f32
+}
+
+pub fn word_gap_candidate(
+    raw: [u8],
+    text: str,
+    font_info: Option<FontInfo>,
+    font_size: f32,
+    char_spacing: f32,
+    word_spacing: f32,
+    threshold: f32,
+) -> Option<WordGapCandidate> {
+    let is_cid = match font_info {
+        .Some(fi) => fi.is_cid,
+        .None => false,
+    }
+    let code_len: u64 = if is_cid { 2u64 } else { 1u64 }
+    if font_size <= 0.0 || raw.len() % code_len != 0 { return .None }
+    let codes: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i + code_len <= raw.len() {
+        let code: Vec<u8> = []
+        for k in 0..code_len { code.push(raw[i + k]) }
+        codes.push(code)
+        i += code_len
+    }
+    if codes.len() < 2 || codes.len() > 3 { return .None }
+    let any_gap = false
+    for ci in 0..(codes.len() - 1) {
+        let code = codes[ci]
+        let spacing = if is_space_code(code) { char_spacing } else { spacing_after(code, char_spacing, word_spacing) }
+        if spacing_is_word_gap(spacing, font_size, threshold) { any_gap = true; break }
+    }
+    if !any_gap { return .None }
+    let font = match font_info {
+        .Some(fi) => fi,
+        .None => FontInfo.default(),
+    }
+    let labels: Vec<str> = []
+    let concat = ""
+    for ci in 0..codes.len() {
+        let (label, _stats) = decode_operand_bytes(font, codes[ci].clone())
+        if label.len() == 0 { return .None }
+        let fffd = std.text.from_scalar(0xFFFDu32)
+        if label.contains(fffd) { return .None }
+        labels.push(label.clone())
+        concat.push(label)
+    }
+    if concat != text { return .None }
+    let spaced_text = ""
+    let spaces: u64 = 0
+    for ci in 0..labels.len() {
+        let label = labels[ci]
+        spaced_text.push(label)
+        if ci + 1 >= labels.len() { continue }
+        let next = labels[ci + 1]
+        let paints = false
+        for c in label.chars() {
+            if !std.text.is_whitespace(c) { paints = true; break }
+        }
+        let code = codes[ci]
+        let spacing = if is_space_code(code) && !paints { char_spacing } else { spacing_after(code, char_spacing, word_spacing) }
+        let prev_last: Option<u32> = .None
+        for c in label.chars() { prev_last = .Some(c) }
+        let next_first: Option<u32> = .None
+        for c in next.chars() { next_first = .Some(c); break }
+        if spacing_is_word_gap(spacing, font_size, threshold) && junction_takes_space(prev_last, next_first) {
+            spaced_text.push(" ")
+            spaces += 1
+        }
+    }
+    if spaces > 0 {
+        .Some(WordGapCandidate { spaced_text, trailing_spacing_ts: spacing_after(codes[codes.len() - 1], char_spacing, word_spacing) })
+    } else {
+        .None
+    }
+}
+
+pub struct PendingWordGaps {
+    pub item: u64
+    pub spaced_text: str
+    pub pen_x: f32
+    pub pen_y: f32
+    pub unit_x: f32
+    pub unit_y: f32
+    pub spacing_ts: f32
+    pub font_size: f32
+}
+
+pub fn PendingWordGaps.new(
+    item: u64,
+    spaced_text: str,
+    pen_tm: [f32; 6],
+    ctm: [f32; 6],
+    horizontal_scale: f32,
+    spacing_ts: f32,
+    font_size: f32,
+) -> PendingWordGaps {
+    let pen = multiply_matrices(pen_tm, ctm)
+    PendingWordGaps {
+        item,
+        spaced_text: spaced_text.clone(),
+        pen_x: pen[4],
+        pen_y: pen[5],
+        unit_x: pen[0] * horizontal_scale,
+        unit_y: pen[1] * horizontal_scale,
+        spacing_ts,
+        font_size,
+    }
+}
+
+pub fn PendingWordGaps.for_shown_string(
+    item: u64,
+    raw: [u8],
+    text: str,
+    font_info: Option<FontInfo>,
+    font_size: f32,
+    char_spacing: f32,
+    word_spacing: f32,
+    pen_tm: [f32; 6],
+    ctm: [f32; 6],
+    horizontal_scale: f32,
+) -> Option<PendingWordGaps> {
+    let threshold = word_gap_threshold(font_info)
+    let .Some(candidate) = word_gap_candidate(raw, text, font_info, font_size, char_spacing, word_spacing, threshold) else { return .None }
+    .Some(PendingWordGaps.new(
+        item,
+        expand_ligatures(candidate.spaced_text),
+        pen_tm,
+        ctm,
+        horizontal_scale,
+        candidate.trailing_spacing_ts,
+        font_size,
+    ))
+}
+
+pub fn PendingWordGaps.resolve(p: PendingWordGaps, mut items: Vec<TextItem>, next_tm: [f32; 6], ctm: [f32; 6]) {
+    if p.item + 1u64 != items.len() { return }
+    let next = multiply_matrices(next_tm, ctm)
+    let dx = next[4] - p.pen_x
+    let dy = next[5] - p.pen_y
+    let ux = p.unit_x
+    let uy = p.unit_y
+    let scale = ux * ux + uy * uy
+    if scale <= 0.0 { return }
+    let along = (dx * ux + dy * uy) / scale
+    let across = (dx * uy - dy * ux) / scale
+    if std.f32.abs(across) > std.f32.abs(p.font_size) * 0.2 { return }
+    if spacing_taken_back(-along, p.spacing_ts, p.font_size) {
+        items[p.item].text = p.spaced_text.clone()
+    }
+}
+
+pub fn is_dependent_sign(raw: [u8], font_info: Option<FontInfo>) -> bool {
+    let .Some(fi) = font_info else { return false }
+    let code_len: u64 = if fi.is_cid { 2u64 } else { 1u64 }
+    if raw.len() % code_len != 0 { return false }
+    let n = raw.len() / code_len
+    if n < 1 || n > 2 { return false }
+    let i: u64 = 0
+    while i < raw.len() {
+        let code: u16 = if code_len == 2u64 {
+            raw[i].to_u16() * 256u16 + raw[i + 1u64].to_u16()
+        } else {
+            raw[i].to_u16()
+        }
+        if fi.widths.lookup(code) != .Some(0u16) { return false }
+        i += code_len
+    }
+    true
+}
+
+pub fn is_single_glyph(raw: [u8], font_info: Option<FontInfo>) -> bool {
+    let code_len: u64 = match font_info {
+        .Some(fi) => if fi.is_cid { 2u64 } else { 1u64 },
+        .None => 1u64,
+    }
+    raw.len() == code_len
+}
+
+pub fn lower_median(sorted: [f32]) -> f32 {
+    sorted[(sorted.len() - 1) / 2]
+}
+
+pub fn is_title_punctuation(c: u32) -> bool {
+    c == 46u32 || c == 44u32 || c == 58u32 || c == 59u32 || c == 33u32 || c == 63u32 || c == 39u32
+        || c == 0x2019u32 || c == 34u32 || c == 0x201Cu32 || c == 0x201Du32 || c == 45u32
+        || c == 0x2010u32 || c == 0x2013u32 || c == 0x2014u32 || c == 38u32 || c == 47u32
+        || c == 0xB7u32 || c == 0x2022u32 || c == 0x2026u32
+}
+
+pub fn is_tracked_display_glyph(c: std.text.Char) -> bool {
+    let upper = std.text.is_alphabetic(c) && std.text.upper_char(c) == c && std.text.lower_char(c) != c
+    let numeric = (c >= 48u32 && c <= 57u32) || (std.text.is_alphanumeric(c) && !std.text.is_alphabetic(c))
+    upper || numeric || is_spaceless_cjk(c) || std.text.is_whitespace(c) || is_title_punctuation(c)
+}
+
+pub enum TjElement {
+    Offset(f32),
+    Str { raw: Vec<u8>, sign: bool },
+}
+
+priv fn tj_is_letters(el: Option<TjElement>) -> bool {
+    match el {
+        .None => true,
+        .Some(.Str { sign, .. }) => !sign,
+        _ => false,
+    }
+}
+
+pub fn tj_tracking(array: Vec<Operand>, font_info: Option<FontInfo>, space_threshold: f32) -> Option<f32> {
+    let elements: Vec<TjElement> = []
+    for i in 0..array.len() {
+        match array[i] {
+            .Num(n) => elements.push(.Offset(n.to_f32())),
+            .Str(raw) => {
+                if raw.len() == 0 { continue }
+                let sign = is_dependent_sign(raw.clone(), font_info)
+                elements.push(.Str { raw: raw.clone(), sign })
+            },
+            _ => {},
+        }
+    }
+    let folded: Vec<TjElement> = []
+    let index: u64 = 0
+    while index < elements.len() {
+        let skip = false
+        match elements[index] {
+            .Str { sign: true, .. } => {
+                if index >= 1 && index + 1 < elements.len() {
+                    match (elements[index - 1], elements[index + 1]) {
+                        (.Offset(_), .Offset(on)) => {
+                            let prev_letters = if index >= 2 { tj_is_letters(.Some(elements[index - 2].clone())) } else { true }
+                            let next_letters = if index + 2 < elements.len() { tj_is_letters(.Some(elements[index + 2].clone())) } else { true }
+                            if prev_letters && next_letters {
+                                if folded.len() > 0 {
+                                    match folded[folded.len() - 1] {
+                                        .Offset(back) => {
+                                            folded[folded.len() - 1] = .Offset(back + on)
+                                            index += 2
+                                            skip = true
+                                        },
+                                        _ => {},
+                                    }
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+        if skip { continue }
+        folded.push(elements[index].clone())
+        index += 1
+    }
+    let gaps: Vec<f32> = []
+    let strings: Vec<Vec<u8>> = []
+    let pending: f32 = 0.0
+    let numbers_since_string: u64 = 0
+    for el in folded {
+        match el {
+            .Offset(offset) => {
+                pending -= offset
+                numbers_since_string += 1
+            },
+            .Str { raw, .. } => {
+                if !is_single_glyph(raw.clone(), font_info) { return .None }
+                if strings.len() > 0 {
+                    if numbers_since_string > 1 { return .None }
+                    gaps.push(pending)
+                }
+                pending = 0.0
+                numbers_since_string = 0
+                strings.push(raw.clone())
+            },
+        }
+    }
+    if gaps.len() < 2 { return .None }
+    for g in gaps { if g < 0.0 { return .None } }
+    let sorted = gaps.clone()
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let seed = lower_median(sorted)
+    let letter_gaps: Vec<f32> = []
+    for g in sorted { if g <= seed + space_threshold { letter_gaps.push(g) } }
+    if letter_gaps.len() == 0 { return .None }
+    let tracking = lower_median(letter_gaps)
+    let tracking_max = std.f32.min(space_threshold * 3.0, 450.0)
+    if tracking < space_threshold * 0.5 || tracking > tracking_max { return .None }
+    let font = match font_info {
+        .Some(fi) => fi,
+        .None => FontInfo.default(),
+    }
+    let texts: Vec<str> = []
+    let letters: u64 = 0
+    let punctuation: u64 = 0
+    for raw in strings {
+        let (text, _stats) = decode_operand_bytes(font, raw)
+        let fffd = std.text.from_scalar(0xFFFDu32)
+        if text.contains(fffd) { return .None }
+        for c in text.chars() {
+            if std.text.is_alphanumeric(c) { letters += 1 }
+            else if !std.text.is_whitespace(c) { punctuation += 1 }
+        }
+        texts.push(text)
+    }
+    if letters < punctuation { return .None }
+    let needs_capitals = std.f32.min(space_threshold * 1.25, 140.0)
+    if tracking >= needs_capitals {
+        let all_display = true
+        for text in texts {
+            for c in text.chars() {
+                if !is_tracked_display_glyph(c) { all_display = false; break }
+            }
+            if !all_display { break }
+        }
+        if !all_display { return .None }
+    }
+    .Some(tracking)
+}
+
+pub fn tj_gap_thresholds(space_threshold: f32, tracking: Option<f32>, horizontal: bool) -> (f32, f32) {
+    match tracking {
+        .Some(t) => {
+            if horizontal { (space_threshold + t, space_threshold + t) }
+            else { (space_threshold + t, space_threshold * 4.0 + t) }
+        },
+        .None => (space_threshold, space_threshold * 4.0),
+    }
+}
+
+pub struct PenHighWater {
+    pub mark: f32
+    pub behind: bool
+    pub signs_shown: bool
+    pub glyphs_shown: bool
+}
+
+pub fn PenHighWater.new() -> PenHighWater {
+    PenHighWater { mark: 0.0, behind: false, signs_shown: false, glyphs_shown: false }
+}
+
+pub fn PenHighWater.judge_offset(mut p: PenHighWater, offset: f32, from: f32, to: f32, font_size: f32) -> f32 {
+    let judged = if font_size > 0.0 && to > from && p.behind && p.signs_shown && !p.glyphs_shown {
+        -std.f32.max(to - p.mark, 0.0) / font_size * 1000.0
+    } else {
+        offset
+    }
+    p.moved(to)
+    judged
+}
+
+pub fn PenHighWater.painted(mut p: PenHighWater, to: f32, is_sign: bool) {
+    if p.behind {
+        if is_sign { p.signs_shown = true } else { p.glyphs_shown = true }
+    }
+    p.moved(to)
+}
+
+pub fn PenHighWater.moved(mut p: PenHighWater, to: f32) {
+    if to >= p.mark {
+        p.mark = to
+        p.behind = false
+        p.signs_shown = false
+        p.glyphs_shown = false
+    } else if !p.behind {
+        p.behind = true
+        p.signs_shown = false
+        p.glyphs_shown = false
+    }
+}

@@ -37,8 +37,8 @@ pub fn merge_horizontal_segments(horizontals: [ (f32, f32, f32) ]) -> Vec<(f32, 
     let sorted: Vec<(f32, f32, f32)> = []
     for r in horizontals { sorted.push(r) }
     sorted.sort_by { left, right =>
-        if right.0 > left.0 { .Less }
-        else if right.0 < left.0 { .Greater }
+        if left.0 > right.0 { .Less }
+        else if left.0 < right.0 { .Greater }
         else if left.1 < right.1 { .Less }
         else if left.1 > right.1 { .Greater }
         else { .Equal }
@@ -78,7 +78,7 @@ pub fn merge_horizontal_segments(horizontals: [ (f32, f32, f32) ]) -> Vec<(f32, 
         }
         merged.push(current)
     }
-    merged.sort_by { left, right => if right.0 > left.0 { .Less } else if right.0 < left.0 { .Greater } else { .Equal } }
+    merged.sort_by { left, right => if left.0 > right.0 { .Less } else if left.0 < right.0 { .Greater } else { .Equal } }
     merged
 }
 
@@ -103,7 +103,7 @@ pub fn group_rules_by_span(rules: [(f32, f32, f32)]) -> Vec<Vec<(f32, f32, f32)>
         }
     }
     for gi in 0..groups.len() {
-        groups[gi].sort_by { left, right => if right.0 > left.0 { .Less } else if right.0 < left.0 { .Greater } else { .Equal } }
+        groups[gi].sort_by { left, right => if left.0 > right.0 { .Less } else if left.0 < right.0 { .Greater } else { .Equal } }
     }
     groups
 }
@@ -207,8 +207,8 @@ pub fn collect_anchored_rows(items: [TextItem], rules: [(f32, f32, f32)], page: 
         }
     }
     selected.sort_by { left, right =>
-        if items[right].y > items[left].y { .Less }
-        else if items[right].y < items[left].y { .Greater }
+        if items[left].y > items[right].y { .Less }
+        else if items[left].y < items[right].y { .Greater }
         else if items[left].x < items[right].x { .Less }
         else if items[left].x > items[right].x { .Greater }
         else { .Equal }
@@ -508,7 +508,7 @@ pub fn detect_text_anchor_rule_tables(items: [TextItem], horizontals: [(f32, f32
     tables.sort_by { left, right =>
         let ly = if left.table.rows.len() > 0 { left.table.rows[0] } else { 0.0 }
         let ry = if right.table.rows.len() > 0 { right.table.rows[0] } else { 0.0 }
-        if ry > ly { .Less } else if ry < ly { .Greater } else { .Equal }
+        if ly > ry { .Less } else if ly < ry { .Greater } else { .Equal }
     }
     tables
 }
@@ -539,7 +539,7 @@ pub fn combine_non_overlapping_tables(primary: Vec<Table>, secondary: Vec<Table>
     out.sort_by { left, right =>
         let ly = if left.rows.len() > 0 { left.rows[0] } else { 0.0 }
         let ry = if right.rows.len() > 0 { right.rows[0] } else { 0.0 }
-        if ry > ly { .Less } else if ry < ly { .Greater } else { .Equal }
+        if ly > ry { .Less } else if ly < ry { .Greater } else { .Equal }
     }
     out
 }
@@ -747,7 +747,7 @@ pub fn build_open_edge_grid_table_for_rules(items: [TextItem], logical_rules: [(
     let row_y_values: Vec<f32> = []
     for rule in rules { row_y_values.push(rule.0) }
     let row_edges = snap_edges(row_y_values, 3.0)
-    row_edges.sort_by { left, right => if right > left { .Less } else if right < left { .Greater } else { .Equal } }
+    row_edges.sort_by { left, right => if left > right { .Less } else if left < right { .Greater } else { .Equal } }
     if row_edges.len() < 3 { return .None }
     let (body_cells, item_indices) = assign_items_to_grid(items, col_edges, row_edges, page)
     let column_count = col_edges.len() - 1
@@ -860,10 +860,10 @@ pub fn select_non_overlapping_hypotheses(candidates: Vec<Table>) -> Vec<Table> {
     sorted.sort_by { left, right =>
         let ls = table_evidence_score(left)
         let rs = table_evidence_score(right)
-        if rs > ls { .Less }
-        else if rs < ls { .Greater }
-        else if right.item_indices.len() > left.item_indices.len() { .Less }
-        else if right.item_indices.len() < left.item_indices.len() { .Greater }
+        if ls > rs { .Less }
+        else if ls < rs { .Greater }
+        else if left.item_indices.len() > right.item_indices.len() { .Less }
+        else if left.item_indices.len() < right.item_indices.len() { .Greater }
         else { .Equal }
     }
     let selected: Vec<Table> = []
@@ -880,7 +880,7 @@ pub fn select_non_overlapping_hypotheses(candidates: Vec<Table>) -> Vec<Table> {
     selected.sort_by { left, right =>
         let ly = if left.rows.len() > 0 { left.rows[0] } else { 0.0 }
         let ry = if right.rows.len() > 0 { right.rows[0] } else { 0.0 }
-        if ry > ly { .Less } else if ry < ly { .Greater } else { .Equal }
+        if ly > ry { .Less } else if ly < ry { .Greater } else { .Equal }
     }
     selected
 }
@@ -1193,7 +1193,7 @@ pub fn detect_dense_line_chart_regions(lines: [PdfLine], rects: [PdfRect], page:
             if end - start < DENSE_CHART_MIN_VERTICAL_EDGES { continue }
             let gaps: Vec<f32> = []
             for i in start..(end - 1) { gaps.push(xs[i + 1] - xs[i]) }
-            gaps.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+            gaps.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
             let dense_gap = gaps[gaps.len() / 4]
             let run_break = std.f32.max(dense_gap * 3.0, 12.0)
             let locally_dense_gap_limit = std.f32.max(dense_gap * 1.5, 6.0)

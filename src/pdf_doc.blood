@@ -94,25 +94,7 @@ pub fn validate_pdf_bytes(buffer: [u8]) -> Result<(), PdfError> {
 
 /// Scan for an `/Encrypt` entry in trailer or XRef stream dictionaries.
 pub fn has_encrypt_marker(data: [u8]) -> bool {
-    // Scan the last 256 KiB (trailer/xref live at the end).
-    let start = if data.len() > 262_144 { data.len() - 262_144 } else { 0 }
-    let i: u64 = start
-    while i + 8 <= data.len() {
-        if data[i] == '/' && data[i + 1] == 'E' && data[i + 2] == 'n' && data[i + 3] == 'c'
-            && data[i + 4] == 'r' && data[i + 5] == 'y' && data[i + 6] == 'p' && data[i + 7] == 't'
-        {
-            let j = i + 8
-            while j < data.len() && (data[j] == ' ' || data[j] == '\t' || data[j] == '\n' || data[j] == '\r') {
-                j += 1
-            }
-            if j < data.len() {
-                let b = data[j]
-                if (b >= '0' && b <= '9') || b == '/' { return true }
-            }
-        }
-        i += 1
-    }
-    false
+    has_encrypt_trailer(data)
 }
 
 priv fn find_dict_int(chunk: [u8], key: [u8]) -> Option<i64> {
@@ -540,8 +522,11 @@ pub fn load_pdf_mem_with_password(buffer: [u8], password: Option<str>) -> Result
     let off = pdf_header_offset(buffer) ?? 0
     let data: Vec<u8> = if off > 0 { buffer[off..].to_vec() } else { buffer.to_vec() }
     if has_encrypt_marker(data) {
-        let _ = password
-        return .Err(.Encrypted)
+        let decrypted = decrypt_pdf_bytes(data, password)
+        match decrypted {
+            .Ok(plain) => return load_pdf_data(plain),
+            .Err(e) => return .Err(e),
+        }
     }
     load_pdf_data(move data)
 }
