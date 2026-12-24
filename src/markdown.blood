@@ -80,43 +80,515 @@ pub fn to_markdown_from_items_with_rects_and_lines_context(
     struct_roles: Option<Map<u32, Map<i64, StructRole>>>,
     struct_tables: Vec<StructTable>,
 ) -> str {
-    if items.len() == 0 { return "" }
-    let images: Vec<TextItem> = []
-    let links: Vec<TextItem> = []
-    let text_items: Vec<TextItem> = []
-    for i in 0..items.len() {
-        let item = items[i]
-        match item.item_type {
-            .Image => { if options.include_images { images.push(item.clone()) } },
-            .Link { .. } => { if options.include_links { links.push(item.clone()) } },
-            .Text => { text_items.push(item.clone()) },
-            .FormField => { text_items.push(item.clone()) },
+    to_markdown_from_items_with_rects_and_lines_full(
+        items, options, rects, pdf_lines, page_count, struct_roles, struct_tables,
+        Map.new(), [], [], false, Map.new(), false,
+    )
+}
+
+priv struct BandSpec {
+    items: Vec<TextItem>
+    index_map: Vec<u64>
+    rects: Vec<PdfRect>
+    lines: Vec<PdfLine>
+}
+
+priv fn md_band_to_global(band_idx: u64, band_index_map: Vec<u64>, group: Vec<(u64, TextItem)>) -> Option<u64> {
+    if band_idx < band_index_map.len() {
+        let page_idx = band_index_map[band_idx]
+        if page_idx < group.len() { return .Some(group[page_idx].0) }
+    }
+    .None
+}
+
+priv fn md_record_table(
+    mut page_tables: Vec<(u32, Vec<PositionedMarkdown>)>,
+    mut pages_with_detected_tables: Vec<u32>,
+    mut pages_with_tables: Vec<u32>,
+    page: u32,
+    table: Table,
+    chart_order: Option<ChartProseOrder>,
+) {
+    if !md_contains_u32(pages_with_detected_tables, page) { pages_with_detected_tables.push(page) }
+    if !md_contains_u32(pages_with_tables, page) { pages_with_tables.push(page) }
+    let ty = if table.rows.len() > 0 { table.rows[0] } else { 0.0 }
+    let tx = if table.columns.len() > 0 { table.columns[0] } else { 0.0 }
+    let md = table_to_markdown(table)
+    md_add_positioned(mut page_tables, page, PositionedMarkdown { y: ty, x: tx, markdown: md, chart_order: chart_order.clone() })
+}
+
+priv fn md_run_heuristic(
+    subset_items: Vec<TextItem>,
+    index_map: Vec<u64>,
+    min_items: u64,
+    band_index_map: Vec<u64>,
+    group: Vec<(u64, TextItem)>,
+    page: u32,
+    base_size: f32,
+    page_content_width: f32,
+    was_split: bool,
+    running_furniture: Vec<(str, i32, i32)>,
+    chart_prose_order: Option<ChartProseOrder>,
+    mut table_items: Vec<u64>,
+    mut page_tables: Vec<(u32, Vec<PositionedMarkdown>)>,
+    mut pages_with_detected_tables: Vec<u32>,
+    mut pages_with_tables: Vec<u32>,
+) {
+    if subset_items.len() < min_items { return }
+    let reject_parallel_prose = !was_split
+    let tables = detect_tables_with_page_width(subset_items, base_size, false, page_content_width)
+    for ti in 0..tables.len() {
+        let table = tables[ti].clone()
+        if reject_parallel_prose && is_parallel_prose_table(table) { continue }
+        if is_running_furniture_table(subset_items, table, running_furniture) { continue }
+        for k in 0..table.item_indices.len() {
+            let idx = table.item_indices[k]
+            if idx < index_map.len() {
+                let band_idx = index_map[idx]
+                if md_band_to_global(band_idx, band_index_map.clone(), group.clone()) is .Some(g) {
+                    if !md_contains_u64(table_items, g) { table_items.push(g) }
+                }
+            }
+        }
+        md_record_table(mut page_tables, mut pages_with_detected_tables, mut pages_with_tables, page, table, chart_prose_order)
+    }
+}
+
+priv fn md_group_prose_zone(
+    zone_items: Vec<TextItem>,
+    split_x: f32,
+    page_thresholds: Map<u32, f32>,
+    table_page_set: Vec<u32>,
+    page_chart_map: Map<u32, Vec<(f32, f32, f32, f32)>>,
+) -> Vec<TextLine> {
+    let zone_lines: Vec<TextLine> = []
+    for right_column in [false, true] {
+        let column_items: Vec<TextItem> = []
+        for item in zone_items {
+            if (item.x >= split_x) == right_column { column_items.push(item.clone()) }
+        }
+        if column_items.len() > 0u64 {
+            let grouped = group_prefiltered_items_into_lines_with_thresholds_and_charts(column_items, page_thresholds.clone(), table_page_set.clone(), page_chart_map.clone())
+            for line in grouped { zone_lines.push(line.clone()) }
         }
     }
-    if text_items.len() == 0 { return "" }
+    zone_lines
+}
 
-    let removal = page_number_removal_mask(text_items.clone())
-    if text_items.len() == 0 { return "" }
+pub fn to_markdown_from_items_with_rects_and_lines_full(
+    items: Vec<TextItem>,
+    options: MarkdownOptions,
+    rects: Vec<PdfRect>,
+    pdf_lines: Vec<PdfLine>,
+    document_page_count: u32,
+    struct_roles: Option<Map<u32, Map<i64, StructRole>>>,
+    struct_tables: Vec<StructTable>,
+    page_thresholds: Map<u32, f32>,
+    prefiltered_page_number_pages: Vec<u32>,
+    prefiltered_page_number_mask: Vec<bool>,
+    has_prefiltered_page_number_mask: bool,
+    precomputed_chart_regions: Map<u32, Vec<(f32, f32, f32, f32)>>,
+    has_precomputed_chart_regions: bool,
+) -> str {
+    if items.len() == 0 { return "" }
+    let images: Vec<TextItem> = []
+    let page_image_regions: Map<u32, Vec<(f32, f32, f32, f32)>> = Map.new()
+    let links: Vec<TextItem> = []
+    let text_items: Vec<TextItem> = []
+    let text_item_page_number_mask: Vec<bool> = []
+    for input_index in 0..items.len() {
+        let item = items[input_index]
+        match item.item_type {
+            .Image => {
+                let page = item.page
+                let cur = page_image_regions.lookup(page) ?? []
+                cur.push((item.x, item.y, item.x + item.width, item.y + item.height))
+                page_image_regions.insert(page, cur)
+                if options.include_images { images.push(item.clone()) }
+            },
+            .Link { .. } => { if options.include_links { links.push(item.clone()) } },
+            .Text => {
+                let m = false
+                if has_prefiltered_page_number_mask && input_index < prefiltered_page_number_mask.len() {
+                    m = prefiltered_page_number_mask[input_index]
+                }
+                text_item_page_number_mask.push(m)
+                text_items.push(item.clone())
+            },
+            .FormField => {
+                let m = false
+                if has_prefiltered_page_number_mask && input_index < prefiltered_page_number_mask.len() {
+                    m = prefiltered_page_number_mask[input_index]
+                }
+                text_item_page_number_mask.push(m)
+                text_items.push(item.clone())
+            },
+        }
+    }
 
-    let font_stats = calculate_font_stats_from_items(text_items)
+    let font_stats = calculate_font_stats_from_items(text_items.clone())
     let base_size = match options.base_font_size {
         .Some(b) => b,
         .None => font_stats.most_common_size,
     }
 
-    // Pages in ascending order.
+    let table_items: Vec<u64> = []
+    let page_tables: Vec<(u32, Vec<PositionedMarkdown>)> = []
+    let pages_with_detected_tables: Vec<u32> = []
+    let pages_with_tables: Vec<u32> = []
+
+    let running_furniture = running_furniture_keys(text_items.clone())
+
+    let page_groups: Map<u32, Vec<(u64, TextItem)>> = Map.new()
+    for gi in 0..text_items.len() {
+        let item = text_items[gi]
+        let cur = page_groups.lookup(item.page) ?? []
+        cur.push((gi, item.clone()))
+        page_groups.insert(item.page, cur)
+    }
+
+    let page_chart_map: Map<u32, Vec<(f32, f32, f32, f32)>> = if has_precomputed_chart_regions {
+        precomputed_chart_regions.clone()
+    } else {
+        let pairs = chart_regions_by_page(text_items.clone(), rects.clone(), pdf_lines.clone())
+        let m: Map<u32, Vec<(f32, f32, f32, f32)>> = Map.new()
+        for pair in pairs { m.insert(pair.0, pair.1.clone()) }
+        m
+    }
+
     let pages: Vec<u32> = []
-    for i in 0..text_items.len() {
-        let p = text_items[i].page
+    for gi in 0..text_items.len() {
+        let p = text_items[gi].page
         if !md_contains_u32(pages, p) { pages.push(p) }
     }
     pages.sort()
-    let chart_regions = chart_regions_by_page(text_items.clone(), rects.clone(), pdf_lines.clone())
 
-    let page_tables: Vec<(u32, Vec<PositionedMarkdown>)> = []
+    let page_band_splits: Map<u32, Vec<(f32, f32)>> = Map.new()
+    let page_chart_prose_splits: Map<u32, f32> = Map.new()
+    let page_chart_prose_orders: Map<u32, ChartProseOrder> = Map.new()
+
+    for pi in 0..pages.len() {
+        let page = pages[pi]
+        let group = page_groups.lookup(page) ?? []
+        let page_items: Vec<TextItem> = []
+        for pair in group.clone() { page_items.push(pair.1.clone()) }
+        let page_content_width = content_width(page_items)
+        let chart_regions = page_chart_map.lookup(page) ?? []
+        let page_layout_items = items_outside_chart_regions(page_items, chart_regions)
+        let detected_columns = detect_columns(page_layout_items, page, false).len() >= 2u64
+        let chart_prose_split: Option<f32> = if chart_regions.len() == 1u64 {
+            match chart_page_prose_column_split(page_layout_items) {
+                .Some(split_x) => {
+                    if chart_spans_prose_split(chart_regions[0], split_x) { .Some(split_x) } else { .None }
+                },
+                .None => .None,
+            }
+        } else { .None }
+        let bands: Vec<(f32, f32)> = split_side_by_side(page_items)
+        if bands.len() > 0u64 && rect_cluster_spans_band_boundary(page_items, rects, page, bands) {
+            bands.clear()
+        }
+        if bands.len() == 0u64 {
+            let hint_bands = split_from_hint_regions(page_items, rects, page)
+            if hint_bands.len() > 0u64 {
+                bands = hint_bands.clone()
+                page_band_splits.insert(page, hint_bands)
+            }
+        }
+        let chart_prose_order: Option<ChartProseOrder> = match chart_prose_split {
+            .Some(split_x) => {
+                if chart_regions.len() > 0u64 {
+                    page_chart_prose_splits.insert(page, split_x)
+                    let order = ChartProseOrder { split_x, chart_region: chart_regions[0] }
+                    page_chart_prose_orders.insert(page, order.clone())
+                    .Some(order)
+                } else { .None }
+            },
+            .None => .None,
+        }
+
+        let band_specs: Vec<BandSpec> = []
+        if bands.len() == 0u64 {
+            let identity: Vec<u64> = []
+            for i in 0..page_items.len() { identity.push(i) }
+            let page_rects: Vec<PdfRect> = []
+            for r in rects { if r.page == page { page_rects.push(r) } }
+            let page_lines: Vec<PdfLine> = []
+            for l in pdf_lines { if l.page == page { page_lines.push(l) } }
+            band_specs.push(BandSpec { items: page_items.clone(), index_map: identity, rects: page_rects, lines: page_lines })
+        } else {
+            for bi in 0..bands.len() {
+                let (x_lo, x_hi) = bands[bi]
+                let margin: f32 = 2.0
+                let items_in_band: Vec<TextItem> = []
+                let idx_map: Vec<u64> = []
+                for idx in 0..page_items.len() {
+                    let item = page_items[idx]
+                    if item.x >= x_lo - margin && item.x < x_hi + margin {
+                        items_in_band.push(item.clone())
+                        idx_map.push(idx)
+                    }
+                }
+                band_specs.push(BandSpec {
+                    items: items_in_band,
+                    index_map: idx_map,
+                    rects: filter_rects_to_band(rects, page, x_lo, x_hi),
+                    lines: filter_lines_to_band(pdf_lines, page, x_lo, x_hi),
+                })
+            }
+        }
+        let was_split = band_specs.len() > 1u64
+        let merged_band: BandSpec = if was_split {
+            let identity: Vec<u64> = []
+            for i in 0..page_items.len() { identity.push(i) }
+            let page_rects: Vec<PdfRect> = []
+            for r in rects { if r.page == page { page_rects.push(r) } }
+            let page_lines: Vec<PdfLine> = []
+            for l in pdf_lines { if l.page == page { page_lines.push(l) } }
+            BandSpec { items: page_items.clone(), index_map: identity, rects: page_rects, lines: page_lines }
+        } else {
+            BandSpec { items: [], index_map: [], rects: [], lines: [] }
+        }
+
+        for bi in 0..band_specs.len() {
+            let band_items = band_specs[bi].items.clone()
+            let band_index_map = band_specs[bi].index_map.clone()
+            let band_rects = band_specs[bi].rects.clone()
+            let band_lines = band_specs[bi].lines.clone()
+            if band_items.len() == 0u64 { continue }
+            let rect_claimed: Vec<u64> = []
+            if chart_regions.len() > 0u64 {
+                for idx in 0..band_items.len() {
+                    if item_is_in_chart_region(band_items[idx], chart_regions) { rect_claimed.push(idx) }
+                }
+            }
+
+            if struct_tables.len() > 0u64 {
+                let st_tables = detect_tables_from_struct_tree(band_items, struct_tables, page)
+                for ti in 0..st_tables.len() {
+                    let table = st_tables[ti].clone()
+                    let denom = std.num.max<u64>(band_items.len(), 1u64)
+                    let coverage = table.item_indices.len().to_f32() / denom.to_f32()
+                    if coverage < 0.5 { continue }
+                    for k in 0..table.item_indices.len() {
+                        let idx = table.item_indices[k]
+                        if !md_contains_u64(rect_claimed, idx) { rect_claimed.push(idx) }
+                        if md_band_to_global(idx, band_index_map.clone(), group.clone()) is .Some(g) {
+                            if !md_contains_u64(table_items, g) { table_items.push(g) }
+                        }
+                    }
+                    md_record_table(mut page_tables, mut pages_with_detected_tables, mut pages_with_tables, page, table, chart_prose_order)
+                }
+            }
+
+            let (rect_tables, hint_regions) = detect_tables_from_rects(band_items, band_rects, page)
+            for ti in 0..rect_tables.len() {
+                let table = rect_tables[ti].clone()
+                let overlaps = false
+                if rect_claimed.len() > 0u64 {
+                    for k in 0..table.item_indices.len() {
+                        if md_contains_u64(rect_claimed, table.item_indices[k]) { overlaps = true; break }
+                    }
+                }
+                if overlaps { continue }
+                for k in 0..table.item_indices.len() {
+                    let idx = table.item_indices[k]
+                    if !md_contains_u64(rect_claimed, idx) { rect_claimed.push(idx) }
+                    if md_band_to_global(idx, band_index_map.clone(), group.clone()) is .Some(g) {
+                        if !md_contains_u64(table_items, g) { table_items.push(g) }
+                    }
+                }
+                md_record_table(mut page_tables, mut pages_with_detected_tables, mut pages_with_tables, page, table, chart_prose_order)
+            }
+
+            if rect_claimed.len() == 0u64 {
+                let line_tables = detect_tables_from_lines(band_items, band_lines, page)
+                for ti in 0..line_tables.len() {
+                    let table = line_tables[ti].clone()
+                    for k in 0..table.item_indices.len() {
+                        let idx = table.item_indices[k]
+                        if !md_contains_u64(rect_claimed, idx) { rect_claimed.push(idx) }
+                        if md_band_to_global(idx, band_index_map.clone(), group.clone()) is .Some(g) {
+                            if !md_contains_u64(table_items, g) { table_items.push(g) }
+                        }
+                    }
+                    md_record_table(mut page_tables, mut pages_with_detected_tables, mut pages_with_tables, page, table, chart_prose_order)
+                }
+            }
+
+            if rect_claimed.len() == 0u64 && hint_regions.len() > 0u64 {
+                let padding: f32 = 15.0
+                for hi in 0..hint_regions.len() {
+                    let hint = hint_regions[hi]
+                    if hint.cluster_rects.len() == 0u64 { continue }
+                    let inside_items: Vec<TextItem> = []
+                    let inside_map: Vec<u64> = []
+                    for idx in 0..band_items.len() {
+                        let item = band_items[idx]
+                        if item.y >= hint.y_bottom - padding && item.y <= hint.y_top + padding
+                            && item.x >= hint.x_left - padding && item.x <= hint.x_right + padding
+                        {
+                            inside_items.push(item.clone())
+                            inside_map.push(idx)
+                        }
+                    }
+                    if try_build_rect_guided_table(inside_items, hint.cluster_rects) is .Some(table) {
+                        for k in 0..table.item_indices.len() {
+                            let inside_idx = table.item_indices[k]
+                            if inside_idx < inside_map.len() {
+                                let band_idx = inside_map[inside_idx]
+                                if md_band_to_global(band_idx, band_index_map.clone(), group.clone()) is .Some(g) {
+                                    if !md_contains_u64(table_items, g) { table_items.push(g) }
+                                }
+                            }
+                        }
+                        md_record_table(mut page_tables, mut pages_with_detected_tables, mut pages_with_tables, page, table, chart_prose_order)
+                        for band_idx in inside_map {
+                            if !md_contains_u64(rect_claimed, band_idx) { rect_claimed.push(band_idx) }
+                        }
+                    }
+                }
+            }
+
+            if rect_claimed.len() == 0u64 && hint_regions.len() == 0u64 {
+                let identity_map: Vec<u64> = []
+                for i in 0..band_items.len() { identity_map.push(i) }
+                md_run_heuristic(band_items.clone(), identity_map, 6u64, band_index_map.clone(), group.clone(), page, base_size, page_content_width, was_split, running_furniture.clone(), chart_prose_order, mut table_items, mut page_tables, mut pages_with_detected_tables, mut pages_with_tables)
+            } else if rect_claimed.len() == 0u64 && hint_regions.len() > 0u64 {
+                let padding: f32 = 15.0
+                for hi in 0..hint_regions.len() {
+                    let hint = hint_regions[hi]
+                    let inside_items: Vec<TextItem> = []
+                    let inside_map: Vec<u64> = []
+                    for idx in 0..band_items.len() {
+                        let item = band_items[idx]
+                        if item.y >= hint.y_bottom - padding && item.y <= hint.y_top + padding {
+                            inside_items.push(item.clone())
+                            inside_map.push(idx)
+                        }
+                    }
+                    md_run_heuristic(inside_items, inside_map.clone(), 6u64, band_index_map.clone(), group.clone(), page, base_size, page_content_width, was_split, running_furniture.clone(), chart_prose_order, mut table_items, mut page_tables, mut pages_with_detected_tables, mut pages_with_tables)
+                    for band_idx in inside_map {
+                        if !md_contains_u64(rect_claimed, band_idx) { rect_claimed.push(band_idx) }
+                    }
+                }
+                let outside_items: Vec<TextItem> = []
+                let outside_map: Vec<u64> = []
+                for idx in 0..band_items.len() {
+                    if !md_contains_u64(rect_claimed, idx) {
+                        outside_items.push(band_items[idx].clone())
+                        outside_map.push(idx)
+                    }
+                }
+                md_run_heuristic(outside_items, outside_map, 6u64, band_index_map.clone(), group.clone(), page, base_size, page_content_width, was_split, running_furniture.clone(), chart_prose_order, mut table_items, mut page_tables, mut pages_with_detected_tables, mut pages_with_tables)
+            } else {
+                let unclaimed_items: Vec<TextItem> = []
+                let unclaimed_map: Vec<u64> = []
+                for idx in 0..band_items.len() {
+                    if !md_contains_u64(rect_claimed, idx) {
+                        unclaimed_items.push(band_items[idx].clone())
+                        unclaimed_map.push(idx)
+                    }
+                }
+                md_run_heuristic(unclaimed_items, unclaimed_map, 6u64, band_index_map.clone(), group.clone(), page, base_size, page_content_width, was_split, running_furniture.clone(), chart_prose_order, mut table_items, mut page_tables, mut pages_with_detected_tables, mut pages_with_tables)
+            }
+
+            let band_has_tables = false
+            for idx in 0..band_items.len() {
+                if md_band_to_global(idx, band_index_map.clone(), group.clone()) is .Some(g) {
+                    if md_contains_u64(table_items, g) { band_has_tables = true; break }
+                }
+            }
+            let has_structural_elements = band_rects.len() >= 6u64 || band_lines.len() >= 4u64
+            if !band_has_tables && !has_structural_elements {
+                if try_build_table_from_columns(band_items, page) is .Some(table) {
+                    for k in 0..table.item_indices.len() {
+                        let idx = table.item_indices[k]
+                        if md_band_to_global(idx, band_index_map.clone(), group.clone()) is .Some(g) {
+                            if !md_contains_u64(table_items, g) { table_items.push(g) }
+                        }
+                    }
+                    md_record_table(mut page_tables, mut pages_with_detected_tables, mut pages_with_tables, page, table, chart_prose_order)
+                }
+            }
+        }
+
+        if !md_contains_u32(pages_with_detected_tables, page) {
+            let synth_lines: Vec<PdfLine> = []
+            for r in rects {
+                if r.page != page { continue }
+                let w = r.width
+                let h = r.height
+                let x = r.x
+                let y = r.y
+                if w < 0.0 { x += w; w = -w }
+                if h < 0.0 { y += h; h = -h }
+                if h < 2.0 && w >= 10.0 {
+                    let mid_y = y + h / 2.0
+                    synth_lines.push(PdfLine { x1: x, y1: mid_y, x2: x + w, y2: mid_y, stroke_width: 0.0, page })
+                } else if w < 2.0 && h >= 10.0 {
+                    let mid_x = x + w / 2.0
+                    synth_lines.push(PdfLine { x1: mid_x, y1: y, x2: mid_x, y2: y + h, stroke_width: 0.0, page })
+                }
+            }
+            if synth_lines.len() >= 10u64 {
+                let page_text: Vec<TextItem> = []
+                let page_text_map: Vec<u64> = []
+                for idx in 0..text_items.len() {
+                    let it = text_items[idx]
+                    if it.page == page && !item_is_in_chart_region(it, chart_regions) {
+                        page_text.push(it.clone())
+                        page_text_map.push(idx)
+                    }
+                }
+                let line_tables = detect_tables_from_lines(page_text, synth_lines, page)
+                for ti in 0..line_tables.len() {
+                    let table = line_tables[ti].clone()
+                    for k in 0..table.item_indices.len() {
+                        let idx = table.item_indices[k]
+                        if idx < page_text_map.len() {
+                            let g = page_text_map[idx]
+                            if !md_contains_u64(table_items, g) { table_items.push(g) }
+                        }
+                    }
+                    md_record_table(mut page_tables, mut pages_with_detected_tables, mut pages_with_tables, page, table, chart_prose_order)
+                }
+            }
+        }
+
+        if was_split && !md_contains_u32(pages_with_tables, page) && merged_band.items.len() > 0u64 {
+            let chart_free: Vec<TextItem> = []
+            let chart_free_map: Vec<u64> = []
+            for i in 0..merged_band.items.len() {
+                let it = merged_band.items[i]
+                if !item_is_in_chart_region(it, chart_regions) {
+                    chart_free.push(it.clone())
+                    chart_free_map.push(i)
+                }
+            }
+            let skip_body_font = merged_retry_skips_body_font(detected_columns, chart_regions.len() > 0u64)
+            let heuristic_tables = detect_tables_with_page_width(chart_free, base_size, skip_body_font, page_content_width)
+            for ti in 0..heuristic_tables.len() {
+                let table = heuristic_tables[ti].clone()
+                if chart_regions.len() > 0u64 && is_parallel_prose_table(table) { continue }
+                if is_running_furniture_table(chart_free, table, running_furniture) { continue }
+                for k in 0..table.item_indices.len() {
+                    let idx = table.item_indices[k]
+                    if idx < chart_free_map.len() {
+                        let band_idx = chart_free_map[idx]
+                        if md_band_to_global(band_idx, merged_band.index_map.clone(), group.clone()) is .Some(g) {
+                            if !md_contains_u64(table_items, g) { table_items.push(g) }
+                        }
+                    }
+                }
+                md_record_table(mut page_tables, mut pages_with_detected_tables, mut pages_with_tables, page, table, chart_prose_order)
+            }
+        }
+    }
+
     let page_images: Vec<(u32, Vec<PositionedMarkdown>)> = []
-    for i in 0..images.len() {
-        let img = images[i]
+    for ii in 0..images.len() {
+        let img = images[ii]
         let img_name = img.text
         if img_name.starts_with("[Image: ") && img_name.ends_with("]") {
             img_name = img_name[8..img_name.len() - 1u64]
@@ -125,65 +597,181 @@ pub fn to_markdown_from_items_with_rects_and_lines_context(
         img_md.push("![Image: ")
         img_md.push(img_name)
         img_md.push("](image)\n")
-        md_add_positioned(mut page_images, img.page, PositionedMarkdown { y: img.y, x: img.x, markdown: img_md })
+        let order = page_chart_prose_orders.lookup(img.page)
+        md_add_positioned(mut page_images, img.page, PositionedMarkdown { y: img.y, x: img.x, markdown: img_md, chart_order: order })
     }
 
-    // Detect tables per page, then group the remaining items into lines.
+    let effective_struct_roles: Option<Map<u32, Map<i64, StructRole>>> = match struct_roles {
+        .Some(roles) => {
+            let total = text_items.len()
+            let ok = false
+            if total > 0u64 {
+                let tagged: u64 = 0u64
+                for item in text_items {
+                    if item.mcid is .Some(mcid) {
+                        if roles.lookup(item.page) is .Some(page_roles) {
+                            if page_roles.lookup(mcid) is .Some(_) { tagged += 1u64 }
+                        }
+                    }
+                }
+                ok = tagged.to_f32() / total.to_f32() >= 0.5
+            }
+            if ok { .Some(roles.clone()) } else { .None }
+        },
+        .None => .None,
+    }
+
+    let non_table_items: Vec<(u64, TextItem)> = []
+    for idx in 0..text_items.len() {
+        if !md_contains_u64(table_items, idx) {
+            non_table_items.push((idx, text_items[idx].clone()))
+        }
+    }
+
+    let pages_with_text: Vec<u32> = []
+    for pair in non_table_items.clone() {
+        if !md_contains_u32(pages_with_text, pair.1.page) { pages_with_text.push(pair.1.page) }
+    }
+    for p in prefiltered_page_number_pages {
+        if !md_contains_u32(pages_with_text, p) { pages_with_text.push(p) }
+    }
+    let table_only_pages: Vec<u32> = []
+    for ti in 0..page_tables.len() {
+        let p = page_tables[ti].0
+        if !md_contains_u32(pages_with_text, p) { table_only_pages.push(p) }
+    }
+    let page_tables = merge_continuation_tables(page_tables, table_only_pages)
+
+    let table_page_set: Vec<u32> = []
+    for ti in 0..page_tables.len() {
+        if !md_contains_u32(table_page_set, page_tables[ti].0) { table_page_set.push(page_tables[ti].0) }
+    }
+
+    let non_table_filtered: Vec<TextItem> = []
+    if has_prefiltered_page_number_mask {
+        for pair in non_table_items.clone() {
+            let idx = pair.0
+            let remove = if idx < text_item_page_number_mask.len() { text_item_page_number_mask[idx] } else { false }
+            if !remove { non_table_filtered.push(pair.1.clone()) }
+        }
+    } else {
+        let raw: Vec<TextItem> = []
+        for pair in non_table_items.clone() { raw.push(pair.1.clone()) }
+        let (kept, _pages, _mask) = filter_markdown_page_numbers_with_removed_pages(raw, document_page_count)
+        for item in kept { non_table_filtered.push(item.clone()) }
+    }
+
     let lines: Vec<TextLine> = []
-    let table_pages: Vec<u32> = []
-    for pi in 0..pages.len() {
-        let page = pages[pi]
-        let page_items: Vec<TextItem> = []
-        let page_global: Vec<u64> = []
-        for i in 0..text_items.len() {
-            if text_items[i].page == page {
-                page_items.push(text_items[i].clone())
-                page_global.push(i)
+    if page_band_splits.keys_view().len() == 0u64 && page_chart_prose_splits.keys_view().len() == 0u64 {
+        let grouped = group_prefiltered_items_into_lines_with_thresholds_and_regions(non_table_filtered, page_thresholds, table_page_set, page_chart_map, page_image_regions)
+        for line in grouped { lines.push(line.clone()) }
+    } else {
+        let split_page_items: Map<u32, Vec<TextItem>> = Map.new()
+        let chart_prose_page_items: Map<u32, Vec<TextItem>> = Map.new()
+        let unsplit_items: Vec<TextItem> = []
+        for item in non_table_filtered {
+            if page_chart_prose_splits.lookup(item.page) is .Some(_) {
+                let cur = chart_prose_page_items.lookup(item.page) ?? []
+                cur.push(item.clone())
+                chart_prose_page_items.insert(item.page, cur)
+            } else if page_band_splits.lookup(item.page) is .Some(_) {
+                let cur = split_page_items.lookup(item.page) ?? []
+                cur.push(item.clone())
+                split_page_items.insert(item.page, cur)
+            } else {
+                unsplit_items.push(item.clone())
             }
         }
-        let page_rects: Vec<PdfRect> = []
-        for i in 0..rects.len() {
-            if rects[i].page == page { page_rects.push(rects[i]) }
-        }
-        let page_pdf_lines: Vec<PdfLine> = []
-        for i in 0..pdf_lines.len() {
-            if pdf_lines[i].page == page { page_pdf_lines.push(pdf_lines[i]) }
-        }
-        let page_chart_regions: Vec<(f32, f32, f32, f32)> = []
-        for ci in 0..chart_regions.len() {
-            if chart_regions[ci].0 == page { page_chart_regions = chart_regions[ci].1.clone() }
-        }
-        let (tables, claimed) = detect_page_tables_with_structure(page_items, page_rects, page_pdf_lines, page, base_size, struct_tables.clone(), page_chart_regions)
-        if tables.len() > 0 { table_pages.push(page) }
-        for ti in 0..tables.len() {
-            let table = tables[ti]
-            let md = table_to_markdown(table)
-            if md.len() > 0 {
-                let ty = if table.rows.len() > 0 { table.rows[0] } else { 0.0 }
-                let tx = if table.columns.len() > 0 { table.columns[0] } else { 0.0 }
-                md_add_positioned(mut page_tables, page, PositionedMarkdown { y: ty, x: tx, markdown: md })
+        let all_lines = group_prefiltered_items_into_lines_with_thresholds_and_regions(unsplit_items, page_thresholds.clone(), table_page_set.clone(), page_chart_map.clone(), page_image_regions.clone())
+        let split_pages: Vec<u32> = split_page_items.keys_view().to_vec()
+        split_pages.sort()
+        for page in split_pages {
+            let items = split_page_items.lookup(page) ?? []
+            let bands = page_band_splits.lookup(page) ?? []
+            let page_lines: Vec<TextLine> = []
+            for bi in 0..bands.len() {
+                let (x_lo, x_hi) = bands[bi]
+                let margin: f32 = 2.0
+                let band_items: Vec<TextItem> = []
+                for item in items.clone() {
+                    if item.x >= x_lo - margin && item.x < x_hi + margin { band_items.push(item.clone()) }
+                }
+                if band_items.len() > 0u64 {
+                    let grouped = group_prefiltered_items_into_lines_with_thresholds_and_charts(band_items, page_thresholds.clone(), table_page_set.clone(), page_chart_map.clone())
+                    for line in grouped { page_lines.push(line.clone()) }
+                }
             }
+            page_lines.sort_by { a, b => if a.y > b.y { .Less } else if a.y < b.y { .Greater } else { .Equal } }
+            for line in page_lines { all_lines.push(line.clone()) }
         }
-        let remaining: Vec<TextItem> = []
-        for i in 0..page_items.len() {
-            if md_contains_u64(claimed, i) { continue }
-            let g = if i < page_global.len() { page_global[i] } else { i }
-            if g < removal.len() && removal[g] { continue }
-            remaining.push(page_items[i].clone())
+        let chart_prose_pages: Vec<u32> = chart_prose_page_items.keys_view().to_vec()
+        chart_prose_pages.sort()
+        for page in chart_prose_pages {
+            let remaining = chart_prose_page_items.lookup(page) ?? []
+            let split_x = page_chart_prose_splits.lookup(page) ?? 0.0
+            let chart_regions = page_chart_map.lookup(page) ?? []
+            let chart_y_bands: Vec<(f32, f32)> = []
+            for reg in chart_regions {
+                chart_y_bands.push((reg.1 - CHART_SEPARATOR_PAD, reg.3 + CHART_SEPARATOR_PAD))
+            }
+            chart_y_bands.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
+            let merged_chart_y_bands: Vec<(f32, f32)> = []
+            for band in chart_y_bands {
+                let (low, high) = band
+                let merged = false
+                if merged_chart_y_bands.len() > 0u64 {
+                    let last = merged_chart_y_bands.len() - 1u64
+                    if high >= merged_chart_y_bands[last].0 {
+                        merged_chart_y_bands[last].0 = std.f32.min(merged_chart_y_bands[last].0, low)
+                        merged_chart_y_bands[last].1 = std.f32.max(merged_chart_y_bands[last].1, high)
+                        merged = true
+                    }
+                }
+                if !merged { merged_chart_y_bands.push((low, high)) }
+            }
+            let remaining_items = remaining.clone()
+            for band in merged_chart_y_bands {
+                let (low, high) = band
+                let above: Vec<TextItem> = []
+                let at_or_below: Vec<TextItem> = []
+                for item in remaining_items.clone() {
+                    if item.y > high && !item_is_in_chart_region(item, chart_regions) { above.push(item.clone()) }
+                    else { at_or_below.push(item.clone()) }
+                }
+                let zone_lines = md_group_prose_zone(above, split_x, page_thresholds.clone(), table_page_set.clone(), page_chart_map.clone())
+                for line in zone_lines { all_lines.push(line.clone()) }
+                let chart_zone: Vec<TextItem> = []
+                let below: Vec<TextItem> = []
+                for item in at_or_below {
+                    if item.y >= low || item_is_in_chart_region(item, chart_regions) { chart_zone.push(item.clone()) }
+                    else { below.push(item.clone()) }
+                }
+                let grouped = group_prefiltered_items_into_lines_with_thresholds_and_charts(chart_zone, page_thresholds.clone(), table_page_set.clone(), page_chart_map.clone())
+                for line in grouped { all_lines.push(line.clone()) }
+                remaining_items = below
+            }
+            let zone_lines = md_group_prose_zone(remaining_items, split_x, page_thresholds.clone(), table_page_set.clone(), page_chart_map.clone())
+            for line in zone_lines { all_lines.push(line.clone()) }
         }
-        let page_lines = group_into_lines_layout_with_tables(remaining, table_pages.clone())
-        for li in 0..page_lines.len() {
-            lines.push(page_lines[li].clone())
-        }
+        all_lines.sort_by { a, b => if a.page < b.page { .Less } else if a.page > b.page { .Greater } else { .Equal } }
+        for line in all_lines { lines.push(line.clone()) }
     }
 
-    let lines = if options.strip_headers_footers {
-        strip_header_footer_lines(lines, page_count)
+    let final_lines = if options.strip_headers_footers {
+        strip_header_footer_lines(lines, document_page_count)
     } else {
         lines
     }
 
-    to_markdown_from_lines_with_tables_and_images_roles(lines, options, page_tables, page_images, struct_roles)
+    let band_split_page_set: Vec<u32> = []
+    for p in page_band_splits.keys_view().to_vec() {
+        if !md_contains_u32(band_split_page_set, p) { band_split_page_set.push(p) }
+    }
+    for p in page_chart_prose_splits.keys_view().to_vec() {
+        if !md_contains_u32(band_split_page_set, p) { band_split_page_set.push(p) }
+    }
+
+    to_markdown_from_lines_with_tables_and_images_full(final_lines, options, page_tables, page_images, page_chart_map, band_split_page_set, effective_struct_roles)
 }
 
 priv fn md_contains_u32(v: Vec<u32>, x: u32) -> bool {
@@ -661,4 +1249,672 @@ pub fn chart_regions_by_page(items: [TextItem], rects: [PdfRect], lines: [PdfLin
         if regions.len() > 0 { out.push((page, regions)) }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Side-by-side layout, hint regions, band filtering, furniture, prose tables
+// Ported from reference/pdf-inspector/src/markdown/mod.rs.
+// ---------------------------------------------------------------------------
+
+pub fn split_side_by_side(items: [TextItem]) -> Vec<(f32, f32)> {
+    if items.len() < 40u64 { return [] }
+    let xs: Vec<f32> = []
+    for item in items { xs.push(item.x) }
+    xs.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let x_min = xs[0]
+    let x_max = xs[xs.len() - 1u64]
+    let x_range = x_max - x_min
+    let center_lo = x_min + x_range * 0.2
+    let center_hi = x_min + x_range * 0.8
+    let candidates: Vec<f32> = []
+    for i in 1..xs.len() {
+        let gap = xs[i] - xs[i - 1u64]
+        let split_x = (xs[i - 1u64] + xs[i]) / 2.0
+        if gap >= 30.0
+            && i >= 20u64
+            && (xs.len() - i) >= 20u64
+            && split_x >= center_lo
+            && split_x <= center_hi
+        {
+            candidates.push(split_x)
+        }
+    }
+    if candidates.len() == 0u64 { return [] }
+    let min_side = items.len() / 5u64
+    let best_split: f32 = 0.0
+    let best_crossing: Option<u64> = .None
+    for split_x in candidates {
+        let left_count: u64 = 0u64
+        for item in items {
+            if item.x + item.width / 2.0 < split_x { left_count += 1u64 }
+        }
+        let right_count = items.len() - left_count
+        if std.num.min<u64>(left_count, right_count) < min_side { continue }
+        let crossing: u64 = 0u64
+        for item in items {
+            if item.x < split_x && (item.x + item.width) > split_x { crossing += 1u64 }
+        }
+        if best_crossing is .None || crossing < (best_crossing ?? 0u64) {
+            best_crossing = .Some(crossing)
+            best_split = split_x
+        }
+    }
+    let .Some(best_crossing_val) = best_crossing else { return [] }
+    let max_crossing = std.num.max<u64>(items.len() / 20u64, 2u64)
+    if best_crossing_val > max_crossing { return [] }
+    let balanced_positions: Vec<f32> = []
+    for split_x in candidates {
+        let left_count: u64 = 0u64
+        for item in items {
+            if item.x + item.width / 2.0 < split_x { left_count += 1u64 }
+        }
+        let right_count = items.len() - left_count
+        if std.num.min<u64>(left_count, right_count) >= min_side { balanced_positions.push(split_x) }
+    }
+    balanced_positions.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let deduped: Vec<f32> = []
+    for sx in balanced_positions {
+        if deduped.len() == 0 || std.f32.abs(sx - deduped[deduped.len() - 1u64]) >= 50.0 {
+            deduped.push(sx)
+        }
+    }
+    if deduped.len() > 1u64 { return [] }
+
+    let left_items: Vec<TextItem> = []
+    let right_items: Vec<TextItem> = []
+    for item in items {
+        if item.x + item.width / 2.0 < best_split { left_items.push(item.clone()) }
+        else { right_items.push(item.clone()) }
+    }
+    if left_items.len() > 0u64 && right_items.len() > 0u64 {
+        let left_numeric: u64 = 0u64
+        for item in left_items { if md_is_numeric_item(item) { left_numeric += 1u64 } }
+        let right_numeric: u64 = 0u64
+        for item in right_items { if md_is_numeric_item(item) { right_numeric += 1u64 } }
+        let left_ratio = left_numeric.to_f32() / left_items.len().to_f32()
+        let right_ratio = right_numeric.to_f32() / right_items.len().to_f32()
+        if left_ratio < 0.30 && right_ratio >= 0.70 {
+            let y_tol: f32 = 5.0
+            let y_matches: u64 = 0u64
+            for ri in right_items {
+                let hit = false
+                for li in left_items {
+                    if std.f32.abs(li.y - ri.y) < y_tol { hit = true; break }
+                }
+                if hit { y_matches += 1u64 }
+            }
+            if y_matches.to_f32() / right_items.len().to_f32() >= 0.5 { return [] }
+        }
+    }
+    let out: Vec<(f32, f32)> = []
+    out.push((x_min, best_split))
+    out.push((best_split, x_max))
+    out
+}
+
+priv fn md_is_numeric_item(item: TextItem) -> bool {
+    let text = item.text.trim()
+    if text.len() == 0 { return false }
+    let data_chars: u64 = 0u64
+    let total: u64 = 0u64
+    for c in text.chars() {
+        total += 1u64
+        if (c >= 48u32 && c <= 57u32)
+            || c == 44u32 || c == 46u32 || c == 45u32 || c == 43u32 || c == 37u32
+            || c == 0x20ACu32 || c == 36u32 || c == 0xA3u32 || c == 0xA5u32
+            || c == 40u32 || c == 41u32
+        {
+            data_chars += 1u64
+        }
+    }
+    data_chars.to_f32() / total.to_f32() >= 0.6
+}
+
+pub fn rect_cluster_spans_band_boundary(
+    items: [TextItem],
+    rects: [PdfRect],
+    page: u32,
+    bands: [(f32, f32)],
+) -> bool {
+    if bands.len() < 2u64 { return false }
+    let page_rects: Vec<(f32, f32, f32, f32)> = []
+    for r in rects {
+        if r.page != page { continue }
+        let x = if r.width < 0.0 { r.x + r.width } else { r.x }
+        let w = if r.width < 0.0 { -r.width } else { r.width }
+        let y = if r.height < 0.0 { r.y + r.height } else { r.y }
+        let h = if r.height < 0.0 { -r.height } else { r.height }
+        page_rects.push((x, y, w, h))
+    }
+    if page_rects.len() < 6u64 { return false }
+    let clusters = cluster_rects(page_rects, 3.0, 6)
+    let boundaries: Vec<f32> = []
+    for bi in 0..(bands.len() - 1u64) { boundaries.push(bands[bi].1) }
+    for b in boundaries {
+        let table_y_ranges: Vec<(f32, f32)> = []
+        for cluster in clusters {
+            let x0: f32 = std.f32.INFINITY
+            let y0: f32 = std.f32.INFINITY
+            let x1: f32 = std.f32.NEG_INFINITY
+            let y1: f32 = std.f32.NEG_INFINITY
+            for idx in cluster {
+                let (x, y, w, h) = page_rects[idx]
+                if x < x0 { x0 = x }
+                if y < y0 { y0 = y }
+                if x + w > x1 { x1 = x + w }
+                if y + h > y1 { y1 = y + h }
+            }
+            let spans = x0 < b - 20.0 && x1 > b + 20.0
+            let ends_at = x1 >= b - 60.0 && x1 <= b + 10.0 && x0 <= b
+            if !spans && !ends_at { continue }
+            let row_ys: Vec<f32> = []
+            for it in items {
+                let cx = it.x + it.width / 2.0
+                if it.page == page
+                    && cx > x0
+                    && cx < x1
+                    && it.y >= y0 - 2.0
+                    && it.y <= y1 + 2.0
+                {
+                    let seen = false
+                    for y in row_ys { if std.f32.abs(y - it.y) <= 2.0 { seen = true; break } }
+                    if !seen { row_ys.push(it.y) }
+                }
+            }
+            if row_ys.len() < 2u64 { continue }
+            let far_aligned_rows: u64 = 0u64
+            for y in row_ys {
+                let hit = false
+                for it in items {
+                    if it.page == page
+                        && it.x + it.width / 2.0 > b
+                        && it.width <= 150.0
+                        && std.f32.abs(it.y - y) <= 2.0
+                    {
+                        hit = true
+                        break
+                    }
+                }
+                if hit { far_aligned_rows += 1u64 }
+            }
+            if far_aligned_rows >= 2u64 && far_aligned_rows * 2u64 >= row_ys.len() {
+                table_y_ranges.push((y0, y1))
+            }
+        }
+        if table_y_ranges.len() == 0u64 { continue }
+        let far: Vec<TextItem> = []
+        for it in items {
+            if it.page == page && it.x + it.width / 2.0 > b { far.push(it.clone()) }
+        }
+        if far.len() == 0u64 { continue }
+        let inside: u64 = 0u64
+        for it in far {
+            for range in table_y_ranges {
+                if it.y >= range.0 - 2.0 && it.y <= range.1 + 2.0 { inside += 1u64; break }
+            }
+        }
+        if inside * 10u64 >= far.len() * 6u64 { return true }
+    }
+    false
+}
+
+pub fn split_from_hint_regions(items: [TextItem], rects: [PdfRect], page: u32) -> Vec<(f32, f32)> {
+    let page_rects: Vec<(f32, f32, f32, f32)> = []
+    for r in rects {
+        if r.page != page { continue }
+        let x = if r.width < 0.0 { r.x + r.width } else { r.x }
+        let w = if r.width < 0.0 { -r.width } else { r.width }
+        let y = if r.height < 0.0 { r.y + r.height } else { r.y }
+        let h = if r.height < 0.0 { -r.height } else { r.height }
+        if w < 5.0 || h < 5.0 { continue }
+        page_rects.push((x, y, w, h))
+    }
+    if page_rects.len() < 60u64 { return [] }
+    let widths: Vec<f32> = []
+    for r in page_rects { widths.push(r.2) }
+    widths.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let median_width = widths[widths.len() / 2u64]
+    let kept: Vec<(f32, f32, f32, f32)> = []
+    for r in page_rects { if r.2 <= median_width * 10.0 { kept.push(r) } }
+    let clusters = cluster_rects(kept, 3.0, 6)
+    if clusters.len() < 4u64 { return [] }
+    let hints: Vec<RectHintRegion> = []
+    for cluster in clusters {
+        if cluster.len() < 30u64 { continue }
+        let x_left: f32 = std.f32.INFINITY
+        let x_right: f32 = std.f32.NEG_INFINITY
+        let y_bottom: f32 = std.f32.INFINITY
+        let y_top: f32 = std.f32.NEG_INFINITY
+        for idx in cluster {
+            let (x, y, w, h) = kept[idx]
+            if x < x_left { x_left = x }
+            if x + w > x_right { x_right = x + w }
+            if y < y_bottom { y_bottom = y }
+            if y + h > y_top { y_top = y + h }
+        }
+        let w = x_right - x_left
+        let h = y_top - y_bottom
+        if w >= 30.0 && w <= 400.0 && h >= 10.0 && h <= 400.0 {
+            hints.push(RectHintRegion { y_top, y_bottom, x_left, x_right, cluster_rects: [] })
+        }
+    }
+    if hints.len() < 4u64 { return [] }
+    let x_min: f32 = 0.0
+    let x_max: f32 = 800.0
+    let has_x = false
+    let lo: f32 = std.f32.INFINITY
+    let hi: f32 = std.f32.NEG_INFINITY
+    for i in 0..items.len() {
+        if items[i].x < lo { lo = items[i].x }
+        if items[i].x + items[i].width > hi { hi = items[i].x + items[i].width }
+        has_x = true
+    }
+    let page_x_mid = if has_x { (lo + hi) / 2.0 } else { (x_min + x_max) / 2.0 }
+    let pair_count: u64 = 0u64
+    for i in 0..hints.len() {
+        let a = hints[i]
+        for j in (i + 1u64)..hints.len() {
+            let b = hints[j]
+            let y_overlap = std.f32.min(a.y_top, b.y_top) - std.f32.max(a.y_bottom, b.y_bottom)
+            let y_min_span = std.f32.min(a.y_top - a.y_bottom, b.y_top - b.y_bottom)
+            if y_overlap > y_min_span * 0.5 {
+                let a_center = (a.x_left + a.x_right) / 2.0
+                let b_center = (b.x_left + b.x_right) / 2.0
+                if (a_center < page_x_mid) != (b_center < page_x_mid) { pair_count += 1u64 }
+            }
+        }
+    }
+    if pair_count < 3u64 { return [] }
+    let max_left_x: Option<f32> = .None
+    let min_right_x: Option<f32> = .None
+    for h in hints {
+        let center = (h.x_left + h.x_right) / 2.0
+        if center < page_x_mid {
+            if max_left_x is .None || h.x_right > (max_left_x ?? 0.0) { max_left_x = .Some(h.x_right) }
+        } else {
+            if min_right_x is .None || h.x_left < (min_right_x ?? 0.0) { min_right_x = .Some(h.x_left) }
+        }
+    }
+    if max_left_x is .Some(left_edge) && min_right_x is .Some(right_edge) {
+        let split_x = (left_edge + right_edge) / 2.0
+        let out: Vec<(f32, f32)> = []
+        out.push((lo, split_x))
+        out.push((split_x, hi))
+        return out
+    }
+    []
+}
+
+pub fn filter_rects_to_band(rects: [PdfRect], page: u32, x_lo: f32, x_hi: f32) -> Vec<PdfRect> {
+    let band_width = x_hi - x_lo
+    let out: Vec<PdfRect> = []
+    for r in rects {
+        if r.page != page { continue }
+        let rx_min = if r.width >= 0.0 { r.x } else { r.x + r.width }
+        let rx_max = if r.width >= 0.0 { r.x + r.width } else { r.x }
+        let rw = rx_max - rx_min
+        let overlap = std.f32.min(rx_max, x_hi) - std.f32.max(rx_min, x_lo)
+        if overlap <= 0.0 { continue }
+        if rw < band_width * 0.7 {
+            out.push(r)
+        } else if overlap >= rw * 0.7 {
+            out.push(r)
+        }
+    }
+    out
+}
+
+pub fn filter_lines_to_band(lines: [PdfLine], page: u32, x_lo: f32, x_hi: f32) -> Vec<PdfLine> {
+    let out: Vec<PdfLine> = []
+    for l in lines {
+        if l.page != page { continue }
+        let lx_min = std.f32.min(l.x1, l.x2)
+        let lx_max = std.f32.max(l.x1, l.x2)
+        if lx_max > x_lo && lx_min < x_hi { out.push(l) }
+    }
+    out
+}
+
+pub fn furniture_key(item: TextItem) -> (str, i32, i32) {
+    (item.text.trim().clone(), std.f32.round(item.x * 2.0).to_i32(), std.f32.round(item.y * 2.0).to_i32())
+}
+
+pub fn running_furniture_keys(items: [TextItem]) -> Vec<(str, i32, i32)> {
+    let page_extent: Map<u32, (f32, f32)> = Map.new()
+    for item in items {
+        if item.text.trim().len() == 0 { continue }
+        let page = item.page
+        if page_extent.lookup(page) is .Some(ext) {
+            page_extent.insert(page, (std.f32.min(ext.0, item.y), std.f32.max(ext.1, item.y)))
+        } else {
+            page_extent.insert(page, (item.y, item.y))
+        }
+    }
+    let pages_by_key: Map<(str, i32, i32), Vec<u32>> = Map.new()
+    for item in items {
+        if item.text.trim().len() == 0 { continue }
+        let .Some(ext) = page_extent.lookup(item.page) else { continue }
+        let extent = ext.1 - ext.0
+        if extent <= 0.0 { continue }
+        let band = extent * 0.2
+        if item.y > ext.0 + band && item.y < ext.1 - band { continue }
+        let key = furniture_key(item)
+        let pages = pages_by_key.lookup(key) ?? []
+        let seen = false
+        for p in pages { if p == item.page { seen = true; break } }
+        if !seen { pages.push(item.page) }
+        pages_by_key.insert(key, pages)
+    }
+    let out: Vec<(str, i32, i32)> = []
+    for key in pages_by_key.keys_view().to_vec() {
+        let pages = pages_by_key.lookup(key) ?? []
+        if pages.len() >= 3u64 { out.push(key.clone()) }
+    }
+    out
+}
+
+pub fn is_running_furniture_table(
+    detection_items: [TextItem],
+    table: Table,
+    running: [(str, i32, i32)],
+) -> bool {
+    if running.len() == 0u64 { return false }
+    let total: u64 = 0u64
+    let furniture: u64 = 0u64
+    for idx in table.item_indices {
+        if idx >= detection_items.len() { continue }
+        let item = detection_items[idx]
+        if item.text.trim().len() == 0 { continue }
+        total += 1u64
+        let key = furniture_key(item)
+        for r in running {
+            if r.0 == key.0 && r.1 == key.1 && r.2 == key.2 {
+                furniture += 1u64
+                break
+            }
+        }
+    }
+    total > 0u64 && furniture.to_f32() >= total.to_f32() * 0.8
+}
+
+pub fn looks_like_numbered_section_heading(text: str) -> bool {
+    let trimmed = text.trim()
+    let ws: Option<u64> = .None
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { ws = .Some(i); break }
+    }
+    let .Some(wi) = ws else { return false }
+    let prefix_raw = trimmed[0..wi]
+    let title_raw = trimmed[wi..].trim()
+    let prefix_len = prefix_raw.len()
+    while prefix_len > 0u64 && prefix_raw.byte(prefix_len - 1u64) == 46u8 { prefix_len -= 1u64 }
+    let prefix = prefix_raw[0..prefix_len].clone()
+    let group_count: u64 = 0u64
+    let groups = prefix.split(".")
+    for group in groups {
+        if group.len() == 0u64 || group.len() > 3u64 { return false }
+        for c in group.chars() { if !(c >= 48u32 && c <= 57u32) { return false } }
+        group_count += 1u64
+    }
+    if !(group_count >= 1u64 && group_count <= 4u64) { return false }
+    if title_raw.split_whitespace().len() < 3u64 { return false }
+    let first_alpha: Option<u32> = .None
+    for c in title_raw.chars() {
+        if std.text.is_alphabetic(c) { first_alpha = .Some(c); break }
+    }
+    match first_alpha {
+        .Some(c) => layout_is_uppercase(c),
+        .None => false,
+    }
+}
+
+pub fn is_cross_row_prose_continuation(previous_in: str, current_in: str) -> bool {
+    let previous = previous_in.trim()
+    let current = current_in.trim()
+    if previous.len() == 0u64 || current.len() == 0u64 { return false }
+    let prev_len = previous.len()
+    while prev_len > 0u64 {
+        let b = previous.byte(prev_len - 1u64)
+        if b == 34u8 || b == 39u8 || b == 41u8 || b == 93u8 { prev_len -= 1u64; continue }
+        if prev_len >= 3u64 && previous.byte(prev_len - 3u64) == 0xE2u8 && previous.byte(prev_len - 2u64) == 0x80u8 && previous.byte(prev_len - 1u64) == 0x9Du8 {
+            prev_len -= 3u64
+            continue
+        }
+        break
+    }
+    if prev_len == 0u64 { return false }
+    let last = previous.byte(prev_len - 1u64)
+    let previous_is_open = !(last == 46u8 || last == 33u8 || last == 63u8 || last == 58u8 || last == 59u8)
+    let current_starts_as_continuation = false
+    for c in current.chars() {
+        if std.text.is_alphabetic(c) {
+            current_starts_as_continuation = layout_is_lowercase(c)
+            break
+        }
+    }
+    previous_is_open && current_starts_as_continuation
+}
+
+pub fn merged_retry_skips_body_font(detected_columns: bool, has_chart_regions: bool) -> bool {
+    detected_columns && !has_chart_regions
+}
+
+priv fn md_count_true(v: [bool]) -> u64 {
+    let n: u64 = 0u64
+    for x in v { if x { n += 1u64 } }
+    n
+}
+
+priv fn md_is_ordinal_marker(cell: str) -> bool {
+    let t = cell.trim()
+    if t.len() == 0u64 || t.len() > 4u64 { return false }
+    let last = t.byte(t.len() - 1u64)
+    if !(last == 46u8 || last == 41u8) { return false }
+    let body = t[0..t.len() - 1u64]
+    if body.len() == 0u64 { return false }
+    for c in body.chars() { if !(c >= 48u32 && c <= 57u32) { return false } }
+    true
+}
+
+pub fn is_parallel_prose_table(table: Table) -> bool {
+    if !(table.kind is .Data) { return false }
+    if !(table.columns.len() >= 2u64 && table.columns.len() <= 6u64) { return false }
+    if table.rows.len() < 3u64 { return false }
+    let non_empty: u64 = 0u64
+    let long_prose: u64 = 0u64
+    let rows_with_parallel_prose: u64 = 0u64
+    let occupied_rows: u64 = 0u64
+    let has_numbered_section_heading = false
+    for row in table.cells {
+        for cell in row {
+            if looks_like_numbered_section_heading(cell) { has_numbered_section_heading = true }
+        }
+    }
+    let has_compact_header = false
+    let found_header_row = false
+    for row in table.cells {
+        if found_header_row { break }
+        let any_non_empty = false
+        for cell in row { if cell.trim().len() > 0u64 { any_non_empty = true; break } }
+        if !any_non_empty { continue }
+        found_header_row = true
+        let filled: Vec<str> = []
+        for cell in row { if cell.trim().len() > 0u64 { filled.push(cell.clone()) } }
+        if filled.len() >= 2u64 {
+            let all_short = true
+            for cell in filled {
+                if cell.split_whitespace().len() > 4u64 || std.text.char_count(cell.trim()) > 28u64 {
+                    all_short = false
+                    break
+                }
+            }
+            has_compact_header = all_short
+        }
+    }
+    for row in table.cells {
+        let row_long_prose: u64 = 0u64
+        let row_non_empty: u64 = 0u64
+        for cell in row {
+            let text = cell.trim()
+            if text.len() == 0u64 { continue }
+            non_empty += 1u64
+            row_non_empty += 1u64
+            let chars: u64 = 0u64
+            let alphabetic: u64 = 0u64
+            for ch in text.chars() {
+                if !std.text.is_whitespace(ch) { chars += 1u64 }
+                if std.text.is_alphabetic(ch) { alphabetic += 1u64 }
+            }
+            let words = text.split_whitespace().len()
+            if chars >= 28u64 && words >= 5u64 && alphabetic * 5u64 >= chars * 3u64 {
+                long_prose += 1u64
+                row_long_prose += 1u64
+            }
+        }
+        if row_long_prose >= 2u64 { rows_with_parallel_prose += 1u64 }
+        if row_non_empty > 0u64 { occupied_rows += 1u64 }
+    }
+    let continuation_fragments: u64 = 0u64
+    let continuation_columns: Vec<bool> = Vec.filled(table.columns.len(), false)
+    for column in 0..table.columns.len() {
+        let previous_non_empty: Option<str> = .None
+        for row in table.cells {
+            let current = if column < row.len() { row[column].clone() } else { "" }
+            if current.trim().len() == 0u64 { continue }
+            if previous_non_empty is .Some(prev) {
+                if is_cross_row_prose_continuation(prev, current) {
+                    continuation_fragments += 1u64
+                    continuation_columns[column] = true
+                }
+            }
+            previous_non_empty = .Some(current)
+        }
+    }
+    let header_blocks = has_compact_header && continuation_fragments <= table.cells.len()
+    let single_token_alpha: u64 = 0u64
+    for row in table.cells {
+        for cell in row {
+            let t = cell.trim()
+            if t.len() == 0u64 { continue }
+            if t.split_whitespace().len() == 1u64 {
+                let alpha: u64 = 0u64
+                let total: u64 = 0u64
+                for c in t.chars() {
+                    total += 1u64
+                    if std.text.is_alphabetic(c) { alpha += 1u64 }
+                }
+                if alpha * 2u64 >= std.num.max<u64>(total, 1u64) { single_token_alpha += 1u64 }
+            }
+        }
+    }
+    let distinct_cells: Vec<str> = []
+    for row in table.cells {
+        for cell in row {
+            let c = layout_ascii_lower(cell.trim())
+            if c.len() == 0u64 { continue }
+            let seen = false
+            for d in distinct_cells { if d == c { seen = true; break } }
+            if !seen { distinct_cells.push(c) }
+        }
+    }
+    let mostly_distinct = distinct_cells.len() * 4u64 >= non_empty * 3u64
+    let total_cells = table.cells.len() * table.columns.len()
+    let cont_cols = md_count_true(continuation_columns)
+    let word_fragment_grid = !header_blocks
+        && table.columns.len() >= 4u64
+        && non_empty >= 8u64
+        && (non_empty < total_cells || (mostly_distinct && continuation_fragments > table.cells.len() * 2u64))
+        && single_token_alpha * 4u64 >= non_empty * 3u64
+        && continuation_fragments >= 4u64
+        && cont_cols >= 2u64
+    let first_column_list_shape = {
+        let markers: u64 = 0u64
+        let filled: u64 = 0u64
+        for row in table.cells {
+            let first = if row.len() > 0u64 { row[0].trim() } else { "" }
+            if first.len() == 0u64 { continue }
+            filled += 1u64
+            let is_marker = md_is_ordinal_marker(first)
+            if !is_marker {
+                let words = first.split_whitespace()
+                if words.len() > 0u64 { is_marker = md_is_ordinal_marker(words[0]) }
+            }
+            if is_marker { markers += 1u64 }
+        }
+        filled >= 4u64 && markers * 10u64 >= filled * 7u64
+    }
+    let ordinal_header_blocks = header_blocks && !first_column_list_shape
+    let ordinal_list = {
+        let markers: u64 = 0u64
+        let filled_first: u64 = 0u64
+        if !ordinal_header_blocks && table.columns.len() == 2u64 && table.cells.len() >= 4u64 {
+            for row in table.cells {
+                let first = if row.len() > 0u64 { row[0].trim() } else { "" }
+                if first.len() == 0u64 { continue }
+                filled_first += 1u64
+                if md_is_ordinal_marker(first) { markers += 1u64 }
+            }
+        }
+        filled_first >= 4u64 && markers * 10u64 >= filled_first * 7u64
+    }
+    let is_parallel = !header_blocks
+        && non_empty >= 5u64
+        && non_empty < total_cells
+        && long_prose >= 4u64
+        && long_prose * 5u64 >= non_empty * 3u64
+        && ((rows_with_parallel_prose >= 2u64 && rows_with_parallel_prose * 2u64 >= occupied_rows)
+            || (rows_with_parallel_prose >= 1u64 && has_numbered_section_heading))
+        && continuation_fragments >= 3u64
+        && cont_cols >= 2u64
+    let not_fully_populated = non_empty < total_cells
+    let tiny_grid_weave = !header_blocks
+        && table.cells.len() <= 4u64
+        && not_fully_populated
+        && long_prose >= 4u64
+        && continuation_fragments >= 2u64
+        && cont_cols >= 2u64
+    let continuation_dominated = !header_blocks
+        && not_fully_populated
+        && long_prose >= 4u64
+        && long_prose * 10u64 >= non_empty
+        && continuation_fragments > std.num.max<u64>(table.cells.len(), 7u64)
+        && cont_cols >= 3u64
+    let ordinal_prefix_list = {
+        let values: Vec<u32> = []
+        let filled_first: u64 = 0u64
+        if !ordinal_header_blocks && table.columns.len() == 2u64 && table.cells.len() >= 4u64 {
+            for row in table.cells {
+                let first = if row.len() > 0u64 { row[0].trim() } else { "" }
+                if first.len() == 0u64 { continue }
+                filled_first += 1u64
+                let ws: Option<u64> = .None
+                for i in 0..first.len() {
+                    let b = first.byte(i)
+                    if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { ws = .Some(i); break }
+                }
+                let marker = match ws { .Some(wi) => first[0..wi], .None => first }
+                let rest = match ws { .Some(wi) => first[wi..].trim(), .None => "" }
+                if marker.len() > 0u64 && marker.len() <= 4u64 {
+                    let last = marker.byte(marker.len() - 1u64)
+                    if last == 46u8 || last == 41u8 {
+                        let body = marker[0..marker.len() - 1u64]
+                        let all_digits = body.len() > 0u64
+                        for c in body.chars() { if !(c >= 48u32 && c <= 57u32) { all_digits = false; break } }
+                        if all_digits && rest.split_whitespace().len() >= 2u64 {
+                            let v: u32 = 0u32
+                            for c in body.chars() { v = v * 10u32 + (c - 48u32) }
+                            values.push(v)
+                        }
+                    }
+                }
+            }
+        }
+        let monotone = true
+        for i in 1..values.len() {
+            if values[i] < values[i - 1u64] { monotone = false; break }
+        }
+        filled_first >= 4u64 && values.len() * 10u64 >= filled_first * 7u64 && monotone
+    }
+    is_parallel || word_fragment_grid || ordinal_list || ordinal_prefix_list || tiny_grid_weave || continuation_dominated
 }
