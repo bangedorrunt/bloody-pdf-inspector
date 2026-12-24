@@ -420,33 +420,7 @@ priv fn print_layout_info(layout: LayoutComplexity) needs { std.sys.Stdio } {
 }
 
 priv fn extract_items_with_links_and_forms(path: str, page_filter: Option<Vec<u32>>, password: Option<str>) -> Result<Vec<TextItem>, PdfError> needs { std.sys.Fs } {
-    let bytes = match read_input(path) {
-        .Ok(b) => b,
-        .Err(m) => return .Err(.Io { message: m }),
-    }
-    let loaded: Result<PdfDoc, PdfError> = load_pdf_mem_with_password(bytes, password)
-    match loaded {
-        .Err(e) => .Err(e),
-        .Ok(doc) => {
-            let ex = extract_document(mut doc, page_filter)
-            let has_links = false
-            let has_forms = false
-            for i in 0..ex.items.len() {
-                if ex.items[i].item_type is .Link { has_links = true }
-                if ex.items[i].item_type is .FormField { has_forms = true }
-            }
-            let items = ex.items
-            if !has_links {
-                let links = extract_document_links(mut doc, page_filter)
-                items = merge_page_links(items, links)
-            }
-            if !has_forms {
-                let forms = extract_document_form_fields(mut doc, page_filter)
-                for i in 0..forms.len() { items.push(forms[i].clone()) }
-            }
-            .Ok(items)
-        },
-    }
+    extract_text_with_positions_pages_with_password(path, page_filter, password)
 }
 
 priv fn cmd_pdf2md(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {

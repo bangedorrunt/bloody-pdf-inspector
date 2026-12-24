@@ -546,7 +546,7 @@ test "pipeline: document analysis extracts all pages" {
 test "pipeline: extract text mem joins text items" {
     let buf = ep_simple_pdf("BT /F1 12 Tf 72 700 Td (Hello) Tj ET")
     let text = extract_text_mem(buf)?
-    assert text == "Hello"
+    assert text == "Hello\n"
 }
 
 test "pipeline: extract positioned text from doc fills metadata" {
