@@ -72,11 +72,10 @@ priv fn underline_is_inline_script(rule: UnderlineRule, candidate: TextItem, par
     if candidate.font_size <= 0.0 { return false }
     if candidate.font_size >= parent.font_size * 0.75 { return false }
     if candidate.text.len() > 4u64 { return false }
-    let all_digits = true
-    for c in candidate.text.chars() {
+    let all_digits = for c in candidate.text.chars() {
         let u = char_u32(c)
-        if u < 48u32 || u > 57u32 { all_digits = false; break }
-    }
+        if u < 48u32 || u > 57u32 { break false }
+    } else { true }
     if !all_digits { return false }
     if std.f32.abs(candidate.y - parent.y) > 5.0 { return false }
     let parent_ends_with_letter = false
@@ -370,13 +369,12 @@ priv fn underline_snug_strike_owner_indices(rule: UnderlineRule, items: [TextIte
         }
         let pad = std.f32.max(max_fs * 0.75, 4.0)
         if rule.x1 < x1 - pad || rule.x2 > x2 + pad { continue }
-        let contiguous = true
-        for k in 0..deduped.len() - 1u64 {
+        let contiguous = for k in 0..deduped.len() - 1u64 {
             let left = items[deduped[k]]
             let right = items[deduped[k + 1u64]]
             let gap = right.x - (left.x + left.width)
-            if gap > std.f32.max(max_fs * 2.0, 12.0) { contiguous = false; break }
-        }
+            if gap > std.f32.max(max_fs * 2.0, 12.0) { break false }
+        } else { true }
         if contiguous {
             for k in 0..deduped.len() { owned.push(deduped[k]) }
         }
@@ -456,6 +454,12 @@ priv fn underline_rules_from_graphics(rects: [PdfRect], lines: [PdfLine], page: 
     rules
 }
 
+/// Mark `is_underline` on text items with a horizontal rule just below the
+/// baseline and `is_strikeout` on items whose glyphs a rule crosses at mid
+/// x-height. `rects` must be the page's painted rectangles only (reference
+/// `underline_rects`: `re` rects confirmed by a paint operator plus
+/// filled-subpath rects) — clip-only `re W n` rects draw no ink and must not
+/// reach the flanking-vertical / connector checks.
 pub fn mark_underlined_items(mut items: Vec<TextItem>, rects: [PdfRect], lines: [PdfLine], page: u32) {
     let raw_rules = underline_rules_from_graphics(rects, lines, page)
     let rules = underline_discard_repeated(raw_rules, items, rects, lines, page)
