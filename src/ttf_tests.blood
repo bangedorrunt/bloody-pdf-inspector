@@ -810,3 +810,78 @@ test "fixture: symbolic cmap decodes F1 text" {
         assert out == "αβγω"
     }
 }
+
+priv fn metadata_os2(version: u16, weight: u16, fs_selection: u16) -> Vec<u8> {
+    let t: Vec<u8> = []
+    for _ in 0..78u64 { t.push_byte(0u8) }
+    t.put_u16_be(0u64, version)
+    t.put_u16_be(4u64, weight)
+    t.put_u16_be(62u64, fs_selection)
+    t
+}
+
+priv fn metadata_post(italic_angle: f32, fixed_pitch: bool) -> Vec<u8> {
+    let t: Vec<u8> = []
+    for _ in 0..32u64 { t.push_byte(0u8) }
+    t.put_u32_be(0u64, 0x00030000u32)
+    let raw = (italic_angle * 65536.0).to_i32()
+    t.put_u32_be(4u64, raw.to_u32())
+    t.put_u32_be(12u64, if fixed_pitch { 1u32 } else { 0u32 })
+    t
+}
+
+priv fn metadata_head(mac_style: u16) -> Vec<u8> {
+    let t: Vec<u8> = []
+    for _ in 0..54u64 { t.push_byte(0u8) }
+    t.put_u32_be(0u64, 0x00010000u32)
+    t.put_u16_be(18u64, 1000u16)
+    t.put_u16_be(44u64, mac_style)
+    t
+}
+
+test "metadata: OS/2, post and head tables parse" {
+    let tables: Vec<(str, Vec<u8>)> = []
+    tables.push(("OS/2", metadata_os2(1u16, 700u16, 0x20u16)))
+    tables.push(("post", metadata_post(-12.0, true)))
+    tables.push(("head", metadata_head(1u16)))
+    let font = build_font(tables)
+    assert ttf_face_has_os2(font, 0u64)
+    assert ttf_face_os2_version(font, 0u64) is .Some(1u16)
+    assert ttf_face_os2_weight(font, 0u64) is .Some(700u16)
+    assert ttf_face_os2_fs_selection(font, 0u64) is .Some(0x20u16)
+    let .Some(angle) = ttf_face_post_italic_angle(font, 0u64) else { assert false; return }
+    assert angle == -12.0
+    assert ttf_face_post_is_fixed_pitch(font, 0u64) is .Some(true)
+    assert ttf_face_head_mac_style(font, 0u64) is .Some(1u16)
+}
+
+test "metadata: absent OS/2 and unset post fixed pitch" {
+    let tables: Vec<(str, Vec<u8>)> = []
+    tables.push(("post", metadata_post(0.0, false)))
+    tables.push(("head", metadata_head(1u16)))
+    let font = build_font(tables)
+    assert !ttf_face_has_os2(font, 0u64)
+    assert ttf_face_os2_weight(font, 0u64) is .None
+    assert ttf_face_os2_fs_selection(font, 0u64) is .None
+    let .Some(angle) = ttf_face_post_italic_angle(font, 0u64) else { assert false; return }
+    assert angle == 0.0
+    assert ttf_face_post_is_fixed_pitch(font, 0u64) is .None
+    assert ttf_face_head_mac_style(font, 0u64) is .Some(1u16)
+}
+
+test "metadata: bare CFF Name INDEX yields the PostScript name" {
+    let name = "ABCDEF+Face-Md"
+    let data: Vec<u8> = []
+    data.push_byte(1u8)
+    data.push_byte(0u8)
+    data.push_byte(4u8)
+    data.push_byte(1u8)
+    data.push_u16_be(1u16)
+    data.push_byte(1u8)
+    data.push_byte(1u8)
+    data.push_byte((1u64 + name.len()).to_u8())
+    data.push_str(name)
+    assert ttf_cff_font_name(data) is .Some("ABCDEF+Face-Md")
+    let bad: Vec<u8> = [2u8, 0u8, 4u8, 1u8]
+    assert ttf_cff_font_name(bad) is .None
+}

@@ -27,7 +27,7 @@ priv fn type0_font_obj(num: u32, base_font: str, desc_num: u32) -> str {
 }
 
 priv fn cid_font_obj(num: u32, base_font: str) -> str {
-    "${num} 0 obj\n<</Type/Font/Subtype/CIDFontType2/BaseFont/${base_font}/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/DW 500>>\nendobj\n"
+    "${num} 0 obj\n<</Type/Font/Subtype/CIDFontType2/BaseFont/${base_font}/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/DW 500/W[65[500]]>>\nendobj\n"
 }
 
 priv fn make_pdf_ex(

@@ -1,5 +1,71 @@
 namespace pdf_inspector
 
+/// Style of a font resource: italic and bold, the weight class, and what
+/// the descriptor and embedded program say about fixed pitch.
+@derive(Copy, Eq, Show)
+pub struct FontStyle {
+    pub italic: bool,
+    pub bold: bool,
+    pub bold_source: Option<BoldSource>
+    pub weight: Option<u16>
+    pub fixed_pitch: Option<bool>
+}
+
+pub fn FontStyle.default() -> FontStyle {
+    FontStyle { italic: false, bold: false, bold_source: .None, weight: .None, fixed_pitch: .None }
+}
+
+priv fn bold_source_rank(s: BoldSource) -> u8 {
+    match s {
+        .FontName => 0u8,
+        .FontFlags => 1u8,
+        .WeightClass => 2u8,
+        .Painted => 3u8,
+    }
+}
+
+pub fn bold_source_first(a: Option<BoldSource>, b: Option<BoldSource>) -> Option<BoldSource> {
+    if a is .Some(x) && b is .Some(y) {
+        if bold_source_rank(y) < bold_source_rank(x) { return .Some(y) }
+        return .Some(x)
+    }
+    if a is .Some(_) { return a }
+    b
+}
+
+pub fn FontStyle.with_name(style: FontStyle, name: str) -> FontStyle {
+    let out = style
+    if is_bold_font(name) {
+        out.bold = true
+        out.bold_source = bold_source_first(out.bold_source, .Some(.FontName))
+    }
+    if is_italic_font(name) { out.italic = true }
+    out
+}
+
+/// Metadata read from an embedded font program.
+pub struct EmbeddedFontMetadata {
+    pub os2_weight: Option<u16>
+    pub os2_fs_selection: Option<u16>
+    pub post_italic_angle: Option<f32>
+    pub post_is_fixed_pitch: Option<bool>
+    pub mac_style: Option<u16>
+    pub cff_name: Option<str>
+    pub program: Option<Vec<u8>>
+}
+
+pub fn EmbeddedFontMetadata.default() -> EmbeddedFontMetadata {
+    EmbeddedFontMetadata {
+        os2_weight: .None,
+        os2_fs_selection: .None,
+        post_italic_angle: .None,
+        post_is_fixed_pitch: .None,
+        mac_style: .None,
+        cff_name: .None,
+        program: .None,
+    }
+}
+
 /// Resolved font information for one page resource.
 pub struct FontInfo {
     pub resource_name: str
@@ -13,16 +79,33 @@ pub struct FontInfo {
     pub sequences: Map<u8, str>
     pub named_codes: Map<u8, bool>
     pub to_unicode: Option<ToUnicodeCMap>
+    pub to_unicode_remapped: Option<ToUnicodeCMap>
+    pub to_unicode_fallback: Option<ToUnicodeCMap>
     pub cid_passthrough: bool
     pub widths: Map<u16, u16>
     pub default_width: u16
     pub space_width: u16
     pub units_scale: f32
     pub wmode: u8
+    pub style: FontStyle
     pub is_bold: bool
     pub is_italic: bool
     pub font_weight: Option<u16>
     pub fixed_pitch: Option<bool>
+    pub bold_source: Option<BoldSource>
+    pub flags: u32
+    pub italic_angle: f32
+    pub stem_v: Option<f32>
+    pub is_serif: bool
+    pub is_symbolic: bool
+    pub is_force_bold: bool
+    pub descriptor_weight: Option<u16>
+    pub os2_weight: Option<u16>
+    pub os2_fs_selection: Option<u16>
+    pub post_italic_angle: Option<f32>
+    pub post_is_fixed_pitch: Option<bool>
+    pub mac_style: Option<u16>
+    pub cff_name: Option<str>
     pub type3_scale: f32
     pub type3_y_flip: bool
 }
@@ -40,16 +123,33 @@ pub fn FontInfo.default() -> FontInfo {
         sequences: Map.new(),
         named_codes: Map.new(),
         to_unicode: .None,
+        to_unicode_remapped: .None,
+        to_unicode_fallback: .None,
         cid_passthrough: false,
         widths: Map.new(),
         default_width: 0,
         space_width: 250,
         units_scale: 0.001,
         wmode: 0,
+        style: FontStyle.default(),
         is_bold: false,
         is_italic: false,
         font_weight: .None,
         fixed_pitch: .None,
+        bold_source: .None,
+        flags: 0,
+        italic_angle: 0.0,
+        stem_v: .None,
+        is_serif: false,
+        is_symbolic: false,
+        is_force_bold: false,
+        descriptor_weight: .None,
+        os2_weight: .None,
+        os2_fs_selection: .None,
+        post_italic_angle: .None,
+        post_is_fixed_pitch: .None,
+        mac_style: .None,
+        cff_name: .None,
         type3_scale: 1.0,
         type3_y_flip: false,
     }
@@ -181,6 +281,359 @@ priv fn simple_code_char(f: FontInfo, b: u8) -> Option<u32> {
     .None
 }
 
+priv fn weight_class(value: f32) -> Option<u16> {
+    if !std.f32.is_finite(value) || value < 1.0 { return .None }
+    let rounded = std.f32.round(value)
+    let clamped = std.f32.clamp(rounded, 100.0, 900.0)
+    .Some(clamped.to_u16())
+}
+
+priv fn is_ordinary_text_font(subtype: str) -> bool {
+    subtype == "Type0" || subtype == "Type1" || subtype == "MMType1" || subtype == "TrueType"
+}
+
+priv fn descendant_cid_font_id(mut d: PdfDoc, font_id: pdf.ObjId) -> Option<pdf.ObjId> {
+    let .Some(desc) = dict_get_array(mut d, font_id, "DescendantFonts") else { return .None }
+    if desc.len() == 0 { return .None }
+    let rid = pdf.resolve_obj(d.data, mut d.doc, desc[0]) ?? desc[0]
+    match pdf.arena_get(d.doc.arena, rid) {
+        .Dict { .. } => .Some(rid),
+        _ => .None,
+    }
+}
+
+priv fn font_descriptor_id(mut d: PdfDoc, font_id: pdf.ObjId) -> Option<pdf.ObjId> {
+    if dict_get_dict(mut d, font_id, "FontDescriptor") is .Some(fd) { return .Some(fd) }
+    let subtype = dict_get_name(mut d, font_id, "Subtype") ?? ""
+    if subtype != "Type0" { return .None }
+    let .Some(cid_id) = descendant_cid_font_id(mut d, font_id) else { return .None }
+    dict_get_dict(mut d, cid_id, "FontDescriptor")
+}
+
+priv fn font_file_id(mut d: PdfDoc, descriptor_id: pdf.ObjId) -> Option<pdf.ObjId> {
+    if dict_get(mut d, descriptor_id, "FontFile2") is .Some(id) { return .Some(id) }
+    dict_get(mut d, descriptor_id, "FontFile3")
+}
+
+priv fn embedded_style_and_metadata(mut d: PdfDoc, ff_id: pdf.ObjId) -> (FontStyle, EmbeddedFontMetadata) {
+    let style = FontStyle.default()
+    let meta = EmbeddedFontMetadata.default()
+    let bytes = match stream_bytes(mut d, ff_id) {
+        .Ok(b) => b,
+        .Err(_) => return (style, meta),
+    }
+    meta.program = .Some(bytes.clone())
+    if ttf_face_offset(bytes, 0) is .Some(face) {
+        let os2_present = ttf_face_has_os2(bytes, face)
+        let os2_weight = ttf_face_os2_weight(bytes, face)
+        let fs = ttf_face_os2_fs_selection(bytes, face)
+        let os2_ver = ttf_face_os2_version(bytes, face)
+        let post_angle = ttf_face_post_italic_angle(bytes, face)
+        let post_fixed = ttf_face_post_is_fixed_pitch(bytes, face)
+        let mac_style = ttf_face_head_mac_style(bytes, face)
+        meta.os2_weight = os2_weight
+        meta.os2_fs_selection = fs
+        meta.post_italic_angle = post_angle
+        meta.post_is_fixed_pitch = post_fixed
+        meta.mac_style = mac_style
+        let os2_bold = fs is .Some(v) && (v & 0x20u16) != 0
+        let os2_italic = fs is .Some(v) && ((v & 1u16) != 0 || (os2_ver is .Some(ver) && ver >= 4u16 && (v & 0x200u16) != 0))
+        let mac_bold = !os2_present && mac_style is .Some(ms) && (ms & 1u16) != 0
+        let bold = os2_bold || mac_bold
+        let italic = os2_italic || (post_angle is .Some(a) && std.f32.abs(a) >= 4.0)
+        style.italic = italic
+        style.bold = bold
+        style.bold_source = if bold { .Some(.FontFlags) } else { .None }
+        if os2_weight is .Some(w) { style.weight = weight_class(w.to_f32()) }
+        style.fixed_pitch = post_fixed
+    } else if ttf_cff_font_name(bytes) is .Some(name) {
+        meta.cff_name = .Some(name.clone())
+        let bold = is_bold_font(name)
+        style.italic = is_italic_font(name)
+        style.bold = bold
+        style.bold_source = if bold { .Some(.FontName) } else { .None }
+        style.weight = font_weight_from_name(name)
+        style.fixed_pitch = .None
+    }
+    (style, meta)
+}
+
+/// The style and embedded metadata of a font resource.
+pub fn font_style_with_metadata(mut d: PdfDoc, font_id: pdf.ObjId) -> (FontStyle, EmbeddedFontMetadata) {
+    let subtype = dict_get_name(mut d, font_id, "Subtype") ?? ""
+    let has_weight_class = is_ordinary_text_font(subtype)
+    let base_font = dict_get_name(mut d, font_id, "BaseFont") ?? ""
+    let name_weight: Option<u16> = if has_weight_class { font_weight_from_name(base_font) } else { .None }
+    let .Some(desc_id) = font_descriptor_id(mut d, font_id) else {
+        let style = FontStyle.default()
+        style.weight = name_weight
+        return (style, EmbeddedFontMetadata.default())
+    }
+    let italic_angle = dict_get_f32(mut d, desc_id, "ItalicAngle") ?? 0.0
+    let flags_i = dict_get_int(mut d, desc_id, "Flags") ?? 0
+    let flags = flags_i.to_u32()
+    let force_bold = (flags & (1u32 << 18u32)) != 0
+    let style = FontStyle.default()
+    style.italic = std.f32.abs(italic_angle) >= 4.0 || (flags & (1u32 << 6u32)) != 0
+    style.bold = force_bold
+    style.bold_source = if force_bold { .Some(.FontFlags) } else { .None }
+    style.fixed_pitch = if (flags & 1u32) != 0 { .Some(true) } else { .None }
+    let meta = EmbeddedFontMetadata.default()
+    if font_file_id(mut d, desc_id) is .Some(ff_id) {
+        let (emb, em) = embedded_style_and_metadata(mut d, ff_id)
+        meta = em
+        style.italic = style.italic || emb.italic
+        style.bold = style.bold || emb.bold
+        style.bold_source = bold_source_first(style.bold_source, emb.bold_source)
+        style.weight = emb.weight
+        if style.fixed_pitch is .None { style.fixed_pitch = emb.fixed_pitch }
+    }
+    if has_weight_class {
+        if style.weight is .None {
+            if dict_get_f32(mut d, desc_id, "FontWeight") is .Some(v) { style.weight = weight_class(v) }
+        }
+        if style.weight is .None { style.weight = name_weight }
+    } else {
+        style.weight = .None
+    }
+    (style, meta)
+}
+
+/// The [`FontStyle`] of a font resource, from its descriptor, embedded
+/// program and name.
+pub fn font_style(mut d: PdfDoc, font_id: pdf.ObjId) -> FontStyle {
+    let (style, _meta) = font_style_with_metadata(mut d, font_id)
+    style
+}
+
+priv fn cid_system_info_ordering(mut d: PdfDoc, cid_id: pdf.ObjId) -> Option<str> {
+    let .Some(csi_id) = dict_get_dict(mut d, cid_id, "CIDSystemInfo") else { return .None }
+    let .Some(ob) = dict_get_str_bytes(mut d, csi_id, "Ordering") else { return .None }
+    .Some(decode_text_string(ob))
+}
+
+/// Build a ToUnicodeCMap from an embedded TrueType font's cmap table.
+pub fn build_cmap_from_truetype(program: [u8]) -> Option<ToUnicodeCMap> {
+    let gid_map = build_gid_to_unicode(program)
+    if gid_map.len() == 0u64 { return .None }
+    let cmap = ToUnicodeCMap.new()
+    cmap.code_byte_length = 2u8
+    let keys = gid_map.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if gid_map.lookup(k) is .Some(s) { cmap.char_map.insert(k, s.clone()) }
+    }
+    refresh_gap_fills(mut cmap)
+    .Some(cmap)
+}
+
+/// Build a ToUnicodeCMap from predefined CID-to-Unicode mapping based on
+/// CIDSystemInfo.
+pub fn build_cmap_from_cid_system_info(mut d: PdfDoc, cid_id: pdf.ObjId) -> Option<ToUnicodeCMap> {
+    let .Some(ordering) = cid_system_info_ordering(mut d, cid_id) else { return .None }
+    if ordering == "Korea1" {
+        let cmap = ToUnicodeCMap.new()
+        cmap.code_byte_length = 2u8
+        for k in 0..ADOBE_KOREA1_CID_TO_UNICODE.len() {
+            let e = ADOBE_KOREA1_CID_TO_UNICODE[k]
+            let s = ""
+            std.text.push_scalar(mut s, e.1.to_u32())
+            cmap.char_map.insert(e.0, s)
+        }
+        refresh_gap_fills(mut cmap)
+        return .Some(cmap)
+    }
+    if ordering == "Japan1" || ordering == "GB1" || ordering == "CNS1" {
+        return build_cmap_from_builtin_cmap(ordering)
+    }
+    .None
+}
+
+/// Build a fallback ToUnicodeCMap from a Type0 font's Encoding CMap and
+/// CIDSystemInfo ordering.
+pub fn build_fallback_tounicode_from_encoding(mut d: PdfDoc, font_id: pdf.ObjId) -> Option<ToUnicodeCMap> {
+    let .Some(enc_id) = dict_get(mut d, font_id, "Encoding") else { return .None }
+    let rid = pdf.resolve_obj(d.data, mut d.doc, enc_id) ?? enc_id
+    let enc = EncodingCMap.new()
+    match pdf.arena_get(d.doc.arena, rid) {
+        .Name(sp) => {
+            let name = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+            if name == "Identity-H" || name == "Identity-V" {
+                enc.is_identity = true
+                enc.code_byte_length = 2u8
+            } else {
+                let .Some(e) = load_builtin_encoding_cmap(name) else { return .None }
+                enc = e
+            }
+        },
+        .Stream { .. } => {
+            let bytes = match stream_bytes(mut d, rid) {
+                .Ok(b) => b,
+                .Err(_) => return .None,
+            }
+            let .Some(e) = parse_encoding_cmap_stream(bytes) else { return .None }
+            enc = e
+        },
+        _ => return .None,
+    }
+    let .Some(cid_id) = descendant_cid_font_id(mut d, font_id) else { return .None }
+    let .Some(ordering) = cid_system_info_ordering(mut d, cid_id) else { return .None }
+    let .Some(ucs2) = build_cmap_from_builtin_cmap(ordering) else { return .None }
+    if enc.is_identity { return .Some(ucs2) }
+    let cmap = ToUnicodeCMap.new()
+    let keys = enc.map.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if enc.map.lookup(k) is .Some(cid) {
+            if ucs2.lookup(cid) is .Some(s) { cmap.char_map.insert(k, s.clone()) }
+        }
+    }
+    if cmap.char_map.len() == 0u64 { return .None }
+    cmap.code_byte_length = enc.code_byte_length
+    refresh_gap_fills(mut cmap)
+    .Some(cmap)
+}
+
+priv fn w_array_covers_cid(mut d: PdfDoc, cid_id: pdf.ObjId, target: u16) -> bool {
+    let .Some(w) = dict_get_array(mut d, cid_id, "W") else { return false }
+    let i: u64 = 0
+    while i < w.len() {
+        let .Some(start) = obj_int(mut d, w[i]) else { i += 1; continue }
+        if i + 1 >= w.len() { break }
+        let next_rid = pdf.resolve_obj(d.data, mut d.doc, w[i + 1]) ?? w[i + 1]
+        if pdf.arena_get(d.doc.arena, next_rid) is .Array { .. } {
+            if obj_array_items(mut d, w[i + 1]) is .Some(arr) {
+                for k in 0..arr.len() {
+                    if start + k.to_i64() == target.to_i64() { return true }
+                }
+            }
+            i += 2
+        } else {
+            if i + 2 >= w.len() { break }
+            let .Some(end) = obj_int(mut d, w[i + 1]) else { i += 1; continue }
+            if target.to_i64() >= start && target.to_i64() <= end { return true }
+            i += 3
+        }
+    }
+    false
+}
+
+/// Whether a CIDFont's /W array CIDs look like Unicode code points.
+pub fn cid_values_look_like_unicode(mut d: PdfDoc, cid_id: pdf.ObjId) -> bool {
+    let .Some(w) = dict_get_array(mut d, cid_id, "W") else { return false }
+    let seen: Vec<u16> = []
+    let i: u64 = 0
+    while i < w.len() && seen.len() < MAX_CID_W_EXPANSION {
+        let .Some(start_i) = obj_int(mut d, w[i]) else { i += 1; continue }
+        if start_i < 0 || start_i > 65535 { i += 1; continue }
+        let start = start_i.to_u16()
+        if i + 1 < w.len() {
+            let next_rid = pdf.resolve_obj(d.data, mut d.doc, w[i + 1]) ?? w[i + 1]
+            if pdf.arena_get(d.doc.arena, next_rid) is .Array { .. } {
+                if obj_array_items(mut d, w[i + 1]) is .Some(arr) {
+                    for j in 0..arr.len() {
+                        if seen.len() >= MAX_CID_W_EXPANSION { break }
+                        seen.push(start.wrapping_add(j.to_u16()))
+                    }
+                }
+                i += 2
+            } else if i + 2 < w.len() {
+                let .Some(end_i) = obj_int(mut d, w[i + 1]) else { i += 1; continue }
+                if end_i >= start_i {
+                    let c: i64 = start_i
+                    while c <= end_i && seen.len() < MAX_CID_W_EXPANSION {
+                        seen.push(c.to_u16())
+                        c += 1
+                    }
+                }
+                i += 3
+            } else {
+                i += 1
+            }
+        } else {
+            seen.push(start)
+            i += 1
+        }
+    }
+    if seen.len() == 0 { return false }
+    seen.sort()
+    let unique: Vec<u16> = []
+    for k in 0..seen.len() {
+        if k == 0 || seen[k] != seen[k - 1] { unique.push(seen[k]) }
+    }
+    let median = unique[unique.len() / 2]
+    median >= 0x41u16
+}
+
+priv fn try_remap_subset_cmap(cmap: ToUnicodeCMap, mut d: PdfDoc, font_id: pdf.ObjId) -> Option<ToUnicodeCMap> {
+    let encoding = dict_get_name(mut d, font_id, "Encoding") ?? ""
+    if encoding != "Identity-H" && encoding != "Identity-V" { return .None }
+    let .Some(min_cid) = cmap.min_source_cid() else { return .None }
+    if min_cid <= 2u16 { return .None }
+    let .Some(cid_id) = descendant_cid_font_id(mut d, font_id) else { return .None }
+    let subtype = dict_get_name(mut d, cid_id, "Subtype") ?? ""
+    if subtype.len() > 0 && subtype != "CIDFontType2" { return .None }
+    let .Some(w) = dict_get_array(mut d, cid_id, "W") else { return .None }
+    if w.len() == 0 { return .None }
+    let .Some(w_start) = obj_int(mut d, w[0]) else { return .None }
+    if w_start > 2 { return .None }
+    if cmap.max_source_cid() is .Some(max_cid) {
+        if w_array_covers_cid(mut d, cid_id, max_cid) { return .None }
+    }
+    .Some(cmap.remap_to_sequential())
+}
+
+priv fn repair_control_destinations(move target: ToUnicodeCMap, fallback: Option<ToUnicodeCMap>, program_reading: Option<ToUnicodeCMap>, f: FontInfo) -> ToUnicodeCMap {
+    let before = target.control_destination_codes()
+    if before.len() == 0 { return target }
+    let codes: Vec<u16> = []
+    for i in 0..before.len() {
+        let code = before[i]
+        let named = f.is_simple && code <= 255u16 && f.named_codes.contains(code.to_u8())
+        if !named { codes.push(code) }
+    }
+    if codes.len() == 0 { return target }
+    if fallback is .Some(fb) {
+        target.recover_codes(codes.clone(), fb)
+    }
+    let left: Vec<u16> = []
+    let after = target.control_destination_codes()
+    for i in 0..after.len() {
+        let code = after[i]
+        let named = f.is_simple && code <= 255u16 && f.named_codes.contains(code.to_u8())
+        if !named { left.push(code) }
+    }
+    if left.len() > 0 && program_reading is .Some(pr) {
+        target.recover_codes(left, pr)
+    }
+    refresh_gap_fills(mut target)
+    target
+}
+
+priv fn choose_cmap_roles(move primary: ToUnicodeCMap, move remapped: Option<ToUnicodeCMap>, move fallback: Option<ToUnicodeCMap>, primary_entries: u64) -> (ToUnicodeCMap, Option<ToUnicodeCMap>, Option<ToUnicodeCMap>) {
+    if primary_entries < 10u64 {
+        match move fallback {
+            .Some(fb) => return (fb, .Some(primary), .None),
+            .None => return (primary, remapped, .None),
+        }
+    }
+    match move remapped {
+        .Some(rm) => {
+            match move fallback {
+                .Some(fb) => {
+                    let fb_entries = fb.char_map.len() + fb.ranges.len() + fb.wide_char_map.len() + fb.wide_ranges.len()
+                    if fb_entries > primary_entries {
+                        return (primary, .Some(fb), .Some(rm))
+                    }
+                    return (primary, .Some(rm), .Some(fb))
+                },
+                .None => return (primary, .Some(rm), .None),
+            }
+        },
+        .None => return (primary, .None, fallback),
+    }
+}
+
 pub fn parse_font(mut d: PdfDoc, resource_name: str, font_id: pdf.ObjId) -> FontInfo {
     let f = FontInfo.default()
     f.resource_name = resource_name.clone()
@@ -189,23 +642,33 @@ pub fn parse_font(mut d: PdfDoc, resource_name: str, font_id: pdf.ObjId) -> Font
     f.is_cid = f.subtype == "Type0"
     f.is_simple = !f.is_cid
     let display = f.display_name()
-    f.is_bold = is_bold_font(display)
-    f.is_italic = is_italic_font(display)
-    f.font_weight = font_weight_from_name(display)
-    f.fixed_pitch = if is_monospace_font(display) { .Some(true) } else { .None }
-
-    // ToUnicode CMap.
-    if dict_get(mut d, font_id, "ToUnicode") is .Some(tu_id) {
-        let rid = pdf.resolve_obj(d.data, mut d.doc, tu_id) ?? tu_id
-        if pdf.arena_get(d.doc.arena, rid) is .Stream { .. } {
-            if stream_bytes(mut d, rid) is .Ok(bytes) {
-                f.to_unicode = parse_cmap(bytes)
-            }
-        }
+    let (style, meta) = font_style_with_metadata(mut d, font_id)
+    let named_style = style.with_name(display)
+    f.style = named_style
+    f.is_bold = named_style.bold
+    f.is_italic = named_style.italic
+    f.font_weight = named_style.weight
+    f.fixed_pitch = named_style.fixed_pitch
+    f.bold_source = named_style.bold_source
+    f.os2_weight = meta.os2_weight
+    f.os2_fs_selection = meta.os2_fs_selection
+    f.post_italic_angle = meta.post_italic_angle
+    f.post_is_fixed_pitch = meta.post_is_fixed_pitch
+    f.mac_style = meta.mac_style
+    f.cff_name = meta.cff_name
+    if font_descriptor_id(mut d, font_id) is .Some(desc_id) {
+        let flags_i = dict_get_int(mut d, desc_id, "Flags") ?? 0
+        f.flags = flags_i.to_u32()
+        f.italic_angle = dict_get_f32(mut d, desc_id, "ItalicAngle") ?? 0.0
+        f.stem_v = dict_get_f32(mut d, desc_id, "StemV")
+        f.is_serif = (f.flags & 2u32) != 0
+        f.is_symbolic = (f.flags & 4u32) != 0
+        f.is_force_bold = (f.flags & (1u32 << 18u32)) != 0
+        if dict_get_f32(mut d, desc_id, "FontWeight") is .Some(v) { f.descriptor_weight = weight_class(v) }
     }
+    let program: Option<Vec<u8>> = meta.program
 
     if f.is_cid {
-        // Type0: widths from the first descendant CIDFont.
         f.default_width = 1000
         f.units_scale = 0.001
         if dict_get_array(mut d, font_id, "DescendantFonts") is .Some(desc) && desc.len() > 0 {
@@ -220,30 +683,47 @@ pub fn parse_font(mut d: PdfDoc, resource_name: str, font_id: pdf.ObjId) -> Font
         f.space_width = if f.widths.lookup(32u16) is .Some(w) { w } else if f.widths.lookup(3u16) is .Some(w) { w } else { f.default_width / 4 }
         f.wmode = (dict_get_int(mut d, font_id, "WMode") ?? 0).to_u8()
         let enc = dict_get_name(mut d, font_id, "Encoding") ?? ""
-        if f.to_unicode is .None && (enc == "Identity-H" || enc == "Identity-V") {
-            // Predefined Adobe-Korea1 CID-to-Unicode mapping from CIDSystemInfo.
-            if dict_get_array(mut d, font_id, "DescendantFonts") is .Some(desc2) && desc2.len() > 0 {
-                let cid2 = pdf.resolve_obj(d.data, mut d.doc, desc2[0]) ?? desc2[0]
-                if dict_get_dict(mut d, cid2, "CIDSystemInfo") is .Some(csi_id) {
-                    let csi = pdf.resolve_obj(d.data, mut d.doc, csi_id) ?? csi_id
-                    if dict_get_str_bytes(mut d, csi, "Ordering") is .Some(ob) {
-                        let ordering = decode_text_string(ob)
-                        if ordering == "Korea1" {
-                            let cmap = ToUnicodeCMap.new()
-                            cmap.code_byte_length = 2
-                            for k in 0..ADOBE_KOREA1_CID_TO_UNICODE.len() {
-                                let e = ADOBE_KOREA1_CID_TO_UNICODE[k]
-                                let s = ""
-                                std.text.push_scalar(mut s, e.1.to_u32())
-                                cmap.char_map.insert(e.0, s)
-                            }
-                            f.to_unicode = .Some(cmap)
-                        }
-                    }
+        let identity = enc == "Identity-H" || enc == "Identity-V"
+        let primary_opt: Option<ToUnicodeCMap> = .None
+        if dict_get(mut d, font_id, "ToUnicode") is .Some(tu_id) {
+            let rid = pdf.resolve_obj(d.data, mut d.doc, tu_id) ?? tu_id
+            if pdf.arena_get(d.doc.arena, rid) is .Stream { .. } {
+                if stream_bytes(mut d, rid) is .Ok(bytes) {
+                    primary_opt = parse_cmap(bytes)
                 }
             }
-            if f.to_unicode is .None {
-                f.cid_passthrough = true
+        }
+        if move primary_opt is .Some(primary) {
+            let primary_entries = primary.char_map.len() + primary.ranges.len() + primary.wide_char_map.len() + primary.wide_ranges.len()
+            let remapped_opt = try_remap_subset_cmap(primary, mut d, font_id)
+            let fallback_opt = build_fallback_tounicode_from_encoding(mut d, font_id)
+            let program_reading: Option<ToUnicodeCMap> = if identity && program is .Some(prog) { build_cmap_from_truetype(prog) } else { .None }
+            let fallback_opt: Option<ToUnicodeCMap> = if fallback_opt is .None { program_reading } else { fallback_opt }
+            let repaired_primary = repair_control_destinations(move primary, fallback_opt, program_reading, f)
+            let repaired_remapped: Option<ToUnicodeCMap> = if move remapped_opt is .Some(rm) {
+                .Some(repair_control_destinations(move rm, fallback_opt, program_reading, f))
+            } else { .None }
+            let (mut_primary, mut_remapped, mut_fallback) = choose_cmap_roles(move repaired_primary, move repaired_remapped, move fallback_opt, primary_entries)
+            f.to_unicode = .Some(mut_primary)
+            f.to_unicode_remapped = mut_remapped
+            f.to_unicode_fallback = mut_fallback
+            return f
+        }
+        let fallback_opt = build_fallback_tounicode_from_encoding(mut d, font_id)
+        let fallback_opt: Option<ToUnicodeCMap> = if fallback_opt is .None { if identity && program is .Some(prog) { build_cmap_from_truetype(prog) } else { .None } } else { fallback_opt }
+        if move fallback_opt is .Some(fb) {
+            f.to_unicode = .Some(fb)
+            return f
+        }
+        if identity {
+            if descendant_cid_font_id(mut d, font_id) is .Some(cid_id) {
+                if cid_values_look_like_unicode(mut d, cid_id) {
+                    let cmap = ToUnicodeCMap.new()
+                    cmap.code_byte_length = 2u8
+                    cmap.cid_passthrough = true
+                    f.to_unicode = .Some(cmap)
+                    f.cid_passthrough = true
+                }
             }
         }
         return f
@@ -339,18 +819,40 @@ pub fn parse_font(mut d: PdfDoc, resource_name: str, font_id: pdf.ObjId) -> Font
         }
     }
     f.space_width = if f.widths.lookup(32u16) is .Some(w) { w } else { 250 }
-    // Simple TrueType font with no encoding: read the embedded program's cmap.
-    if f.to_unicode is .None && f.differences.len() == 0 && f.sequences.len() == 0 && f.base_encoding is .None {
-        if dict_get(mut d, font_id, "FontDescriptor") is .Some(fd_id) {
-            let fd = pdf.resolve_obj(d.data, mut d.doc, fd_id) ?? fd_id
-            if dict_get(mut d, fd, "FontFile2") is .Some(ff_id) {
-                let rid = pdf.resolve_obj(d.data, mut d.doc, ff_id) ?? ff_id
-                if stream_bytes(mut d, rid) is .Ok(bytes) {
-                    if build_simple_cmap_from_truetype(bytes) is .Some(cmap) {
-                        f.to_unicode = .Some(cmap)
-                    }
-                }
+
+    // ToUnicode CMap and program fallback for simple fonts.
+    let primary_opt: Option<ToUnicodeCMap> = .None
+    if dict_get(mut d, font_id, "ToUnicode") is .Some(tu_id) {
+        let rid = pdf.resolve_obj(d.data, mut d.doc, tu_id) ?? tu_id
+        if pdf.arena_get(d.doc.arena, rid) is .Stream { .. } {
+            if stream_bytes(mut d, rid) is .Ok(bytes) {
+                primary_opt = parse_cmap(bytes)
             }
+        }
+    }
+    let program_cmap: Option<ToUnicodeCMap> = if program is .Some(prog) { build_simple_cmap_from_truetype(prog) } else { .None }
+    if move primary_opt is .Some(primary) {
+        let primary_entries = primary.char_map.len() + primary.ranges.len() + primary.wide_char_map.len() + primary.wide_ranges.len()
+        let repaired = repair_control_destinations(move primary, program_cmap, program_cmap, f)
+        if primary_entries < 10u64 {
+            match program_cmap {
+                .Some(fb) => {
+                    f.to_unicode_remapped = .Some(repaired)
+                    f.to_unicode = .Some(fb)
+                    f.to_unicode_fallback = .None
+                },
+                .None => {
+                    f.to_unicode = .Some(repaired)
+                    f.to_unicode_fallback = .None
+                },
+            }
+        } else {
+            f.to_unicode = .Some(repaired)
+            f.to_unicode_fallback = program_cmap
+        }
+    } else if f.differences.len() == 0 && f.sequences.len() == 0 && f.base_encoding is .None {
+        if program_cmap is .Some(cmap) {
+            f.to_unicode = .Some(cmap)
         }
     }
     f
@@ -551,6 +1053,100 @@ priv fn is_ligature_cp(text: str) -> bool {
     false
 }
 
+priv fn is_common_word(w: str) -> bool {
+    w == "the" || w == "and" || w == "of" || w == "to" || w == "in" || w == "a" || w == "is"
+        || w == "that" || w == "for" || w == "with" || w == "on" || w == "as" || w == "by"
+        || w == "from" || w == "this" || w == "be" || w == "are" || w == "at" || w == "or"
+        || w == "not" || w == "it" || w == "our"
+}
+
+/// Reference text score: (total, short common words).
+priv fn cmap_text_score(text: str) -> (i32, i32) {
+    let letters: i32 = 0
+    let spaces: i32 = 0
+    let digits: i32 = 0
+    let other: i32 = 0
+    let short_words: i32 = 0
+    let long_words: i32 = 0
+    let current: str = ""
+    for ch in text.chars() {
+        if (ch >= 65u32 && ch <= 90u32) || (ch >= 97u32 && ch <= 122u32) {
+            letters += 1
+            let lower = std.text.lower_char(ch)
+            std.text.push_scalar(mut current, char_u32(lower))
+        } else {
+            if current.len() > 0 {
+                let w = current.lower()
+                if is_common_word(w) {
+                    if w.len() < 3u64 { short_words += 1 } else { long_words += 1 }
+                }
+                current = ""
+            }
+            if ch == 32u32 {
+                spaces += 1
+            } else if ch >= 48u32 && ch <= 57u32 {
+                digits += 1
+            } else if ch <= 0x1Fu32 || (ch >= 0x7Fu32 && ch <= 0x9Fu32) || ch == 0xFFFDu32 {
+                other += 3
+            } else if (ch >= 0x4E00u32 && ch <= 0x9FFFu32) || (ch >= 0x3040u32 && ch <= 0x309Fu32)
+                || (ch >= 0x30A0u32 && ch <= 0x30FFu32) || (ch >= 0x3400u32 && ch <= 0x4DBFu32)
+                || (ch >= 0xF900u32 && ch <= 0xFAFFu32)
+            {
+                letters += 1
+            } else {
+                other += 1
+            }
+        }
+    }
+    if current.len() > 0 {
+        let w = current.lower()
+        if is_common_word(w) {
+            if w.len() < 3u64 { short_words += 1 } else { long_words += 1 }
+        }
+    }
+    let words = short_words + long_words
+    let total = words * 10 + (letters + spaces * 2 + digits - other * 2)
+    if letters > 15 && words == 0 { total -= 15 }
+    (total, short_words)
+}
+
+priv fn choose_best_cmap_decode(move primary_text: str, primary_stats: CidDecodeStats, move remapped_text: str, remapped_stats: CidDecodeStats, glyphs: u64) -> (str, CidDecodeStats) {
+    if primary_text.len() == 0 { return (remapped_text, remapped_stats) }
+    if remapped_text.len() == 0 { return (primary_text, primary_stats) }
+    let (ps, pshort) = cmap_text_score(primary_text)
+    let (rs, rshort) = cmap_text_score(remapped_text)
+    let pscore = if glyphs > 2u64 { ps } else { ps - pshort * 10 }
+    let rscore = if glyphs > 2u64 { rs } else { rs - rshort * 10 }
+    if rscore > pscore + 3 { (remapped_text, remapped_stats) } else { (primary_text, primary_stats) }
+}
+
+priv fn utf16be_heuristic(bytes: [u8]) -> Option<str> {
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        return .Some(decode_utf16be(bytes[2..]))
+    }
+    if bytes.len() < 4 || bytes.len() % 2 != 0 { return .None }
+    let nulls: u64 = 0
+    for i in 0..bytes.len() { if bytes[i] == 0u8 { nulls += 1 } }
+    if nulls * 4u64 <= bytes.len() { return .None }
+    let text = decode_utf16be(bytes)
+    let (score, _) = cmap_text_score(text)
+    if score > 0 { .Some(text) } else { .None }
+}
+
+priv fn cid_fallback_text(bytes: [u8]) -> str {
+    let any_high = false
+    for i in 0..bytes.len() { if bytes[i] > 0x7Fu8 { any_high = true; break } }
+    if any_high {
+        let cid_count = if bytes.len() / 2u64 > 0u64 { bytes.len() / 2u64 } else { 1u64 }
+        let out: str = ""
+        for _ in 0..cid_count { std.text.push_scalar(mut out, 0xFFFDu32) }
+        return out
+    }
+    if utf16be_heuristic(bytes) is .Some(text) { return text }
+    ""
+
+}
+
 /// Decode a shown string through a font, returning text and CMap stats.
 pub fn clean_symbol_pua(text: str) -> str {
     let has = false
@@ -584,25 +1180,73 @@ pub fn decode_operand_bytes(f: FontInfo, bytes: [u8]) -> (str, CidDecodeStats) {
     let out: str = ""
     let stats = CidDecodeStats.default()
     if f.is_cid {
+        let decoded_text: str = ""
+        let decoded_stats = CidDecodeStats.default()
+        let have_decode = false
         if f.to_unicode is .Some(cmap) {
-            let (text, st) = cmap.decode(bytes)
-            return (clean_symbol_pua(text), st)
+            let (ptext, pstats) = cmap.decode(bytes)
+            decoded_text = ptext
+            decoded_stats = pstats
+            have_decode = true
+            if f.to_unicode_remapped is .Some(rm) {
+                let (rtext, rstats) = rm.decode(bytes)
+                let (ctext, cstats) = choose_best_cmap_decode(move decoded_text, decoded_stats, move rtext, rstats, bytes.len() / 2u64)
+                decoded_text = ctext
+                decoded_stats = cstats
+            }
+            if f.to_unicode_fallback is .Some(fb) {
+                let (ftext, fstats) = fb.decode(bytes)
+                if ftext.len() > 0 {
+                    let expected = bytes.len() / 2u64
+                    let decoded_len = count_cps(decoded_text)
+                    let prefer = decoded_text.len() == 0 || (expected > 0u64 && decoded_len * 2u64 < expected)
+                    let (dscore, _) = cmap_text_score(decoded_text)
+                    let (fscore, _) = cmap_text_score(ftext)
+                    if prefer || fscore > dscore + 3 {
+                        decoded_text = ftext
+                        decoded_stats = fstats
+                    }
+                }
+            }
+        } else if f.to_unicode_fallback is .Some(fb) {
+            let (ftext, fstats) = fb.decode(bytes)
+            decoded_text = ftext
+            decoded_stats = fstats
+            have_decode = true
+        }
+        if have_decode && decoded_text.len() > 0 {
+            return (clean_symbol_pua(decoded_text), decoded_stats)
+        }
+        if have_decode {
+            let fbtext = cid_fallback_text(bytes)
+            if fbtext.len() > 0 { return (clean_symbol_pua(fbtext), decoded_stats) }
+            return ("", decoded_stats)
         }
         // No ToUnicode: Identity-H passthrough or replacement characters.
-        let i: u64 = 0
-        while i + 1 < bytes.len() {
-            let code = bytes[i].to_u16() * 256u16 + bytes[i + 1].to_u16()
-            stats.codes += 1
-            if f.cid_passthrough {
+        if f.cid_passthrough {
+            let i: u64 = 0
+            while i + 1 < bytes.len() {
+                let code = bytes[i].to_u16() * 256u16 + bytes[i + 1].to_u16()
+                stats.codes += 1
                 if code >= 0x20u16 && code != 0x7Fu16 && !(code >= 0x80u16 && code <= 0x9Fu16) {
                     std.text.push_scalar(mut out, code.to_u32())
                 } else {
                     stats.unmapped += 1
                 }
-            } else {
-                stats.unmapped += 1
-                std.text.push_scalar(mut out, 0xFFFDu32)
+                i += 2
             }
+            if out.len() > 0 { return (clean_symbol_pua(out), stats) }
+            let fbtext = cid_fallback_text(bytes)
+            if fbtext.len() > 0 { return (clean_symbol_pua(fbtext), stats) }
+            return (clean_symbol_pua(out), stats)
+        }
+        let fbtext = cid_fallback_text(bytes)
+        if fbtext.len() > 0 { return (clean_symbol_pua(fbtext), stats) }
+        let i: u64 = 0
+        while i + 1 < bytes.len() {
+            stats.codes += 1
+            stats.unmapped += 1
+            std.text.push_scalar(mut out, 0xFFFDu32)
             i += 2
         }
         return (clean_symbol_pua(out), stats)
@@ -623,6 +1267,9 @@ pub fn decode_operand_bytes(f: FontInfo, bytes: [u8]) -> (str, CidDecodeStats) {
                     mapped = .Some(s)
                 }
             }
+        }
+        if mapped is .None && f.to_unicode_fallback is .Some(fb) {
+            if fb.lookup(code) is .Some(s) { mapped = .Some(s) }
         }
         if mapped is .Some(s) {
             push_glyph_characters(mut out, s)

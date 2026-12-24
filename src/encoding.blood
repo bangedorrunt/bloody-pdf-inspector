@@ -493,62 +493,8 @@ pub fn is_ascii_digit(b: u8) -> bool {
     b >= '0' && b <= '9'
 }
 
-/// Look up an Adobe glyph name (subset: algorithmic uni/u, ligatures,
-/// suffix stripping, and the generated GLYPH_NAMES table).
+/// Look up an Adobe glyph name (full generated GLYPH_NAMES table, plus
+/// algorithmic uni/u, ligatures, suffix stripping and component names).
 pub fn glyph_name_to_str(name: str) -> Option<str> {
-    if name.len() == 0 { return .None }
-    // Strip a suffix after '.' (e.g. a.sc, f_i.liga).
-    let base: str = name.clone()
-    if name.contains(".") {
-        let idx = name.find(".") ?? 0
-        base = name[0..idx].clone()
-    }
-    // Ligature names joined by '_'.
-    if base.contains("_") {
-        let parts = base.split("_")
-        let out: str = ""
-        for p in parts {
-            let .Some(s) = glyph_name_to_str(p) else { return .None }
-            out.push(s)
-        }
-        return .Some(out)
-    }
-    // uniXXXX / uXXXX[XX] sequences.
-    if base.starts_with("uni") && base.len() >= 7 && (base.len() - 3) % 4 == 0 {
-        let out: str = ""
-        let i: u64 = 3
-        while i + 4 <= base.len() {
-            let .Some(cp) = parse_hex_u32(base[i..(i + 4)]) else { return .None }
-            std.text.push_scalar(mut out, cp)
-            i += 4
-        }
-        return .Some(out)
-    }
-    if base.starts_with("u") && base.len() >= 5 && base.len() <= 7 {
-        let .Some(cp) = parse_hex_u32(base[1..]) else { return .None }
-        if cp <= 0x10FFFFu32 {
-            let out: str = ""
-            std.text.push_scalar(mut out, cp)
-            return .Some(out)
-        }
-    }
-    // Single ASCII letter names.
-    if base.len() == 1 {
-        let b = base.byte(0)
-        if is_ascii_alpha(b) { return .Some(base.clone()) }
-    }
-    // Table lookup (binary search; table is sorted by name).
-    let lo: u64 = 0
-    let hi: u64 = GLYPH_NAMES.len()
-    while lo < hi {
-        let mid: u64 = lo + (hi - lo) / 2
-        let entry = GLYPH_NAMES[mid]
-        if entry.0 == base {
-            let out: str = ""
-            std.text.push_scalar(mut out, entry.1)
-            return .Some(out)
-        }
-        if entry.0 < base { lo = mid + 1 } else { hi = mid }
-    }
     glyph_name_to_string(name)
 }
