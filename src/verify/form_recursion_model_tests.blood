@@ -1,0 +1,99 @@
+namespace pdf_inspector.verify.form_recursion_model
+
+test "form recursion model: exhaustive exploration and conformance over real form walk" {
+    let sp = verify.spec<FormModel, FormState, FormAct>(FormModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "form_recursion_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "form_recursion_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "form recursion model: planted ignore-depth bug is caught" {
+    let mutant = verify.spec<FormModel, FormState, FormAct>(FormModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "form_recursion_model_mutant_depth" }).verdict
+    let verdict = verify.breaks("ignore-depth", proof, op: .Some("depth-range"), kind: .Some(verify.FailureKind.Custom("bad-depth")))
+    verdict.assert_caught()
+}
+
+test "form recursion model: planted ignore-cycle bug is caught" {
+    let mutant = verify.spec<FormModel, FormState, FormAct>(FormModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "form_recursion_model_mutant_cycle" }).verdict
+    let verdict = verify.breaks("ignore-cycle", proof, op: .Some("cycle-entered"), kind: .Some(verify.FailureKind.Custom("cycle-entered")))
+    verdict.assert_caught()
+}
+
+test "form recursion model: planted cycle-flag-missing bug is caught" {
+    let mutant = verify.spec<FormModel, FormState, FormAct>(FormModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "form_recursion_model_mutant_cycle_flag" }).verdict
+    let verdict = verify.breaks("cycle-flag-missing", proof, op: .Some("cycle-entered"), kind: .Some(verify.FailureKind.Custom("cycle-entered")))
+    verdict.assert_caught()
+}
+
+test "form recursion model: planted depth-flag-missing bug is caught" {
+    let mutant = verify.spec<FormModel, FormState, FormAct>(FormModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "form_recursion_model_mutant_depth_flag" }).verdict
+    let verdict = verify.breaks("depth-flag-missing", proof, op: .Some("depth-flag"), kind: .Some(verify.FailureKind.Custom("bad-depth-flag")))
+    verdict.assert_caught()
+}
+
+test "form recursion model: planted finish-drops-entered bug is caught" {
+    let mutant = verify.spec<FormModel, FormState, FormAct>(FormModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "form_recursion_model_mutant_finish" }).verdict
+    let verdict = verify.breaks("finish-drops-entered", proof, op: .Some("entered-matches-depth"), kind: .Some(verify.FailureKind.Custom("bad-entered")))
+    verdict.assert_caught()
+}
+
+test "form recursion model: honest proof survives the mutation gate" {
+    let honest = verify.spec<FormModel, FormState, FormAct>(FormModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "form_recursion_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "form recursion model: conformance catches a broken SUT that ignores the depth cap" {
+    let sp = verify.spec<FormModel, FormState, FormAct>(FormModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "form_recursion_model_sut_depth" })
+    let broken = BrokenFormSut {
+        phase: 0u8, fresh_count: 0u8, cycle_built: false, depth: 0u8, entered: 0u8,
+        cycle_blocked: false, depth_blocked: false, last_action: 0u8, last_blocked: 0u8, bug: 1u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "form_recursion_model_sut_depth" })
+    let verdict = verify.breaks("sut-ignore-depth", proof, op: .Some("descend-fresh"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "form recursion model: conformance catches a broken SUT that enters a cycle" {
+    let sp = verify.spec<FormModel, FormState, FormAct>(FormModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "form_recursion_model_sut_cycle" })
+    let broken = BrokenFormSut {
+        phase: 0u8, fresh_count: 0u8, cycle_built: false, depth: 0u8, entered: 0u8,
+        cycle_blocked: false, depth_blocked: false, last_action: 0u8, last_blocked: 0u8, bug: 2u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "form_recursion_model_sut_cycle" })
+    let verdict = verify.breaks("sut-ignore-cycle", proof, op: .Some("descend-cycle"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "form recursion model: conformance catches a broken SUT that drops the entered count" {
+    let sp = verify.spec<FormModel, FormState, FormAct>(FormModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "form_recursion_model_sut_finish" })
+    let broken = BrokenFormSut {
+        phase: 0u8, fresh_count: 0u8, cycle_built: false, depth: 0u8, entered: 0u8,
+        cycle_blocked: false, depth_blocked: false, last_action: 0u8, last_blocked: 0u8, bug: 4u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "form_recursion_model_sut_finish" })
+    let verdict = verify.breaks("sut-finish-drops", proof, op: .Some("finish"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}

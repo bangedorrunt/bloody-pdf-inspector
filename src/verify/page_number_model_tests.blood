@@ -1,0 +1,99 @@
+namespace pdf_inspector.verify.page_number_model
+
+test "page number model: exhaustive exploration and conformance over real filter" {
+    let sp = verify.spec<PageNumberModel, PageNumberState, PageNumberAct>(PageNumberModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "page_number_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "page_number_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "page number model: planted remove-in-context bug is caught" {
+    let mutant = verify.spec<PageNumberModel, PageNumberState, PageNumberAct>(PageNumberModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "page_number_model_mutant_context" }).verdict
+    let verdict = verify.breaks("remove-in-context", proof, op: .Some("keep-context"), kind: .Some(verify.FailureKind.Custom("removed-in-context")))
+    verdict.assert_caught()
+}
+
+test "page number model: planted keep-isolated bug is caught" {
+    let mutant = verify.spec<PageNumberModel, PageNumberState, PageNumberAct>(PageNumberModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "page_number_model_mutant_isolated" }).verdict
+    let verdict = verify.breaks("keep-isolated", proof, op: .Some("remove-page-number"), kind: .Some(verify.FailureKind.Custom("kept-page-number")))
+    verdict.assert_caught()
+}
+
+test "page number model: planted drop-content bug is caught" {
+    let mutant = verify.spec<PageNumberModel, PageNumberState, PageNumberAct>(PageNumberModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "page_number_model_mutant_content" }).verdict
+    let verdict = verify.breaks("drop-content", proof, op: .Some("only-page-numbers"), kind: .Some(verify.FailureKind.Custom("dropped-content")))
+    verdict.assert_caught()
+}
+
+test "page number model: planted keep-before-break bug is caught" {
+    let mutant = verify.spec<PageNumberModel, PageNumberState, PageNumberAct>(PageNumberModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "page_number_model_mutant_break" }).verdict
+    let verdict = verify.breaks("keep-before-break", proof, op: .Some("remove-page-number"), kind: .Some(verify.FailureKind.Custom("kept-page-number")))
+    verdict.assert_caught()
+}
+
+test "page number model: planted count-wrong bug is caught" {
+    let mutant = verify.spec<PageNumberModel, PageNumberState, PageNumberAct>(PageNumberModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "page_number_model_mutant_count" }).verdict
+    let verdict = verify.breaks("count-wrong", proof, op: .Some("count"), kind: .Some(verify.FailureKind.Custom("bad-count")))
+    verdict.assert_caught()
+}
+
+test "page number model: honest proof survives the mutation gate" {
+    let honest = verify.spec<PageNumberModel, PageNumberState, PageNumberAct>(PageNumberModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "page_number_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "page number model: conformance catches a broken SUT that removes in context" {
+    let sp = verify.spec<PageNumberModel, PageNumberState, PageNumberAct>(PageNumberModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "page_number_model_sut_context" })
+    let broken = BrokenPageNumberSut {
+        phase: 0u8, n: 0u8, k0: 0u8, k1: 0u8, k2: 0u8,
+        removed_mask: 0u8, kept: 0u8, removed: 0u8, bug: 1u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "page_number_model_sut_context" })
+    let verdict = verify.breaks("sut-remove-in-context", proof, op: .Some("filter"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "page number model: conformance catches a broken SUT that keeps isolated page numbers" {
+    let sp = verify.spec<PageNumberModel, PageNumberState, PageNumberAct>(PageNumberModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "page_number_model_sut_isolated" })
+    let broken = BrokenPageNumberSut {
+        phase: 0u8, n: 0u8, k0: 0u8, k1: 0u8, k2: 0u8,
+        removed_mask: 0u8, kept: 0u8, removed: 0u8, bug: 2u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "page_number_model_sut_isolated" })
+    let verdict = verify.breaks("sut-keep-isolated", proof, op: .Some("filter"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "page number model: conformance catches a broken SUT that drops content" {
+    let sp = verify.spec<PageNumberModel, PageNumberState, PageNumberAct>(PageNumberModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "page_number_model_sut_content" })
+    let broken = BrokenPageNumberSut {
+        phase: 0u8, n: 0u8, k0: 0u8, k1: 0u8, k2: 0u8,
+        removed_mask: 0u8, kept: 0u8, removed: 0u8, bug: 3u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "page_number_model_sut_content" })
+    let verdict = verify.breaks("sut-drop-content", proof, op: .Some("filter"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}

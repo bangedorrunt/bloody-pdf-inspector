@@ -1,0 +1,179 @@
+namespace pdf_inspector
+
+// ---------------------------------------------------------------------------
+// Synthetic PDF helpers for inline-image detector tests
+// ---------------------------------------------------------------------------
+
+priv fn ri_pad10(n: u64) -> str {
+    let s = ""
+    std.text.push_u64_pad_start(mut s, n, 10, std.text.Char(48))
+    s
+}
+
+priv fn ri_assemble(objects: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let offsets: Vec<u64> = []
+    for i in 0..objects.len() {
+        offsets.push(out.len())
+        out.push_u64(i + 1)
+        out.push_str(" 0 obj\n")
+        out.push_str(objects[i])
+        out.push_str("\nendobj\n")
+    }
+    let xref = out.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(objects.len() + 1)
+    out.push_str("\n0000000000 65535 f \n")
+    for i in 0..offsets.len() {
+        out.push_str(ri_pad10(offsets[i]))
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(objects.len() + 1)
+    out.push_str(" /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
+}
+
+priv fn ri_page(content: str) -> Vec<u8> {
+    let objects: Vec<str> = []
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objects.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>")
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    objects.push("<< /Length ${content.len()} >>\nstream\n${content}\nendstream")
+    ri_assemble(objects)
+}
+
+priv fn ri_page_with_form(form_content: str, page_content: str) -> Vec<u8> {
+    let objects: Vec<str> = []
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objects.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> /XObject << /FmInline 5 0 R >> >> /Contents 6 0 R >>")
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    objects.push("<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Length ${form_content.len()} >>\nstream\n${form_content}\nendstream")
+    objects.push("<< /Length ${page_content.len()} >>\nstream\n${page_content}\nendstream")
+    ri_assemble(objects)
+}
+
+priv fn ri_page_with_colorspaces(content: str) -> Vec<u8> {
+    let objects: Vec<str> = []
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objects.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> /ColorSpace << /CS0 [/ICCBased 5 0 R] /CS1 /DeviceCMYK /CS2 [/Indexed /DeviceRGB 1 <000000ffffff>] /CS3 [/DeviceN [/A /B] /DeviceGray] /CS4 [/Separation /Spot] >> >> /Contents 6 0 R >>")
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    objects.push("<< /N 3 /Length 0 >>\nstream\n\nendstream")
+    objects.push("<< /Length ${content.len()} >>\nstream\n${content}\nendstream")
+    ri_assemble(objects)
+}
+
+priv fn ri_analyze(pdf: Vec<u8>) -> PageAnalysis {
+    let loaded = load_pdf_mem(pdf)
+    match loaded {
+        .Ok(d) => {
+            let doc = d
+            analyze_page(mut doc, doc.pages[0])
+        },
+        .Err(_) => PageAnalysis.default(),
+    }
+}
+
+priv fn ri_detect(pdf: Vec<u8>) -> PdfTypeResult {
+    let loaded = load_pdf_mem(pdf)
+    match loaded {
+        .Ok(d) => {
+            let doc = d
+            detect_from_document(mut doc, DetectionConfig.default())
+        },
+        .Err(_) => PdfTypeResult {
+            pdf_type: .Mixed, page_count: 0u32, pages_sampled: 0u32, pages_with_text: 0u32,
+            confidence: 0.0, title: .None, author: .None, subject: .None, keywords: .None,
+            creator: .None, producer: .None, creation_date: .None, mod_date: .None,
+            ocr_recommended: false, pages_needing_ocr: [], ocr_reasons_by_page: [],
+        },
+    }
+}
+
+priv fn ri_scan(content: str) -> (u32, u32, u32) {
+    let a = ri_analyze(ri_page(content))
+    (a.text_operator_count, a.executed_text_operator_count, a.invisible_text_operator_count)
+}
+
+// ---------------------------------------------------------------------------
+// Inline images (reference detector/content_scan_tests.rs)
+// ---------------------------------------------------------------------------
+
+test "regression inline image: alone makes an image page" {
+    let raster = "q 612 0 0 792 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /G ID x EI Q\n"
+    let a = ri_analyze(ri_page(raster))
+    assert a.has_images
+    assert a.image_count == 1u32
+    let det_scan = ri_detect(ri_page(raster))
+    assert det_scan.pdf_type is .Scanned
+    assert det_scan.ocr_reasons_by_page.len() == 1u64
+    assert det_scan.ocr_reasons_by_page[0].reasons[0] == OCR_REASON_SCANNED
+}
+
+test "regression inline image: in a form counts only when the form runs" {
+    let form = "q 612 0 0 792 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /G ID x EI Q"
+    let body = ""
+    for n in 0..12u64 {
+        let y = 720u64 - 16u64 * n
+        body.push("BT /F1 12 Tf 72 ${y} Td (Paragraph line ${n} of body text) Tj ET\n")
+    }
+    let not_invoked = ri_page_with_form(form, body)
+    let a0 = ri_analyze(not_invoked.clone())
+    assert !a0.has_images
+    assert a0.image_count == 0u32
+    let d0 = ri_detect(not_invoked)
+    assert d0.pdf_type is .TextBased
+    assert d0.pages_needing_ocr.len() == 0u64
+
+    let invoked = ri_page_with_form(form, "/FmInline Do\n${body}")
+    let a1 = ri_analyze(invoked.clone())
+    assert a1.has_images
+    assert !a1.has_invisible_text_layer
+    let d1 = ri_detect(invoked)
+    assert d1.pdf_type is .TextBased
+    assert d1.pages_needing_ocr.len() == 0u64
+}
+
+test "regression inline image: comment in header is passed over" {
+    let headers = [
+        "/W 8 % eight wide\n/H 1 /BPC 8 /CS /G",
+        "/W 8 /H 1 % one high\r/BPC 8 /CS /G",
+        "/W 8 /H 1 /BPC 8 /CS /G % gray, and ID is no data yet\n",
+    ]
+    for i in 0..headers.len() {
+        let content = "BI ${headers[i]} ID  EI 3 Tr EI BT /F1 12 Tf (a) Tj ET"
+        let (t, e, h) = ri_scan(content)
+        assert t == 1u32 && e == 1u32 && h == 0u32
+    }
+}
+
+test "regression inline image: nested header value is no entry" {
+    let headers = [
+        "/DP << /W 100 /H 100 /Columns 8 >> /W 8 /H 1 /BPC 8 /CS /G",
+        "/W 8 /H 1 /BPC 8 /CS /G /DP << /F /Fl /Predictor 2 >>",
+        "/W 8 /D [0 1] /H 1 /BPC 8 /CS /G /DP [<< /W 100 >>]",
+    ]
+    for i in 0..headers.len() {
+        let content = "BI ${headers[i]} ID  EI 3 Tr EI BT /F1 12 Tf (a) Tj ET"
+        let (t, e, h) = ri_scan(content)
+        assert t == 1u32 && e == 1u32 && h == 0u32
+    }
+}
+
+test "regression inline image: named colour space resolved in resources" {
+    let data = "  EI 3 Tr   "
+    let spaces = ["CS0", "CS1", "CS2", "CS3", "CS4"]
+    let widths = [4u64, 3u64, 12u64, 6u64, 12u64]
+    for i in 0..spaces.len() {
+        let content = "BI /W ${widths[i]} /H 1 /BPC 8 /CS /${spaces[i]} ID ${data} EI BT /F1 12 Tf (a) Tj ET"
+        let a = ri_analyze(ri_page_with_colorspaces(content))
+        assert a.executed_text_operator_count == 1u32
+        assert a.invisible_text_operator_count == 0u32
+    }
+}

@@ -1,0 +1,358 @@
+namespace pdf_inspector.verify.chart_region_model
+
+/// Abstract chart-region pipeline: add up to three bar clusters, merge
+/// overlapping regions, then claim a text item inside or beside them.
+@derive(Eq, Ord, Hash, Copy)
+pub struct ChartState {
+    pub phase: u8
+    pub n: u8
+    pub c0: u8
+    pub c1: u8
+    pub c2: u8
+    pub merged_count: u8
+    pub item_kind: u8
+    pub claimed: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum ChartAct {
+    AddRegion { cell: u8 }
+    Merge
+    Claim { item_kind: u8 }
+}
+
+/// `bug` 0 honest; 1 merge never merges overlaps; 2 merge always returns one
+/// region; 3 merge drops every region; 4 claim marks a bullet; 5 claim marks
+/// outside prose; 6 claim misses an adjacent label.
+@derive(Copy)
+pub struct ChartModel {
+    pub bug: u8,
+}
+
+priv fn initial_state() -> ChartState {
+    ChartState {
+        phase: 0u8, n: 0u8, c0: 0u8, c1: 0u8, c2: 0u8,
+        merged_count: 0u8, item_kind: 0u8, claimed: false,
+    }
+}
+
+priv fn action_name(a: ChartAct) -> str {
+    match a {
+        ChartAct.AddRegion { cell } => "add-region ${cell}",
+        ChartAct.Merge => "merge",
+        ChartAct.Claim { item_kind } => "claim ${item_kind}",
+    }
+}
+
+impl verify.Named<ChartAct> for ChartModel {
+    fn action_name(_m: Self, a: ChartAct) -> str { action_name(a) }
+}
+
+priv fn cell_at(s: ChartState, i: u8) -> u8 {
+    if i == 0u8 { s.c0 } else if i == 1u8 { s.c1 } else { s.c2 }
+}
+
+priv fn has_cell(s: ChartState, cell: u8) -> bool {
+    for i in 0..s.n {
+        if cell_at(s, i) == cell { return true }
+    }
+    false
+}
+
+priv fn has_cell0(s: ChartState) -> bool { has_cell(s, 0u8) }
+
+priv fn has_cluster(s: ChartState) -> bool {
+    has_cell(s, 0u8) || has_cell(s, 1u8) || has_cell(s, 3u8)
+}
+
+priv fn expected_merged(s: ChartState) -> u8 {
+    let count: u8 = 0u8
+    if has_cluster(s) { count += 1u8 }
+    if has_cell(s, 2u8) { count += 1u8 }
+    count
+}
+
+priv fn expected_claim(s: ChartState, item_kind: u8) -> bool {
+    has_cell0(s) && (item_kind == 0u8 || item_kind == 1u8)
+}
+
+priv fn model_step(m: ChartModel, s: ChartState, a: ChartAct) -> Option<ChartState> {
+    match a {
+        ChartAct.AddRegion { cell } => {
+            if s.phase > 1u8 || s.n >= 3u8 || cell > 3u8 { return .None }
+            let out = s
+            if s.n == 0u8 { out.c0 = cell } else if s.n == 1u8 { out.c1 = cell } else { out.c2 = cell }
+            out.n = s.n + 1u8
+            out.phase = 1u8
+            .Some(out)
+        },
+        ChartAct.Merge => {
+            if s.phase != 1u8 { return .None }
+            let out = s
+            out.phase = 2u8
+            let want = expected_merged(s)
+            out.merged_count = if m.bug == 1u8 { s.n }
+                else if m.bug == 2u8 { if s.n > 0u8 { 1u8 } else { 0u8 } }
+                else if m.bug == 3u8 { 0u8 }
+                else { want }
+            .Some(out)
+        },
+        ChartAct.Claim { item_kind } => {
+            if s.phase != 2u8 || item_kind > 4u8 { return .None }
+            let out = s
+            out.phase = 3u8
+            out.item_kind = item_kind
+            let want = expected_claim(s, item_kind)
+            out.claimed = if m.bug == 4u8 && item_kind == 3u8 { true }
+                else if m.bug == 5u8 && item_kind == 2u8 { true }
+                else if m.bug == 6u8 && item_kind == 1u8 { false }
+                else { want }
+            .Some(out)
+        },
+    }
+}
+
+priv fn model_check(s: ChartState, mut broken: Vec<verify.FailureId>) {
+    if s.phase > 3u8 {
+        broken.push(verify.FailureId.invariant("phase-range", verify.FailureKind.Custom("bad-phase")))
+    }
+    if s.phase == 0u8 {
+        if s.n != 0u8 || s.c0 != 0u8 || s.c1 != 0u8 || s.c2 != 0u8
+            || s.merged_count != 0u8 || s.item_kind != 0u8 || s.claimed
+        {
+            broken.push(verify.FailureId.invariant("idle-clean", verify.FailureKind.Custom("idle-dirty")))
+        }
+        return
+    }
+    if s.n < 1u8 || s.n > 3u8 || s.c0 > 3u8 || s.c1 > 3u8 || s.c2 > 3u8 {
+        broken.push(verify.FailureId.invariant("input-range", verify.FailureKind.Custom("bad-input")))
+    }
+    if s.phase == 1u8 {
+        if s.merged_count != 0u8 || s.item_kind != 0u8 || s.claimed {
+            broken.push(verify.FailureId.invariant("loaded-clean", verify.FailureKind.Custom("loaded-dirty")))
+        }
+        return
+    }
+    let want_merged = expected_merged(s)
+    if s.merged_count != want_merged {
+        broken.push(verify.FailureId.invariant("merge-count", verify.FailureKind.Custom("bad-merge-count")))
+    }
+    if s.phase == 2u8 {
+        if s.item_kind != 0u8 || s.claimed {
+            broken.push(verify.FailureId.invariant("merged-clean", verify.FailureKind.Custom("merged-dirty")))
+        }
+        return
+    }
+    let want_claim = expected_claim(s, s.item_kind)
+    if s.claimed != want_claim {
+        broken.push(verify.FailureId.invariant("claim-result", verify.FailureKind.Custom("bad-claim")))
+    }
+}
+
+impl verify.Model<ChartState, ChartAct> for ChartModel {
+    fn init(_m: Self, mut out: Vec<ChartState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(_m: Self, s: ChartState, mut out: Vec<ChartAct>) {
+        if s.phase == 0u8 {
+            for cell in 0..=3u8 { out.push(ChartAct.AddRegion { cell }) }
+        } else if s.phase == 1u8 {
+            if s.n < 3u8 {
+                for cell in 0..=3u8 { out.push(ChartAct.AddRegion { cell }) }
+            }
+            out.push(ChartAct.Merge)
+        } else if s.phase == 2u8 {
+            for item_kind in 0..=4u8 { out.push(ChartAct.Claim { item_kind }) }
+        }
+    }
+
+    fn step(m: Self, s: ChartState, a: ChartAct) -> Option<ChartState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: ChartState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conformance SUT over real merge_chart_regions / item_is_in_chart_region
+// ---------------------------------------------------------------------------
+
+pub struct ChartSut {
+    pub phase: u8
+    pub n: u8
+    pub c0: u8
+    pub c1: u8
+    pub c2: u8
+    pub merged_count: u8
+    pub item_kind: u8
+    pub claimed: bool,
+    pub regions: Vec<(f32, f32, f32, f32)>,
+}
+
+priv fn new_sut() -> ChartSut {
+    ChartSut {
+        phase: 0u8, n: 0u8, c0: 0u8, c1: 0u8, c2: 0u8,
+        merged_count: 0u8, item_kind: 0u8, claimed: false, regions: [],
+    }
+}
+
+priv fn chart_cell_bounds(cell: u8) -> (f32, f32, f32, f32) {
+    if cell == 0u8 { (0.0, 0.0, 100.0, 100.0) }
+    else if cell == 1u8 { (90.0, 0.0, 190.0, 100.0) }
+    else if cell == 2u8 { (300.0, 300.0, 400.0, 400.0) }
+    else { (95.0, -95.0, 195.0, 5.0) }
+}
+
+priv fn chart_sut_cell_at(sut: ChartSut, i: u8) -> u8 {
+    if i == 0u8 { sut.c0 } else if i == 1u8 { sut.c1 } else { sut.c2 }
+}
+
+priv fn broken_chart_cell_at(sut: BrokenChartSut, i: u8) -> u8 {
+    if i == 0u8 { sut.c0 } else if i == 1u8 { sut.c1 } else { sut.c2 }
+}
+
+priv fn chart_make_item(item_kind: u8) -> pdf_inspector.TextItem {
+    let text = if item_kind == 0u8 { "Data" }
+        else if item_kind == 1u8 { "Label" }
+        else if item_kind == 2u8 { "Prose" }
+        else if item_kind == 3u8 { "•" }
+        else { "Results improved across all sectors" }
+    let x: f32 = if item_kind == 2u8 { 500.0 } else { 50.0 }
+    let y: f32 = if item_kind == 2u8 { 500.0 } else if item_kind == 0u8 { 50.0 } else { 105.0 }
+    let width: f32 = if item_kind == 0u8 { 20.0 }
+        else if item_kind == 1u8 { 30.0 }
+        else if item_kind == 2u8 { 20.0 }
+        else if item_kind == 3u8 { 5.0 }
+        else { 350.0 }
+    pdf_inspector.TextItem {
+        text, x, y, width, height: 12.0, rotation: 0.0, advance_known: true,
+        font: "F1", font_tag: "F1", legacy_symbol_rewrite: false, font_size: 12.0,
+        page: 1u32, is_bold: false, is_italic: false, font_weight: .None,
+        bold_source: .None, fixed_pitch: .None, fill_color: .None, stroke_color: .None,
+        render_mode: .None, is_underline: false, is_strikeout: false,
+        layout_strikeout: false, item_type: .Text, mcid: .None, baseline_shift: 0.0,
+    }
+}
+
+impl verify.Sut<ChartState, ChartAct> for ChartSut {
+    fn reset(mut sut: Self) {
+        sut.phase = 0u8
+        sut.n = 0u8
+        sut.c0 = 0u8
+        sut.c1 = 0u8
+        sut.c2 = 0u8
+        sut.merged_count = 0u8
+        sut.item_kind = 0u8
+        sut.claimed = false
+        sut.regions.clear()
+    }
+
+    fn apply(mut sut: Self, a: ChartAct) fails { verify.Refused } {
+        match a {
+            ChartAct.AddRegion { cell } => {
+                if sut.phase > 1u8 || sut.n >= 3u8 || cell > 3u8 { fail verify.Refused {} }
+                if sut.n == 0u8 { sut.c0 = cell } else if sut.n == 1u8 { sut.c1 = cell } else { sut.c2 = cell }
+                sut.n += 1u8
+                sut.phase = 1u8
+            },
+            ChartAct.Merge => {
+                if sut.phase != 1u8 { fail verify.Refused {} }
+                let raw: Vec<(f32, f32, f32, f32)> = []
+                for i in 0..sut.n { raw.push(chart_cell_bounds(chart_sut_cell_at(sut, i))) }
+                let merged = pdf_inspector.merge_chart_regions(raw)
+                sut.merged_count = merged.len().to_u8()
+                sut.regions = merged
+                sut.phase = 2u8
+            },
+            ChartAct.Claim { item_kind } => {
+                if sut.phase != 2u8 || item_kind > 4u8 { fail verify.Refused {} }
+                let item = chart_make_item(item_kind)
+                sut.claimed = pdf_inspector.item_is_in_chart_region(item, sut.regions.view_of())
+                sut.item_kind = item_kind
+                sut.phase = 3u8
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> ChartState {
+        ChartState {
+            phase: sut.phase, n: sut.n, c0: sut.c0, c1: sut.c1, c2: sut.c2,
+            merged_count: sut.merged_count, item_kind: sut.item_kind, claimed: sut.claimed,
+        }
+    }
+}
+
+/// Deliberately broken SUT over the real chart pipeline: `bug` 1 never
+/// merges overlaps, 2 always reports one region, 3 drops every region,
+/// 4 claims a bullet, 5 claims outside prose, 6 misses an adjacent label.
+pub struct BrokenChartSut {
+    pub phase: u8
+    pub n: u8
+    pub c0: u8
+    pub c1: u8
+    pub c2: u8
+    pub merged_count: u8
+    pub item_kind: u8
+    pub claimed: bool,
+    pub regions: Vec<(f32, f32, f32, f32)>,
+    pub bug: u8,
+}
+
+impl verify.Sut<ChartState, ChartAct> for BrokenChartSut {
+    fn reset(mut sut: Self) {
+        sut.phase = 0u8
+        sut.n = 0u8
+        sut.c0 = 0u8
+        sut.c1 = 0u8
+        sut.c2 = 0u8
+        sut.merged_count = 0u8
+        sut.item_kind = 0u8
+        sut.claimed = false
+        sut.regions.clear()
+    }
+
+    fn apply(mut sut: Self, a: ChartAct) fails { verify.Refused } {
+        match a {
+            ChartAct.AddRegion { cell } => {
+                if sut.phase > 1u8 || sut.n >= 3u8 || cell > 3u8 { fail verify.Refused {} }
+                if sut.n == 0u8 { sut.c0 = cell } else if sut.n == 1u8 { sut.c1 = cell } else { sut.c2 = cell }
+                sut.n += 1u8
+                sut.phase = 1u8
+            },
+            ChartAct.Merge => {
+                if sut.phase != 1u8 { fail verify.Refused {} }
+                let raw: Vec<(f32, f32, f32, f32)> = []
+                for i in 0..sut.n { raw.push(chart_cell_bounds(broken_chart_cell_at(sut, i))) }
+                let merged = pdf_inspector.merge_chart_regions(raw)
+                let real_count = merged.len().to_u8()
+                sut.merged_count = if sut.bug == 1u8 { sut.n }
+                    else if sut.bug == 2u8 { if sut.n > 0u8 { 1u8 } else { 0u8 } }
+                    else if sut.bug == 3u8 { 0u8 }
+                    else { real_count }
+                sut.regions = merged
+                sut.phase = 2u8
+            },
+            ChartAct.Claim { item_kind } => {
+                if sut.phase != 2u8 || item_kind > 4u8 { fail verify.Refused {} }
+                let item = chart_make_item(item_kind)
+                let real = pdf_inspector.item_is_in_chart_region(item, sut.regions.view_of())
+                sut.claimed = if sut.bug == 4u8 && item_kind == 3u8 { true }
+                    else if sut.bug == 5u8 && item_kind == 2u8 { true }
+                    else if sut.bug == 6u8 && item_kind == 1u8 { false }
+                    else { real }
+                sut.item_kind = item_kind
+                sut.phase = 3u8
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> ChartState {
+        ChartState {
+            phase: sut.phase, n: sut.n, c0: sut.c0, c1: sut.c1, c2: sut.c2,
+            merged_count: sut.merged_count, item_kind: sut.item_kind, claimed: sut.claimed,
+        }
+    }
+}
