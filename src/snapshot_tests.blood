@@ -119,18 +119,16 @@ test "api: detect_pdf_mem reports scanned page reason" {
     }
 }
 
-test "api: shinagawa_identity_h drops garbled page markdown" {
+test "api: shinagawa_identity_h decodes Japan1 predefined CMap" {
     provide { std.sys.SystemFs } {
         let data: Vec<u8> = std.sys.Fs.read("fixtures/shinagawa_identity_h.pdf")?
         let res = process_pdf_mem(data)
         match res {
             .Ok(r) => {
                 assert r.pdf_type is .TextBased
-                assert r.pages_needing_ocr.len() == 1u64
-                assert r.pages_needing_ocr[0] == 1u32
-                assert r.ocr_reasons_by_page[0].reasons.contains("suspected_garbled_text")
+                assert r.pages_needing_ocr.len() == 0u64
                 match r.markdown {
-                    .Some(m) => assert m.len() == 0u64,
+                    .Some(m) => assert m.contains("羽田空港"),
                     .None => assert false,
                 }
             },
