@@ -355,9 +355,9 @@ pub fn strip_repeated_lines(lines: Vec<TextLine>, page_count: u32) -> Vec<TextLi
             if is_structural_line(line_plain_text(lines[idx]).trim()) { structural = true; break }
         }
         if structural {
-            protected.push((band_pages[k], band_buckets[k] - 1i32))
+            protected.push((band_pages[k], band_buckets[k].wrapping_sub(1i32)))
             protected.push((band_pages[k], band_buckets[k]))
-            protected.push((band_pages[k], band_buckets[k] + 1i32))
+            protected.push((band_pages[k], band_buckets[k].wrapping_add(1i32)))
         }
     }
 

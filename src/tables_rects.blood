@@ -158,7 +158,8 @@ pub fn cluster_rects(rects: [(f32, f32, f32, f32)], tolerance: f32, min_size: u6
     let n = rects.len()
     let uf = UnionFind.new(n)
     let cell = std.f32.max(CLUSTER_GRID_CELL, tolerance * 4.0)
-    let grid: Vec<((i32, i32), Vec<u64>)> = []
+    let grid: Map<(i32, i32), u64> = Map.new()
+    let buckets: Vec<Vec<u64>> = []
     let large: Vec<u64> = []
     for idx in 0..n {
         let r = rects[idx]
@@ -167,28 +168,38 @@ pub fn cluster_rects(rects: [(f32, f32, f32, f32)], tolerance: f32, min_size: u6
         if xs is .Some(xr) && ys is .Some(yr) {
             for gx in xr.0..=xr.1 {
                 for gy in yr.0..=yr.1 {
-                    bucket_add(mut grid, (gx, gy), idx)
+                    let key = (gx, gy)
+                    if grid.lookup(key) is .Some(bi) {
+                        buckets[bi].push(idx)
+                    } else {
+                        let bi = buckets.len()
+                        let vals: Vec<u64> = []
+                        vals.push(idx)
+                        buckets.push(vals)
+                        grid.insert(key, bi)
+                    }
                 }
             }
         } else {
             large.push(idx)
         }
     }
-    let keys: Vec<(i32, i32)> = []
-    for b in grid { keys.push(b.0) }
+    let keys: Vec<(i32, i32)> = grid.keys_view().to_vec()
     keys.sort()
     let keys_by_y: Vec<(i32, Vec<i32>)> = []
+    let y_index: Map<i32, u64> = Map.new()
     for key in keys {
-        let bucket = bucket_get(grid, key)
+        let bi = grid.get(key) ?? 0
+        let bucket = buckets[bi].clone()
         union_bucket_pairs(mut uf, rects, bucket, tolerance)
-        let found = false
-        for yi in 0..keys_by_y.len() {
-            if keys_by_y[yi].0 == key.1 { keys_by_y[yi].1.push(key.0); found = true; break }
-        }
-        if !found {
+        if y_index.lookup(key.1) is .Some(yi) {
+            keys_by_y[yi].1.push(key.0)
+        } else {
+            let yi = keys_by_y.len()
             let gxs: Vec<i32> = []
             gxs.push(key.0)
             keys_by_y.push((key.1, gxs))
+            y_index.insert(key.1, yi)
         }
     }
     for i in large {
@@ -207,7 +218,7 @@ pub fn cluster_rects(rects: [(f32, f32, f32, f32)], tolerance: f32, min_size: u6
             for k in start..gxs.len() {
                 let gx = gxs[k]
                 if gx > x_hi { break }
-                let bucket = bucket_get(grid, (gx, gy))
+                let bucket = buckets[grid.get((gx, gy)) ?? 0].clone()
                 let pairs: u64 = 0
                 for j in bucket {
                     if pairs >= MAX_CLUSTER_PAIRS_PER_CELL { break }
@@ -274,16 +285,17 @@ pub fn cluster_rects(rects: [(f32, f32, f32, f32)], tolerance: f32, min_size: u6
         }
     }
     let groups: Vec<(u64, Vec<u64>)> = []
+    let group_index: Map<u64, u64> = Map.new()
     for i in 0..n {
         let root = uf.find(i)
-        let found = false
-        for gi in 0..groups.len() {
-            if groups[gi].0 == root { groups[gi].1.push(i); found = true; break }
-        }
-        if !found {
+        if group_index.lookup(root) is .Some(gi) {
+            groups[gi].1.push(i)
+        } else {
+            let gi = groups.len()
             let g: Vec<u64> = []
             g.push(i)
             groups.push((root, g))
+            group_index.insert(root, gi)
         }
     }
     let result: Vec<(u64, Vec<u64>)> = []
