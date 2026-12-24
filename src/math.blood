@@ -1,0 +1,2060 @@
+namespace pdf_inspector.math
+
+const ATOM: str = "\u{1}"
+
+// LaTeX for formula regions read from the PDF's own text layer.
+//
+// Ported from firecrawl/pdf-inspector (reference/pdf-inspector/src/math/mod.rs,
+// math/glyph.rs, math/latex.rs, extractor/math_glyphs.rs). A formula a layout
+// model boxes on a born-digital page is usually set from TeX's math fonts,
+// whose glyphs carry what a formula reader needs: characters, sizes and
+// baselines. extract_math_latex_in_regions_mem reads the glyphs inside each
+// region and rebuilds one line of LaTeX from them — sub- and superscripts
+// from baselines and sizes, limits of large operators, accents, and
+// delimiters built from pieces. Fractions, radicals, matrices and multi-line
+// displays are not rebuilt.
+
+/// Coordinate frame region rects are read in.
+@derive(Copy, Eq, Show)
+pub enum PositionFrame {
+    Sheet,
+    Display,
+}
+
+pub fn PositionFrame.default() -> PositionFrame { .Sheet }
+
+/// Whether a region's text layer is fit to read a formula from.
+@derive(Copy, Eq, Show)
+pub enum MathGate {
+    Pass,
+    NoGlyphs,
+    Invisible,
+    Unmapped,
+    NonMathFonts,
+}
+
+pub fn MathGate.as_str(g: MathGate) -> str {
+    match g {
+        .Pass => "pass",
+        .NoGlyphs => "no_glyphs",
+        .Invisible => "invisible",
+        .Unmapped => "unmapped",
+        .NonMathFonts => "non_math_fonts",
+    }
+}
+
+/// The LaTeX read for one region.
+pub struct MathRegionLatex {
+    pub latex: str
+    pub gate: MathGate
+    pub glyphs: u64
+}
+
+/// The regions of one page, parallel to the rects asked for.
+pub struct PageMathRegions {
+    pub page: u32
+    pub regions: Vec<MathRegionLatex>
+}
+
+/// Font class of a glyph.
+@derive(Copy, Eq)
+pub enum FontClass {
+    Roman,
+    Italic,
+    Bold,
+    Symbol,
+    Blackboard,
+    Fraktur,
+    Script,
+    Extension,
+}
+
+/// A glyph or a finished atom (`tex` set). `y` grows downwards.
+pub struct G {
+    pub c: str
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+    pub base: f32
+    pub size: f32
+    pub class: FontClass
+    pub tex: Option<str>
+}
+
+pub fn G.xc(g: G) -> f32 { (g.x0 + g.x1) / 2.0 }
+pub fn G.yc(g: G) -> f32 { (g.y0 + g.y1) / 2.0 }
+
+/// One painted glyph in the page's reading frame: PDF points, `y` down,
+/// turned so the page's dominant baseline direction reads left to right.
+pub struct MathGlyph {
+    pub text: str
+    pub code: u32
+    pub font: str
+    pub x0: f32
+    pub x1: f32
+    pub base: f32
+    pub size: f32
+    pub invisible: bool
+    pub to_unicode: bool
+}
+
+/// Visible page box in raw PDF user space, normalized so x0 < x1, y0 < y1.
+@derive(Copy)
+pub struct PageBox {
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+}
+
+pub fn PageBox.width(b: PageBox) -> f32 { b.x1 - b.x0 }
+pub fn PageBox.height(b: PageBox) -> f32 { b.y1 - b.y0 }
+
+pub fn PageBox.from_corners(ax: f32, ay: f32, bx: f32, by: f32) -> Option<PageBox> {
+    if !(std.f32.is_finite(ax) && std.f32.is_finite(ay) && std.f32.is_finite(bx) && std.f32.is_finite(by)) {
+        return .None
+    }
+    let b = PageBox {
+        x0: std.f32.min(ax, bx),
+        y0: std.f32.min(ay, by),
+        x1: std.f32.max(ax, bx),
+        y1: std.f32.max(ay, by),
+    }
+    if b.x1 > b.x0 && b.y1 > b.y0 { .Some(b) } else { .None }
+}
+
+pub fn PageBox.intersect(a: PageBox, b: PageBox) -> Option<PageBox> {
+    let r = PageBox {
+        x0: std.f32.max(a.x0, b.x0),
+        y0: std.f32.max(a.y0, b.y0),
+        x1: std.f32.min(a.x1, b.x1),
+        y1: std.f32.min(a.y1, b.y1),
+    }
+    if r.x1 > r.x0 && r.y1 > r.y0 { .Some(r) } else { .None }
+}
+
+priv fn letter_box() -> PageBox {
+    PageBox { x0: 0.0, y0: 0.0, x1: 612.0, y1: 792.0 }
+}
+
+/// The frame a page's glyphs are reported in: user space turned by
+/// `quarter_turns` quarter turns clockwise, with `y` flipped to grow down.
+@derive(Copy)
+pub struct ReadingFrame {
+    pub quarter_turns: u8
+    pub page_box: PageBox
+}
+
+pub fn ReadingFrame.turn(f: ReadingFrame, x: f32, y: f32) -> (f32, f32) {
+    let tx = x
+    let ty = y
+    if f.quarter_turns == 1u8 {
+        tx = y
+        ty = -x
+    } else if f.quarter_turns == 2u8 {
+        tx = -x
+        ty = -y
+    } else if f.quarter_turns == 3u8 {
+        tx = -y
+        ty = x
+    }
+    (tx, -ty)
+}
+
+/// A rect in the sheet frame's top-left space as the bounding box of its
+/// corners in this frame.
+pub fn ReadingFrame.sheet_rect(f: ReadingFrame, rect: [f32; 4]) -> [f32; 4] {
+    let b = f.page_box
+    let c0 = f.turn(rect[0] + b.x0, b.y1 - rect[1])
+    let c1 = f.turn(rect[2] + b.x0, b.y1 - rect[1])
+    let c2 = f.turn(rect[0] + b.x0, b.y1 - rect[3])
+    let c3 = f.turn(rect[2] + b.x0, b.y1 - rect[3])
+    let min_x = std.f32.min(std.f32.min(c0.0, c1.0), std.f32.min(c2.0, c3.0))
+    let max_x = std.f32.max(std.f32.max(c0.0, c1.0), std.f32.max(c2.0, c3.0))
+    let min_y = std.f32.min(std.f32.min(c0.1, c1.1), std.f32.min(c2.1, c3.1))
+    let max_y = std.f32.max(std.f32.max(c0.1, c1.1), std.f32.max(c2.1, c3.1))
+    [min_x, min_y, max_x, max_y]
+}
+
+// ---------------------------------------------------------------------------
+// Glyphs as the formula reader sees them
+// ---------------------------------------------------------------------------
+
+priv fn char_u32(c: std.text.Char) -> u32 { c }
+
+priv fn is_ascii_alpha_cp(c: u32) -> bool {
+    (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
+}
+
+priv fn is_ascii_upper_cp(c: u32) -> bool { c >= 65u32 && c <= 90u32 }
+
+priv fn nth_char(s: str, n: u64) -> Option<u32> {
+    let i: u64 = 0
+    for c in s.chars() {
+        if i == n { return .Some(char_u32(c)) }
+        i += 1
+    }
+    .None
+}
+
+/// The font name without its subset tag, lower-cased.
+pub fn font_key(font: str) -> str {
+    let start: u64 = 0
+    for i in 0..font.len() {
+        if font.byte(i) == '+' { start = i + 1 }
+    }
+    let sub: str = font[start..].clone()
+    std.text.ascii_lower_str(sub)
+}
+
+/// TeX's extension fonts: large operators and delimiters whose glyphs hang
+/// below the baseline, read by their raw codes.
+pub fn is_extension(key: str) -> bool {
+    key.contains("mathextension") || key.contains("cmex") || key.contains("lmex")
+        || key.contains("mathex") || key.contains("txex") || key.contains("pxex")
+        || key.contains("esint")
+}
+
+/// Fonts that set mathematics: the TeX families and the math faces of the
+/// common OpenType and Type 1 math sets.
+pub fn is_math_font(key: str) -> bool {
+    if key.starts_with("cm") || key.starts_with("lm") || key.starts_with("ec")
+        || key.starts_with("msam") || key.starts_with("msbm") || key.starts_with("eufm")
+        || key.starts_with("eusm") || key.starts_with("eurm") || key.starts_with("eufb")
+        || key.starts_with("rsfs") || key.starts_with("stix") || key.starts_with("txmi")
+        || key.starts_with("txsy") || key.starts_with("txex") || key.starts_with("pxmi")
+        || key.starts_with("pxsy") || key.starts_with("pxex") || key.starts_with("ntx")
+        || key.starts_with("rtx") || key.starts_with("rpx") || key.starts_with("zx")
+        || key.starts_with("mt") || key.starts_with("bbold") || key.starts_with("mnsymbol")
+    {
+        return true
+    }
+    key.contains("math") || key.contains("latinmodern") || key.contains("cmmi")
+        || key.contains("cmsy") || key.contains("cmex") || key.contains("cmr")
+        || key.contains("symbol") || key.contains("euler") || key.contains("esint")
+        || key.contains("newtx") || key.contains("newpx") || key.contains("dsrom")
+        || key.contains("xits") || key.contains("asana") || key.contains("kp--m")
+}
+
+pub fn font_class(key: str) -> FontClass {
+    if is_extension(key) { return .Extension }
+    if key.contains("msbm") || key.contains("bbold") || key.contains("dsrom") { return .Blackboard }
+    if key.contains("eufm") || key.contains("frak") { return .Fraktur }
+    if key.contains("rsfs") || key.contains("script") { return .Script }
+    if key.starts_with("cmsy") || key.contains("cmsy") || key.contains("mathsymbols") || key.contains("lmsy") {
+        return .Symbol
+    }
+    if key.contains("cmbx") || key.contains("cmmib") || key.contains("bold") || key.contains("cmbsy") {
+        return .Bold
+    }
+    if key.contains("cmmi") || key.contains("ital") || key.contains("cmti") { return .Italic }
+    .Roman
+}
+
+/// The character each code of TeX's extension font (cmex) draws.
+pub fn cmex(code: u32) -> Option<u32> {
+    if code < 0x60u32 {
+        let row_idx = code / 16u32
+        let row: str = if row_idx == 0u32 { CMEX_ROW0 }
+            else if row_idx == 1u32 { CMEX_ROW1 }
+            else if row_idx == 2u32 { CMEX_ROW2 }
+            else if row_idx == 3u32 { CMEX_ROW3 }
+            else if row_idx == 4u32 { CMEX_ROW4 }
+            else { CMEX_ROW5 }
+        let start = row_idx * 16u32
+        return nth_char(row, (code - start).to_u64())
+    }
+    match code {
+        0x60 | 0x61 => .Some(0x2210u32),
+        0x62 | 0x63 | 0x64 => .Some(0x5Eu32),
+        0x65 | 0x66 | 0x67 => .Some(0x7Eu32),
+        0x68 => .Some(0x5Bu32),
+        0x69 => .Some(0x5Du32),
+        0x6A => .Some(0x230Au32),
+        0x6B => .Some(0x230Bu32),
+        0x6C => .Some(0x2308u32),
+        0x6D => .Some(0x2309u32),
+        0x6E => .Some(0x7Bu32),
+        0x6F => .Some(0x7Du32),
+        c if c >= 0x70u32 && c <= 0x77u32 => .Some(0x221Au32),
+        0x78 => .Some(0x2191u32),
+        0x79 => .Some(0x2193u32),
+        0x7E => .Some(0x21D1u32),
+        0x7F => .Some(0x21D3u32),
+        _ => .None,
+    }
+}
+
+/// How far an extension glyph reaches above and below its origin, in ems.
+pub fn cmex_extent(code: u32) -> (f32, f32) {
+    let depth: f32 = 0.6
+    if code <= 0x0Fu32 {
+        depth = 1.2
+    } else if code == 0x10u32 || code == 0x11u32 || code == 0x44u32 || code == 0x45u32 {
+        depth = 1.8
+    } else if (code >= 0x12u32 && code <= 0x1Fu32) || (code >= 0x68u32 && code <= 0x6Fu32) || code == 0x72u32 {
+        depth = 2.4
+    } else if (code >= 0x20u32 && code <= 0x2Fu32) || code == 0x73u32 {
+        depth = 3.0
+    } else if code == 0x30u32 || code == 0x31u32 || code == 0x3Cu32 || code == 0x3Du32
+        || (code >= 0x40u32 && code <= 0x43u32) || code == 0x71u32 || code == 0x74u32
+    {
+        depth = 1.8
+    } else if code >= 0x38u32 && code <= 0x3Bu32 {
+        depth = 0.9
+    } else if code == 0x3Eu32 {
+        depth = 0.3
+    } else if code == 0x48u32 || code == 0x52u32 {
+        depth = 1.11
+    } else if code == 0x49u32 || code == 0x5Au32 {
+        depth = 2.22
+    } else if (code >= 0x46u32 && code <= 0x4Fu32) || (code >= 0x50u32 && code <= 0x57u32) || code == 0x60u32 {
+        if code >= 0x50u32 || code % 2u32 == 0u32 { depth = 1.0 } else { depth = 1.4 }
+    } else if (code >= 0x58u32 && code <= 0x5Fu32) || code == 0x61u32 {
+        depth = 1.4
+    } else if code >= 0x62u32 && code <= 0x67u32 {
+        return (0.75, 0.0)
+    } else if code == 0x70u32 {
+        depth = 1.2
+    }
+    (0.04, depth - 0.04)
+}
+
+/// The stem TeX draws in front of an arrow to make `\mapsto` (OMS 0x37),
+/// carried as a private character until postfix joins it with the arrow.
+pub const MAPSTO_STEM: u32 = 0xF0000u32
+
+/// The character a code of TeX's math italic (OML), math symbol (OMS) or
+/// AMS symbol encoding draws, for fonts whose subset leaves the glyph unnamed.
+pub fn tex_encoding(key: str, code: u32) -> Option<u32> {
+    let table: str = ""
+    if key.contains("cmmi") || key.contains("lmmi") || key.contains("txmi")
+        || key.contains("pxmi") || key.contains("rmtmi") || key.contains("mathitalic")
+    {
+        table = OML
+    } else if key.contains("cmsy") || key.contains("lmsy") || key.contains("txsy")
+        || key.contains("pxsy") || key.contains("mtsy") || key.contains("mathsymbols")
+    {
+        table = OMS
+    } else if key.contains("msam") {
+        table = MSAM
+    } else {
+        return .None
+    }
+    nth_char(table, code.to_u64())
+}
+
+pub fn is_unmapped(c: u32) -> bool {
+    c == 0xFFFDu32 || (c >= 0xE000u32 && c <= 0xF8FFu32) || c <= 0x1Fu32 || (c >= 0x7Fu32 && c <= 0x9Fu32)
+}
+
+priv fn any_unmapped(text: str) -> bool {
+    for c in text.chars() {
+        if is_unmapped(char_u32(c)) { return true }
+    }
+    false
+}
+
+priv fn text_eq_char(text: str, code: u32) -> bool {
+    let valid = !(code > 0x10FFFFu32 || (code >= 0xD800u32 && code <= 0xDFFFu32))
+    if !valid { return std.text.char_count(text) == 0 }
+    if std.text.char_count(text) != 1 { return false }
+    for c in text.chars() { return char_u32(c) == code }
+    false
+}
+
+/// The reader's view of a painted glyph, or None when it paints only space.
+/// The second value says the glyph decoded to nothing usable.
+pub fn from_math_glyph(m: MathGlyph) -> (Option<G>, bool) {
+    let key = font_key(m.font)
+    let class = font_class(key)
+    let ex = class is .Extension
+    let text = m.text.clone()
+    let passed_through = !m.to_unicode && m.code < 0x80u32 && text_eq_char(text, m.code)
+    if text.len() == 0 || any_unmapped(text) || passed_through {
+        if tex_encoding(key, m.code) is .Some(c) {
+            text = std.text.from_scalar(c)
+        }
+    }
+    if ex && m.code < 0x80u32 {
+        if cmex(m.code) is .Some(c) {
+            text = std.text.from_scalar(c)
+        }
+    }
+    if text.trim().len() == 0 {
+        return (.None, text.len() == 0)
+    }
+    if any_unmapped(text) {
+        return (.None, true)
+    }
+    let up: f32 = 0.72
+    let down: f32 = 0.22
+    if ex && m.code < 0x80u32 {
+        let (u, d) = cmex_extent(m.code)
+        up = u
+        down = d
+    }
+    let g = G {
+        c: text,
+        x0: m.x0,
+        y0: m.base - up * m.size,
+        x1: m.x1,
+        y1: m.base + down * m.size,
+        base: m.base,
+        size: m.size,
+        class,
+        tex: .None,
+    }
+    (.Some(g), false)
+}
+// ---------------------------------------------------------------------------
+// Character and symbol tables (ported from reference math/latex.rs, glyph.rs)
+// ---------------------------------------------------------------------------
+
+priv fn greek(c: u32) -> Option<str> {
+    match c {
+        0x03B1 => .Some("alpha"),
+        0x03B2 => .Some("beta"),
+        0x03B3 => .Some("gamma"),
+        0x03B4 => .Some("delta"),
+        0x03F5 => .Some("epsilon"),
+        0x03B5 => .Some("varepsilon"),
+        0x03B6 => .Some("zeta"),
+        0x03B7 => .Some("eta"),
+        0x03B8 => .Some("theta"),
+        0x03D1 => .Some("vartheta"),
+        0x03B9 => .Some("iota"),
+        0x03BA => .Some("kappa"),
+        0x03BB => .Some("lambda"),
+        0x03BC => .Some("mu"),
+        0x03BD => .Some("nu"),
+        0x03BE => .Some("xi"),
+        0x03C0 => .Some("pi"),
+        0x03D6 => .Some("varpi"),
+        0x03C1 => .Some("rho"),
+        0x03F1 => .Some("varrho"),
+        0x03C3 => .Some("sigma"),
+        0x03C2 => .Some("varsigma"),
+        0x03C4 => .Some("tau"),
+        0x03C5 => .Some("upsilon"),
+        0x03D5 => .Some("phi"),
+        0x03C6 => .Some("varphi"),
+        0x03C8 => .Some("psi"),
+        0x03C7 => .Some("chi"),
+        0x03C9 => .Some("omega"),
+        0x0393 => .Some("Gamma"),
+        0x0394 => .Some("Delta"),
+        0x0398 => .Some("Theta"),
+        0x039B => .Some("Lambda"),
+        0x039E => .Some("Xi"),
+        0x03A0 => .Some("Pi"),
+        0x03A3 => .Some("Sigma"),
+        0x03A5 => .Some("Upsilon"),
+        0x03A6 => .Some("Phi"),
+        0x03A8 => .Some("Psi"),
+        0x03A9 => .Some("Omega"),
+        _ => .None,
+    }
+}
+
+priv fn symbol(c: u32) -> Option<str> {
+    match c {
+        0x00B5 => .Some("\\mu"),
+        0x2206 => .Some("\\Delta"),
+        0x03A9 => .Some("\\Omega"),
+        0x2135 => .Some("\\aleph"),
+        0x228A => .Some("\\subsetneq"),
+        0x2272 => .Some("\\lesssim"),
+        0x2273 => .Some("\\gtrsim"),
+        0x224D => .Some("\\asymp"),
+        0x2291 => .Some("\\sqsubseteq"),
+        0x2294 => .Some("\\sqcup"),
+        0x228E => .Some("\\uplus"),
+        0x22C0 => .Some("\\bigwedge"),
+        0x22C1 => .Some("\\bigvee"),
+        0x2210 => .Some("\\coprod"),
+        0x21D1 => .Some("\\Uparrow"),
+        0x21D3 => .Some("\\Downarrow"),
+        0x2264 => .Some("\\leq"),
+        0x2265 => .Some("\\geq"),
+        0x2260 => .Some("\\neq"),
+        0x2248 => .Some("\\approx"),
+        0x2261 => .Some("\\equiv"),
+        0x223C => .Some("\\sim"),
+        0x2243 => .Some("\\simeq"),
+        0x2245 => .Some("\\cong"),
+        0x221D => .Some("\\propto"),
+        0x00D7 => .Some("\\times"),
+        0x00B7 | 0x22C5 => .Some("\\cdot"),
+        0x2217 => .Some("*"),
+        0x2218 | 0x25E6 => .Some("\\circ"),
+        0x00B1 => .Some("\\pm"),
+        0x2213 => .Some("\\mp"),
+        0x00F7 => .Some("\\div"),
+        0x2208 => .Some("\\in"),
+        0x2209 => .Some("\\notin"),
+        0x220B => .Some("\\ni"),
+        0x2282 => .Some("\\subset"),
+        0x2286 => .Some("\\subseteq"),
+        0x2283 => .Some("\\supset"),
+        0x2287 => .Some("\\supseteq"),
+        0x222A => .Some("\\cup"),
+        0x2229 => .Some("\\cap"),
+        0x2216 => .Some("\\setminus"),
+        0x2205 => .Some("\\emptyset"),
+        0x2200 => .Some("\\forall"),
+        0x2203 => .Some("\\exists"),
+        0x00AC => .Some("\\neg"),
+        0x2227 => .Some("\\wedge"),
+        0x2228 => .Some("\\vee"),
+        0x2192 => .Some("\\rightarrow"),
+        0x2190 => .Some("\\leftarrow"),
+        0x2194 => .Some("\\leftrightarrow"),
+        0x21D2 => .Some("\\Rightarrow"),
+        0x21D0 => .Some("\\Leftarrow"),
+        0x21D4 => .Some("\\Leftrightarrow"),
+        0x21A6 => .Some("\\mapsto"),
+        0x27F6 => .Some("\\longrightarrow"),
+        0x27F9 => .Some("\\Longrightarrow"),
+        0x21AA => .Some("\\hookrightarrow"),
+        0x2191 => .Some("\\uparrow"),
+        0x2193 => .Some("\\downarrow"),
+        0x221E => .Some("\\infty"),
+        0x2202 => .Some("\\partial"),
+        0x2207 => .Some("\\nabla"),
+        0x2032 => .Some("'"),
+        0x2113 => .Some("\\ell"),
+        0x210F => .Some("\\hbar"),
+        0x211C => .Some("\\Re"),
+        0x2111 => .Some("\\Im"),
+        0x2118 => .Some("\\wp"),
+        0x0131 => .Some("\\imath"),
+        0x0237 => .Some("\\jmath"),
+        0x2211 => .Some("\\sum"),
+        0x220F => .Some("\\prod"),
+        0x222B => .Some("\\int"),
+        0x222E => .Some("\\oint"),
+        0x22C3 => .Some("\\bigcup"),
+        0x22C2 => .Some("\\bigcap"),
+        0x2A01 => .Some("\\bigoplus"),
+        0x2A02 => .Some("\\bigotimes"),
+        0x2295 => .Some("\\oplus"),
+        0x2297 => .Some("\\otimes"),
+        0x2299 => .Some("\\odot"),
+        0x2020 => .Some("\\dagger"),
+        0x22C6 => .Some("\\star"),
+        0x27E8 | 0x3008 => .Some("\\langle"),
+        0x27E9 | 0x3009 => .Some("\\rangle"),
+        0x230A => .Some("\\lfloor"),
+        0x230B => .Some("\\rfloor"),
+        0x2308 => .Some("\\lceil"),
+        0x2309 => .Some("\\rceil"),
+        0x2225 | 0x2016 => .Some("\\|"),
+        0x007B => .Some("\\{"),
+        0x007D => .Some("\\}"),
+        0x2212 | 0x2013 => .Some("-"),
+        0x2026 => .Some("\\ldots"),
+        0x22EF => .Some("\\cdots"),
+        0x22EE => .Some("\\vdots"),
+        0x22F1 => .Some("\\ddots"),
+        0x226A => .Some("\\ll"),
+        0x226B => .Some("\\gg"),
+        0x227A => .Some("\\prec"),
+        0x227B => .Some("\\succ"),
+        0x2AAF => .Some("\\preceq"),
+        0x22A5 => .Some("\\perp"),
+        0x2220 => .Some("\\angle"),
+        0x25B3 => .Some("\\triangle"),
+        0x25A1 => .Some("\\square"),
+        0x220E => .Some("\\blacksquare"),
+        0x2254 => .Some(":="),
+        0x22A4 => .Some("\\top"),
+        0x22A2 => .Some("\\vdash"),
+        0x22A8 => .Some("\\models"),
+        0x221A => .Some("\\sqrt"),
+        0x0023 => .Some("\\#"),
+        0x0025 => .Some("\\%"),
+        0x0026 => .Some("\\&"),
+        0x005F => .Some("\\_"),
+        0x005E => .Some("\\^{}"),
+        0x007E => .Some("\\sim"),
+        _ => .None,
+    }
+}
+
+priv fn accent(c: str) -> Option<str> {
+    match c {
+        "\u{2DC}" | "~" => .Some("tilde"),
+        "\u{AF}" | "\u{2C9}" => .Some("bar"),
+        "\u{2C6}" | "^" => .Some("hat"),
+        "\u{2D8}" => .Some("breve"),
+        "\u{2D9}" => .Some("dot"),
+        "\u{A8}" => .Some("ddot"),
+        "\u{2C7}" => .Some("check"),
+        "\u{20D7}" => .Some("vec"),
+        "\u{B4}" => .Some("acute"),
+        "`" => .Some("grave"),
+        _ => .None,
+    }
+}
+
+const CMEX_ROW0: str = "()[]\u{230A}\u{230B}\u{2308}\u{2309}{}\u{27E8}\u{27E9}|\u{2016}/\\"
+const CMEX_ROW1: str = "()()[]\u{230A}\u{230B}\u{2308}\u{2309}{}\u{27E8}\u{27E9}/\\"
+const CMEX_ROW2: str = "()[]\u{230A}\u{230B}\u{2308}\u{2309}{}\u{27E8}\u{27E9}/\\/\\"
+const CMEX_ROW3: str = "()[][][]{}{}{}{|"
+const CMEX_ROW4: str = "()()\u{27E8}\u{27E9}\u{2294}\u{2294}\u{222E}\u{222E}\u{2299}\u{2299}\u{2295}\u{2295}\u{2297}\u{2297}"
+const CMEX_ROW5: str = "\u{2211}\u{220F}\u{222B}\u{22C3}\u{22C2}\u{228E}\u{22C0}\u{22C1}\u{2211}\u{220F}\u{222B}\u{22C3}\u{22C2}\u{228E}\u{22C0}\u{22C1}"
+
+const OML: str = "\u{393}\u{394}\u{398}\u{39B}\u{39E}\u{3A0}\u{3A3}\u{3A5}\u{3A6}\u{3A8}\u{3A9}\u{3B1}\u{3B2}\u{3B3}\u{3B4}\u{3F5}\u{3B6}\u{3B7}\u{3B8}\u{3B9}\u{3BA}\u{3BB}\u{3BC}\u{3BD}\u{3BE}\u{3C0}\u{3C1}\u{3C3}\u{3C4}\u{3C5}\u{3D5}\u{3C7}\u{3C8}\u{3C9}\u{3B5}\u{3D1}\u{3D6}\u{3F1}\u{3C2}\u{3C6}\u{21BC}\u{21BD}\u{21C0}\u{21C1}\u{21AA}\u{21A9}\u{25B7}\u{25C1}0123456789.,</>\u{22C6}\u{2202}ABCDEFGHIJKLMNOPQRSTUVWXYZ\u{266D}\u{266E}\u{266F}\u{2323}\u{2322}\u{2113}abcdefghijklmnopqrstuvwxyz\u{131}\u{237}\u{2118}\u{20D7}\u{2040}"
+const OMS: str = "\u{2212}\u{B7}\u{D7}\u{2217}\u{F7}\u{22C4}\u{B1}\u{2213}\u{2295}\u{2296}\u{2297}\u{2298}\u{2299}\u{25EF}\u{2218}\u{2022}\u{224D}\u{2261}\u{2286}\u{2287}\u{2264}\u{2265}\u{2AAF}\u{2AB0}\u{223C}\u{2248}\u{2282}\u{2283}\u{226A}\u{226B}\u{227A}\u{227B}\u{2190}\u{2192}\u{2191}\u{2193}\u{2194}\u{2197}\u{2198}\u{2243}\u{21D0}\u{21D2}\u{21D1}\u{21D3}\u{21D4}\u{2196}\u{2199}\u{221D}\u{2032}\u{221E}\u{2208}\u{220B}\u{25B3}\u{25BD}\u{338}\u{F0000}\u{2200}\u{2203}\u{AC}\u{2205}\u{211C}\u{2111}\u{22A4}\u{22A5}\u{2135}ABCDEFGHIJKLMNOPQRSTUVWXYZ\u{222A}\u{2229}\u{228E}\u{2227}\u{2228}\u{22A2}\u{22A3}\u{230A}\u{230B}\u{2308}\u{2309}{}\u{27E8}\u{27E9}|\u{2016}\u{2195}\u{21D5}\\\u{2240}\u{221A}\u{2A3F}\u{2207}\u{222B}\u{2294}\u{2293}\u{2291}\u{2292}\u{A7}\u{2020}\u{2021}\u{B6}\u{2663}\u{2662}\u{2661}\u{2660}"
+const MSAM: str = "\u{22A1}\u{229E}\u{22A0}\u{25A1}\u{25A0}\u{22C5}\u{25CA}"
+
+const GREEK_ALPHA: str = "\u{391}\u{392}\u{393}\u{394}\u{395}\u{396}\u{397}\u{398}\u{399}\u{39A}\u{39B}\u{39C}\u{39D}\u{39E}\u{39F}\u{3A0}\u{3A1}\u{3F4}\u{3A3}\u{3A4}\u{3A5}\u{3A6}\u{3A7}\u{3A8}\u{3A9}\u{2207}\u{3B1}\u{3B2}\u{3B3}\u{3B4}\u{3B5}\u{3B6}\u{3B7}\u{3B8}\u{3B9}\u{3BA}\u{3BB}\u{3BC}\u{3BD}\u{3BE}\u{3BF}\u{3C0}\u{3C1}\u{3C2}\u{3C3}\u{3C4}\u{3C5}\u{3C6}\u{3C7}\u{3C8}\u{3C9}\u{2202}\u{3F5}\u{3D1}\u{3F0}\u{3D5}\u{3F1}\u{3D6}"
+
+const FUNCS: [str; 34] = ["arcsin", "arccos", "arctan", "sinh", "cosh", "tanh", "sin", "cos", "tan", "cot", "sec", "csc", "log", "ln", "exp", "lim", "sup", "inf", "max", "min", "det", "dim", "ker", "deg", "arg", "gcd", "Pr", "tr", "Tr", "sgn", "diag", "rank", "span", "mod"]
+const OPERATOR_NAMES: [str; 6] = ["tr", "Tr", "sgn", "diag", "rank", "span"]
+const BIG_OPS: [str; 11] = ["\\coprod", "\\bigwedge", "\\bigvee", "\\sum", "\\prod", "\\int", "\\oint", "\\bigcup", "\\bigcap", "\\bigoplus", "\\bigotimes"]
+const STACKABLE: str = "|\u{2016}()[]{}\u{230A}\u{230B}\u{2308}\u{2309}\u{221A}"
+// ---------------------------------------------------------------------------
+// LaTeX reconstruction
+// ---------------------------------------------------------------------------
+
+priv fn wrap_cmd(cmd: str, arg: str) -> str {
+    let out = "\\"
+    out.push(cmd)
+    out.push("{")
+    out.push(arg)
+    out.push("}")
+    out
+}
+
+pub fn math_alphanumeric(c: u32) -> Option<str> {
+    let o = c
+    if o >= 0x1D6A8u32 && o <= 0x1D7C9u32 {
+        let idx = ((o - 0x1D6A8u32) % 58u32).to_u64()
+        if nth_char(GREEK_ALPHA, idx) is .Some(g) {
+            return .Some(tok_char(g, .Roman))
+        }
+        return .None
+    }
+    if !(o >= 0x1D400u32 && o <= 0x1D6A3u32) {
+        if o >= 0x1D7CEu32 && o <= 0x1D7FFu32 {
+            let offset = o - 0x1D7CEu32
+            let digit = std.text.from_scalar(48u32 + (offset % 10u32))
+            let kind = offset / 10u32
+            if kind == 0u32 { return .Some(wrap_cmd("mathbf", digit)) }
+            if kind == 1u32 { return .Some(wrap_cmd("mathbb", digit)) }
+            return .Some(digit)
+        }
+        return .None
+    }
+    let offset = o - 0x1D400u32
+    let index = offset % 52u32
+    let letter_cp: u32 = if index < 26u32 { 65u32 + index } else { 97u32 + (index - 26u32) }
+    let letter = std.text.from_scalar(letter_cp)
+    let kind = offset / 52u32
+    if kind == 0u32 || kind == 2u32 { return .Some(wrap_cmd("mathbf", letter)) }
+    if kind == 3u32 || kind == 4u32 {
+        let upper = std.text.from_scalar(std.text.ascii_upper(letter_cp.to_u8()).to_u32())
+        return .Some(wrap_cmd("mathcal", upper))
+    }
+    if kind == 5u32 || kind == 7u32 { return .Some(wrap_cmd("mathfrak", letter)) }
+    if kind == 6u32 {
+        let upper = std.text.from_scalar(std.text.ascii_upper(letter_cp.to_u8()).to_u32())
+        return .Some(wrap_cmd("mathbb", upper))
+    }
+    .Some(letter)
+}
+
+pub fn tok_char(c: u32, class: FontClass) -> str {
+    if greek(c) is .Some(name) {
+        let out = "\\"
+        out.push(name)
+        return out
+    }
+    if symbol(c) is .Some(tex) { return tex }
+    if is_ascii_alpha_cp(c) {
+        let ch = std.text.from_scalar(c)
+        if class is .Blackboard { return wrap_cmd("mathbb", ch) }
+        if class is .Fraktur { return wrap_cmd("mathfrak", ch) }
+        if class is .Script { return wrap_cmd("mathscr", ch) }
+        if class is .Symbol && is_ascii_upper_cp(c) { return wrap_cmd("mathcal", ch) }
+        if class is .Bold { return wrap_cmd("mathbf", ch) }
+    }
+    if math_alphanumeric(c) is .Some(tex) { return tex }
+    match c {
+        0x211Du32 => "\\mathbb{R}",
+        0x2115u32 => "\\mathbb{N}",
+        0x2124u32 => "\\mathbb{Z}",
+        0x211Au32 => "\\mathbb{Q}",
+        0x2102u32 => "\\mathbb{C}",
+        0x24u32 => "\\$",
+        0x5Cu32 => "\\backslash",
+        _ => std.text.from_scalar(c),
+    }
+}
+
+priv fn starts_with_ascii_alpha(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let b = s.byte(0)
+    b < 128u8 && std.text.is_ascii_alpha(b)
+}
+
+priv fn ends_with_command(s: str) -> bool {
+    let end = s.len()
+    let p = end
+    while p > 0 {
+        let b = s.byte(p - 1)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+            p -= 1
+        } else {
+            break
+        }
+    }
+    p < end && p > 0 && s.byte(p - 1) == '\\'
+}
+
+pub fn tok(text: str, class: FontClass) -> str {
+    let out = ""
+    for c in text.chars() {
+        let t = tok_char(char_u32(c), class)
+        if starts_with_ascii_alpha(t) && ends_with_command(out) { out.push(" ") }
+        out.push(t)
+    }
+    out
+}
+
+pub fn glyph_tex(g: G) -> str {
+    let t = g.tex.clone()
+    if t is .Some(v) { return v }
+    tok(g.c, g.class)
+}
+
+pub fn group(s: str) -> str {
+    if std.text.char_count(s) == 1u64 { return s.clone() }
+    let out = "{"
+    out.push(s)
+    out.push("}")
+    out
+}
+
+priv fn is_operator_name(s: str) -> bool {
+    for i in 0..OPERATOR_NAMES.len() {
+        if OPERATOR_NAMES[i] == s { return true }
+    }
+    false
+}
+
+priv fn is_big_op(s: str) -> bool {
+    for i in 0..BIG_OPS.len() {
+        if BIG_OPS[i] == s { return true }
+    }
+    false
+}
+
+/// Function names written as plain letters become their operator commands.
+pub fn funcify(s: str) -> str {
+    let out = ""
+    let prev: Option<u32> = .None
+    let i: u64 = 0
+    while i < s.len() {
+        let eligible = true
+        if prev is .Some(p) {
+            if p == 92u32 || is_ascii_alpha_cp(p) { eligible = false }
+        }
+        if std.text.ends_with(out, "\\operatorname{") { eligible = false }
+        let hit: Option<str> = .None
+        if eligible {
+            for fi in 0..FUNCS.len() {
+                let f = FUNCS[fi]
+                if std.text.starts_with(s[i..], f) {
+                    let flen = f.len()
+                    let next_alpha = if s.len() > i + flen {
+                        let b = s.byte(i + flen)
+                        b < 128u8 && std.text.is_ascii_alpha(b)
+                    } else {
+                        false
+                    }
+                    if !next_alpha {
+                        hit = .Some(f)
+                        break
+                    }
+                }
+            }
+        }
+        if hit is .Some(f) {
+            if is_operator_name(f) {
+                out.push("\\operatorname{")
+                out.push(f)
+                out.push("}")
+            } else {
+                out.push("\\")
+                out.push(f)
+                out.push(" ")
+            }
+            i += f.len()
+            prev = .Some(32u32)
+            continue
+        }
+        let d = std.text.decode_char(s, i)
+        let cp = char_u32(d.c)
+        std.text.push_scalar(mut out, cp)
+        prev = .Some(cp)
+        i += d.len
+    }
+    out
+}
+
+priv fn is_ws_cp(c: u32) -> bool {
+    std.text.is_whitespace(std.text.Char(c))
+}
+
+pub fn postfix(s: str) -> str {
+    let chars: Vec<u32> = []
+    for c in s.chars() { chars.push(char_u32(c)) }
+    let out = ""
+    let i: u64 = 0
+    while i < chars.len() {
+        if chars[i] == 46u32 {
+            let j = i + 1
+            let dots: u64 = 1
+            let end = i + 1
+            while j < chars.len() && dots < 3 {
+                if chars[j] == 46u32 {
+                    dots += 1
+                    end = j + 1
+                } else if !is_ws_cp(chars[j]) {
+                    break
+                }
+                j += 1
+            }
+            if dots == 3 {
+                out.push("\\ldots ")
+                i = end
+                continue
+            }
+        }
+        std.text.push_scalar(mut out, chars[i])
+        i += 1
+    }
+    let r1 = out.replace("\\cdot\\cdot\\cdot", "\\cdots ")
+    let r2 = r1.replace("\u{F0000}\\rightarrow", "\\mapsto ")
+    let r3 = r2.replace("\u{F0000}", "\\mapsto ")
+    let r4 = r3.replace("\u{338}=", "\\neq ")
+    let r5 = r4.replace("\u{338}\\in", "\\notin")
+    r5.replace("\u{338}", "\\not ")
+}
+
+priv fn f32_total_key(x: f32) -> i64 {
+    let bits = x.to_bits()
+    if (bits & 0x8000_0000u32) != 0u32 {
+        -(bits & 0x7FFF_FFFFu32).to_i64() - 1i64
+    } else {
+        bits.to_i64()
+    }
+}
+
+pub fn f32_total_cmp(a: f32, b: f32) -> Ordering {
+    let ka = f32_total_key(a)
+    let kb = f32_total_key(b)
+    if ka < kb { .Less } else if ka > kb { .Greater } else { .Equal }
+}
+
+pub fn median(move values: Vec<f32>) -> f32 {
+    values.sort_by { a, b => f32_total_cmp(a, b) }
+    let n = values.len()
+    if n == 0 { return 0.0 }
+    if n % 2 == 1 { return values[n / 2] }
+    (values[n / 2 - 1] + values[n / 2]) / 2.0
+}
+
+priv fn stackable_contains(c: str) -> bool {
+    if std.text.char_count(c) != 1u64 { return false }
+    for ch in STACKABLE.chars() {
+        if std.text.from_scalar(char_u32(ch)) == c { return true }
+    }
+    false
+}
+
+/// Stack extensible delimiter pieces (same character, same column, touching)
+/// into one tall glyph, and put accents on the glyph under them.
+pub fn merge_pieces(move gs: Vec<G>) -> Vec<G> {
+    gs.sort_by { a, b =>
+        let c = f32_total_cmp(std.f32.round_ties_even(a.x0), std.f32.round_ties_even(b.x0))
+        if c is .Equal { f32_total_cmp(a.y0, b.y0) } else { c }
+    }
+    let out: Vec<G> = []
+    for g in move gs {
+        let merged = false
+        if out.len() > 0 {
+            let last = out.len() - 1
+            if g.class is .Extension && out[last].class is .Extension
+                && g.c == out[last].c && std.text.char_count(g.c) == 1u64
+                && stackable_contains(g.c)
+                && std.f32.abs(g.x0 - out[last].x0) < 1.5
+                && g.y0 <= out[last].y1 + 1.5
+            {
+                let ny1 = std.f32.max(out[last].y1, g.y1)
+                let nx1 = std.f32.max(out[last].x1, g.x1)
+                out[last].y1 = ny1
+                out[last].x1 = nx1
+                merged = true
+            }
+        }
+        if !merged { out.push(g) }
+    }
+    let accents: Vec<G> = []
+    let rest: Vec<G> = []
+    for g in move out {
+        if g.tex.is_none() && accent(g.c) is .Some(_) {
+            accents.push(g)
+        } else {
+            rest.push(g)
+        }
+    }
+    for a in move accents {
+        let under: Option<u64> = .None
+        let best_gap: f32 = 0.0
+        let axc = a.xc()
+        for i in 0..rest.len() {
+            let g = rest[i]
+            if g.tex.is_none() && accent(g.c) is .None
+                && g.x0 - 1.0 <= axc && axc <= g.x1 + 1.0
+                && g.y0 >= a.y0 - 1.0
+                && g.y0 - a.y1 < g.size * 0.5
+            {
+                let gap = g.y0 - a.y1
+                if under is .None || gap < best_gap {
+                    under = .Some(i)
+                    best_gap = gap
+                }
+            }
+        }
+        if under is .Some(i) {
+            let name = accent(a.c) ?? "hat"
+            let tok_b = tok(rest[i].c, rest[i].class)
+            rest[i].tex = .Some(wrap_cmd(name, tok_b))
+        } else if a.c == "~" || a.c == "^" {
+            rest.push(a)
+        }
+    }
+    rest
+}
+
+priv fn limit_word(w: str) -> Option<str> {
+    match w {
+        "lim" => .Some("\\lim"),
+        "max" | "maximize" => .Some("\\max"),
+        "min" | "minimize" => .Some("\\min"),
+        "sup" => .Some("\\sup"),
+        "inf" => .Some("\\inf"),
+        "liminf" => .Some("\\liminf"),
+        "limsup" => .Some("\\limsup"),
+        "argmax" => .Some("\\arg\\max"),
+        "argmin" => .Some("\\arg\\min"),
+        "det" => .Some("\\det"),
+        "Pr" => .Some("\\Pr"),
+        _ => .None,
+    }
+}
+
+priv fn all_ascii_alpha(s: str) -> bool {
+    for c in s.chars() {
+        if !is_ascii_alpha_cp(char_u32(c)) { return false }
+    }
+    true
+}
+
+/// Upright words that take limits (lim, max, sup, ...) become one atom.
+priv fn word_atoms(move gs: Vec<G>, main: f32) -> Vec<G> {
+    let cand: Vec<u64> = []
+    for i in 0..gs.len() {
+        let g = gs[i]
+        if g.tex.is_none() && std.text.char_count(g.c) == 1u64 && all_ascii_alpha(g.c)
+            && g.size >= main * 0.85
+            && (g.class is .Roman || g.class is .Bold)
+        {
+            cand.push(i)
+        }
+    }
+    cand.sort_by { a, b => f32_total_cmp(gs[a].x0, gs[b].x0) }
+    let drop: Vec<bool> = Vec.filled(gs.len(), false)
+    let atoms: Vec<G> = []
+    let i: u64 = 0
+    while i < cand.len() {
+        let g_base = gs[cand[i]].base
+        let g_size = gs[cand[i]].size
+        let word: Vec<u64> = [cand[i]]
+        let j = i
+        while j + 1 < cand.len()
+            && std.f32.abs(gs[cand[j + 1]].base - g_base) < 0.5
+            && gs[cand[j + 1]].x0 - gs[word[word.len() - 1]].x1 < 0.15 * g_size
+        {
+            j += 1
+            word.push(cand[j])
+        }
+        let w = ""
+        for k in 0..word.len() { w.push(gs[word[k]].c) }
+        if limit_word(w) is .Some(tex) {
+            let first_x0 = gs[word[0]].x0
+            let last_x1 = gs[word[word.len() - 1]].x1
+            let min_y0: f32 = std.f32.INFINITY
+            let max_y1: f32 = std.f32.NEG_INFINITY
+            for k in 0..word.len() {
+                min_y0 = std.f32.min(min_y0, gs[word[k]].y0)
+                max_y1 = std.f32.max(max_y1, gs[word[k]].y1)
+            }
+            atoms.push(G {
+                c: ATOM.clone(),
+                x0: first_x0,
+                y0: min_y0,
+                x1: last_x1,
+                y1: max_y1,
+                base: g_base,
+                size: g_size,
+                class: .Roman,
+                tex: .Some(tex),
+            })
+            for k in 0..word.len() { drop[word[k]] = true }
+        }
+        i = j + 1
+    }
+    let out: Vec<G> = []
+    let idx: u64 = 0
+    for g in move gs {
+        if !drop[idx] { out.push(g) }
+        idx += 1
+    }
+    Vec.append_move(mut out, move atoms)
+    out
+}
+
+/// The glyphs of `cands` that sit centred on operator `g`: those nearest
+/// to it among `ops`, grouped into horizontal runs, keeping the runs
+/// centred within its width.
+priv fn limit_runs(gs: Vec<G>, move cands: Vec<u64>, g: u64, ops: Vec<u64>) -> Vec<u64> {
+    let op_x0 = gs[g].x0
+    let op_x1 = gs[g].x1
+    let w = op_x1 - op_x0
+    let filtered: Vec<u64> = []
+    for h in move cands {
+        let keep = true
+        if ops.len() > 0 {
+            let best_o: u64 = 0
+            let best_d: f32 = 0.0
+            let have = false
+            let hxc = gs[h].xc()
+            for oi in 0..ops.len() {
+                let o = ops[oi]
+                let d = std.f32.abs(gs[o].xc() - hxc)
+                if !have || d < best_d {
+                    have = true
+                    best_o = o
+                    best_d = d
+                }
+            }
+            if best_o != g { keep = false }
+        }
+        if keep {
+            let hxc = gs[h].xc()
+            if op_x0 - 1.2 * w <= hxc && hxc <= op_x1 + 1.2 * w {
+                filtered.push(h)
+            }
+        }
+    }
+    filtered.sort_by { a, b => f32_total_cmp(gs[a].x0, gs[b].x0) }
+    let runs: Vec<Vec<u64>> = []
+    for h in move filtered {
+        let joined = false
+        if runs.len() > 0 {
+            let last = runs.len() - 1
+            let prev_h = runs[last][runs[last].len() - 1]
+            if gs[h].x0 - gs[prev_h].x1 < gs[h].size * 0.35 {
+                runs[last].push(h)
+                joined = true
+            }
+        }
+        if !joined {
+            let run: Vec<u64> = [h]
+            runs.push(run)
+        }
+    }
+    let result: Vec<u64> = []
+    for run in move runs {
+        let right: f32 = std.f32.NEG_INFINITY
+        for k in 0..run.len() { right = std.f32.max(right, gs[run[k]].x1) }
+        let c = (gs[run[0]].x0 + right) / 2.0
+        if op_x0 - 1.0 <= c && c <= op_x1 + 1.0 {
+            for k in 0..run.len() { result.push(run[k]) }
+        }
+    }
+    result
+}
+
+@derive(Copy, Eq)
+priv enum Level {
+    Main,
+    Sup,
+    Sub,
+}
+
+priv fn classify(g: G, base: f32, main: f32) -> Level {
+    if g.class is .Extension || g.size >= main * 0.85 || (g.tex.is_some() && g.c.len() > 0) {
+        .Main
+    } else if g.base < base - main * 0.12 {
+        .Sup
+    } else if g.base > base + main * 0.08 {
+        .Sub
+    } else {
+        .Main
+    }
+}
+
+priv fn pick(gs: Vec<G>, idx: Vec<u64>) -> Vec<G> {
+    let out: Vec<G> = []
+    for i in 0..idx.len() { out.push(gs[idx[i]].clone()) }
+    out
+}
+
+priv fn flush_word(mut out: Vec<str>, word: str) {
+    if word.len() > 0 { out.push(funcify(word)) }
+}
+
+priv fn all_apostrophe(s: str) -> bool {
+    for c in s.chars() {
+        if char_u32(c) != 39u32 { return false }
+    }
+    true
+}
+
+/// One line of mathematics: glyphs off the main baseline become sub- and
+/// superscripts of what precedes them, glyphs centred over or under a large
+/// operator its limits.
+pub fn render_line(move gs: Vec<G>) -> str {
+    if gs.len() == 0 { return "" }
+    let sizes: Vec<f32> = []
+    for i in 0..gs.len() {
+        if gs[i].tex.is_none() && !(gs[i].class is .Extension) { sizes.push(gs[i].size) }
+    }
+    let main: f32 = std.f32.NEG_INFINITY
+    if sizes.len() == 0 {
+        for i in 0..gs.len() { main = std.f32.max(main, gs[i].size) }
+    } else {
+        for i in 0..sizes.len() { main = std.f32.max(main, sizes[i]) }
+    }
+    let mains: Vec<f32> = []
+    for i in 0..gs.len() {
+        if gs[i].size >= main * 0.9 { mains.push(gs[i].base) }
+    }
+    let base: f32 = 0.0
+    if mains.len() == 0 {
+        let all_bases: Vec<f32> = []
+        for i in 0..gs.len() { all_bases.push(gs[i].base) }
+        base = median(all_bases)
+    } else {
+        base = median(mains)
+    }
+    let arr = word_atoms(gs, main)
+    arr.sort_by { a, b => f32_total_cmp(a.x0, b.x0) }
+    let n = arr.len()
+    let used: Vec<bool> = Vec.filled(n, false)
+    let ops: Vec<u64> = []
+    for i in 0..n {
+        let is_op = false
+        if arr[i].tex.is_none() && is_big_op(tok(arr[i].c, arr[i].class))
+            && (arr[i].y1 - arr[i].y0) > main * 0.9
+        {
+            is_op = true
+        }
+        if arr[i].c == ATOM { is_op = true }
+        if is_op { ops.push(i) }
+    }
+    let optex: Vec<Option<str>> = Vec.filled(n, .None)
+    for oi in 0..ops.len() {
+        let g = ops[oi]
+        let op_y0 = arr[g].y0
+        let op_y1 = arr[g].y1
+        let op_base = arr[g].base
+        let op_size = arr[g].size
+        let op_class = arr[g].class
+        let op_c = arr[g].c.clone()
+        let op_tex = arr[g].tex.clone()
+        let ex = op_class is .Extension
+        let t = if op_c == ATOM { op_tex ?? "" } else { tok(op_c, op_class) }
+        let above_c: Vec<u64> = []
+        for h in 0..n {
+            if h != g && !used[h] && arr[h].size < main {
+                let ok = if ex { arr[h].base <= op_base + 1.0 } else { arr[h].y1 <= op_y0 + 1.5 }
+                if ok { above_c.push(h) }
+            }
+        }
+        let above = limit_runs(arr, above_c, g, ops)
+        let below_c: Vec<u64> = []
+        for h in 0..n {
+            if h != g && !used[h] && arr[h].size < main {
+                let ok = if ex { arr[h].y0 >= op_base + 0.8 * op_size } else { arr[h].y0 >= op_y1 - 1.5 }
+                if ok { below_c.push(h) }
+            }
+        }
+        let below = limit_runs(arr, below_c, g, ops)
+        for hi in 0..above.len() { used[above[hi]] = true }
+        for hi in 0..below.len() { used[below[hi]] = true }
+        if below.len() > 0 {
+            t.push("_")
+            let sub_tex = render_line(pick(arr, below))
+            t.push(group(sub_tex))
+        }
+        if above.len() > 0 {
+            t.push("^")
+            let sup_tex = render_line(pick(arr, above))
+            t.push(group(sup_tex))
+        }
+        optex[g] = .Some(t)
+    }
+    let out: Vec<str> = []
+    let word = ""
+    let i: u64 = 0
+    while i < n {
+        if used[i] {
+            i += 1
+            continue
+        }
+        let opt = optex[i].take()
+        if opt is .Some(t) {
+            flush_word(mut out, word)
+            word = ""
+            used[i] = true
+            out.push(t)
+            i += 1
+            continue
+        }
+        if classify(arr[i], base, main) is .Main {
+            used[i] = true
+            let g_tex_none = arr[i].tex.is_none()
+            let g_class = arr[i].class
+            let g_c = arr[i].c.clone()
+            if g_tex_none && g_class is .Roman && all_ascii_alpha(g_c) {
+                word.push(g_c)
+            } else {
+                flush_word(mut out, word)
+                word = ""
+                out.push(glyph_tex(arr[i]))
+            }
+            i += 1
+            continue
+        }
+        flush_word(mut out, word)
+        word = ""
+        let sub: Vec<u64> = []
+        let sup: Vec<u64> = []
+        while i < n {
+            if used[i] {
+                i += 1
+                continue
+            }
+            let lvl = classify(arr[i], base, main)
+            if lvl is .Main { break }
+            if lvl is .Sub { sub.push(i) } else { sup.push(i) }
+            used[i] = true
+            i += 1
+        }
+        let s = ""
+        if sub.len() > 0 {
+            s.push("_")
+            let sub_tex = render_line(pick(arr, sub))
+            s.push(group(sub_tex))
+        }
+        if sup.len() > 0 {
+            let st = render_line(pick(arr, sup))
+            let st2 = if all_apostrophe(st) { st.replace("'", "\\prime") } else { st }
+            s.push("^")
+            s.push(group(st2))
+        }
+        out.push(s)
+    }
+    flush_word(mut out, word)
+    postfix(join_tokens(out))
+}
+
+priv fn join_tokens(tokens: Vec<str>) -> str {
+    let s = ""
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if starts_with_ascii_alpha(t) && ends_with_command(s) { s.push(" ") }
+        s.push(t)
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Glyph-level page reading
+// ---------------------------------------------------------------------------
+
+const MAX_FORM_DEPTH: u64 = 5
+const MAX_WALK_OPERATIONS: u64 = 2_000_000
+const MAX_FORM_INVOCATIONS: u64 = 10_000
+
+priv struct MathFont {
+    info: pdf_inspector.FontInfo
+    to_unicode: bool
+}
+
+priv struct PaintedGlyph {
+    text: str
+    code: u32
+    font: str
+    origin_x: f32
+    origin_y: f32
+    advance: f32
+    quarter_turns: u8
+    size: f32
+    invisible: bool
+    to_unicode: bool
+}
+
+priv struct MathWalkState {
+    ctm: [f32; 6]
+    font: str
+    font_size: f32
+    char_spacing: f32
+    word_spacing: f32
+    horizontal_scale: f32
+    leading: f32
+    rise: f32
+    render_mode: i64
+}
+
+priv fn MathWalkState.default() -> MathWalkState {
+    MathWalkState {
+        ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        font: "",
+        font_size: 0.0,
+        char_spacing: 0.0,
+        word_spacing: 0.0,
+        horizontal_scale: 1.0,
+        leading: 0.0,
+        rise: 0.0,
+        render_mode: 0,
+    }
+}
+
+@derive(Copy)
+priv struct MathWalkCounters {
+    operations: u64
+    form_invocations: u64
+    form_bytes: u64
+}
+
+priv fn operand_num(op: pdf_inspector.Operand) -> Option<f32> {
+    match op {
+        .Num(v) => .Some(v.to_f32()),
+        _ => .None,
+    }
+}
+
+priv fn operand_bytes(op: pdf_inspector.Operand) -> Option<Vec<u8>> {
+    match op {
+        .Str(b) => .Some(b.clone()),
+        _ => .None,
+    }
+}
+
+priv fn operand_name(op: pdf_inspector.Operand) -> Option<str> {
+    match op {
+        .Name(n) => .Some(n.clone()),
+        _ => .None,
+    }
+}
+
+priv fn num_at(operands: Vec<pdf_inspector.Operand>, i: u64) -> Option<f32> {
+    if i >= operands.len() { return .None }
+    operand_num(operands[i])
+}
+
+priv fn two_nums(operands: Vec<pdf_inspector.Operand>) -> Option<(f32, f32)> {
+    let a = num_at(operands, 0)
+    let b = num_at(operands, 1)
+    if a is .Some(av) && b is .Some(bv) { return .Some((av, bv)) }
+    .None
+}
+
+priv fn six_nums(operands: Vec<pdf_inspector.Operand>) -> Option<[f32; 6]> {
+    let a = num_at(operands, 0)
+    let b = num_at(operands, 1)
+    let c = num_at(operands, 2)
+    let d = num_at(operands, 3)
+    let e = num_at(operands, 4)
+    let f = num_at(operands, 5)
+    if a is .Some(av) && b is .Some(bv) && c is .Some(cv) && d is .Some(dv) && e is .Some(ev) && f is .Some(fv) {
+        return .Some([av, bv, cv, dv, ev, fv])
+    }
+    .None
+}
+
+/// The quarter turn of a text-space-to-user matrix's baseline, counted
+/// anticlockwise, when it is one and not mirrored.
+priv fn quarter_turns(m: [f32; 6]) -> Option<u8> {
+    let dx = m[0]
+    let dy = m[1]
+    let ux = m[2]
+    let uy = m[3]
+    let aligned_dy_dx = std.f32.abs(dy) <= 0.01 * std.f32.abs(dx)
+    let aligned_ux_uy = std.f32.abs(ux) <= 0.01 * std.f32.abs(uy)
+    if aligned_dy_dx && aligned_ux_uy {
+        if dx > 0.0 && uy > 0.0 { return .Some(0u8) }
+        if dx < 0.0 && uy < 0.0 { return .Some(2u8) }
+        return .None
+    }
+    let aligned_dx_dy = std.f32.abs(dx) <= 0.01 * std.f32.abs(dy)
+    let aligned_uy_ux = std.f32.abs(uy) <= 0.01 * std.f32.abs(ux)
+    if aligned_dx_dy && aligned_uy_ux {
+        if dy > 0.0 && ux < 0.0 { return .Some(1u8) }
+        if dy < 0.0 && ux > 0.0 { return .Some(3u8) }
+        return .None
+    }
+    .None
+}
+
+priv fn find_math_font(fonts: Vec<MathFont>, name: str) -> Option<view MathFont> from { fonts } {
+    for i in 0..fonts.len() {
+        if fonts[i].info.resource_name == name { return fonts.get_view(i) }
+    }
+    .None
+}
+
+priv fn show_math_glyphs(
+    bytes: [u8],
+    fonts: Vec<MathFont>,
+    state: MathWalkState,
+    mut tm: [f32; 6],
+    mut glyphs: Vec<PaintedGlyph>,
+) {
+    let font_opt = find_math_font(fonts, state.font)
+    let code_len: u64 = if font_opt is .Some(mf) && mf.info.is_cid { 2u64 } else { 1u64 }
+    let label = if font_opt is .Some(mf) && mf.info.base_font.len() > 0 {
+        mf.info.base_font.clone()
+    } else {
+        state.font.clone()
+    }
+    let size_scale = if font_opt is .Some(mf) { mf.info.type3_scale } else { 1.0 }
+    let invisible = state.render_mode == 3 || state.render_mode == 7
+    let to_unicode = if font_opt is .Some(mf) { mf.to_unicode } else { false }
+    let i: u64 = 0
+    while i < bytes.len() {
+        let end = std.num.min<u64>(i + code_len, bytes.len())
+        let code_bytes = bytes[i..end]
+        let text = ""
+        let glyph_width: f32 = 0.5 * state.font_size
+        if font_opt is .Some(mf) {
+            let (t, _) = pdf_inspector.decode_operand_bytes(mf.info, code_bytes)
+            text = t
+            glyph_width = pdf_inspector.string_width_ts(mf.info, code_bytes, state.font_size, 0.0, 0.0)
+        }
+        let code: u32 = 0
+        for k in 0..code_bytes.len() { code = (code << 8u32) | code_bytes[k].to_u32() }
+        let is_space = code_len == 1u64 && code == 0x20u32
+        let advance = (glyph_width + state.char_spacing + if is_space { state.word_spacing } else { 0.0 })
+            * state.horizontal_scale
+        let text_to_user = pdf_inspector.multiply_matrices(tm, state.ctm)
+        let turns = quarter_turns(text_to_user)
+        if turns is .Some(qt) && state.font_size != 0.0 {
+            let origin = pdf_inspector.rise_adjusted(text_to_user, state.rise)
+            let scale = std.f32.hypot(text_to_user[0], text_to_user[1])
+            glyphs.push(PaintedGlyph {
+                text: text.clone(),
+                code,
+                font: label.clone(),
+                origin_x: origin[4],
+                origin_y: origin[5],
+                advance: std.f32.abs(glyph_width * state.horizontal_scale * scale),
+                quarter_turns: qt,
+                size: pdf_inspector.effective_font_size(state.font_size, text_to_user) * size_scale,
+                invisible,
+                to_unicode,
+            })
+        }
+        tm = pdf_inspector.multiply_matrices([1.0, 0.0, 0.0, 1.0, advance, 0.0], tm)
+        i += code_len
+    }
+}
+
+priv fn dict_entries(mut d: pdf_inspector.PdfDoc, dict_id: pdf.ObjId) -> Vec<(str, pdf.ObjId)> {
+    let out: Vec<(str, pdf.ObjId)> = []
+    let rid = pdf.resolve_obj(d.data, mut d.doc, dict_id) ?? dict_id
+    match pdf.arena_get(d.doc.arena, rid) {
+        .Dict { start, len } => {
+            let ents = d.doc.arena.entries.view_of()
+            let s = start.to_u64()
+            let n = len.to_u64()
+            if s <= ents.len() && n <= ents.len() - s {
+                for i in 0..n {
+                    let e = ents[s + i]
+                    let key = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), e.key)
+                    out.push((key, e.val))
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn build_math_fonts(mut d: pdf_inspector.PdfDoc, entries: Vec<(str, pdf.ObjId)>) -> Vec<MathFont> {
+    let out: Vec<MathFont> = []
+    for i in 0..entries.len() {
+        let name = entries[i].0.clone()
+        let val = entries[i].1
+        let fid = pdf.resolve_obj(d.data, mut d.doc, val) ?? val
+        if pdf.arena_get(d.doc.arena, fid) is .Dict { .. } {
+            let info = pdf_inspector.parse_font(mut d, name, fid)
+            let has_tu = pdf_inspector.dict_get(mut d, fid, "ToUnicode") is .Some(_)
+            let to_unicode = has_tu && info.to_unicode is .Some(_)
+            out.push(MathFont { info, to_unicode })
+        }
+    }
+    out
+}
+
+priv fn collect_form_xobjects(mut d: pdf_inspector.PdfDoc, res_id: pdf.ObjId) -> Vec<(str, pdf.ObjId)> {
+    let out: Vec<(str, pdf.ObjId)> = []
+    if pdf_inspector.dict_get_dict(mut d, res_id, "XObject") is .Some(xd) {
+        let entries = dict_entries(mut d, xd)
+        for i in 0..entries.len() {
+            let name = entries[i].0.clone()
+            let val = entries[i].1
+            let xid = pdf.resolve_obj(d.data, mut d.doc, val) ?? val
+            if pdf.arena_get(d.doc.arena, xid) is .Stream { .. } {
+                if pdf_inspector.dict_get_name(mut d, xid, "Subtype") is .Some(st) && st == "Form" {
+                    out.push((name, xid))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn form_fonts(mut d: pdf_inspector.PdfDoc, form_id: pdf.ObjId) -> Vec<MathFont> {
+    let out: Vec<MathFont> = []
+    if pdf_inspector.dict_get_dict(mut d, form_id, "Resources") is .Some(res_id) {
+        if pdf_inspector.dict_get_dict(mut d, res_id, "Font") is .Some(fd) {
+            let entries = dict_entries(mut d, fd)
+            out = build_math_fonts(mut d, entries)
+        }
+    }
+    out
+}
+
+priv fn form_xobjects(mut d: pdf_inspector.PdfDoc, form_id: pdf.ObjId) -> Vec<(str, pdf.ObjId)> {
+    let out: Vec<(str, pdf.ObjId)> = []
+    if pdf_inspector.dict_get_dict(mut d, form_id, "Resources") is .Some(res_id) {
+        out = collect_form_xobjects(mut d, res_id)
+    }
+    out
+}
+
+priv fn form_matrix(mut d: pdf_inspector.PdfDoc, form_id: pdf.ObjId) -> Option<[f32; 6]> {
+    if pdf_inspector.dict_get_array(mut d, form_id, "Matrix") is .Some(mx) {
+        if mx.len() >= 6u64 {
+            let vals: Vec<f32> = []
+            for i in 0..6u64 {
+                if pdf_inspector.obj_f32(mut d, mx[i]) is .Some(v) {
+                    vals.push(v)
+                } else {
+                    return .None
+                }
+            }
+            return .Some([vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]])
+        }
+    }
+    .None
+}
+
+priv fn merge_fonts(parent: Vec<MathFont>, own: Vec<MathFont>) -> Vec<MathFont> {
+    let out: Vec<MathFont> = []
+    for i in 0..own.len() { out.push(own[i].clone()) }
+    for i in 0..parent.len() {
+        let name = parent[i].info.resource_name.clone()
+        let overridden = for k in 0..own.len() {
+            if own[k].info.resource_name == name { break true }
+        } else { false }
+        if !overridden { out.push(parent[i].clone()) }
+    }
+    out
+}
+
+priv fn walk_math_ops(
+    mut d: pdf_inspector.PdfDoc,
+    ops: Vec<pdf_inspector.Op>,
+    fonts: Vec<MathFont>,
+    xobjects: Vec<(str, pdf.ObjId)>,
+    initial: MathWalkState,
+    depth: u64,
+    mut counters: MathWalkCounters,
+    mut glyphs: Vec<PaintedGlyph>,
+) {
+    let state = initial.clone()
+    let stack: Vec<MathWalkState> = []
+    let tm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    let tlm: [f32; 6] = tm
+    for oi in 0..ops.len() {
+        counters.operations += 1
+        if counters.operations > MAX_WALK_OPERATIONS { return }
+        let op = ops[oi]
+        let name = op.operator
+        let operands = op.operands
+        match name {
+            "q" => stack.push(state.clone()),
+            "Q" => {
+                if stack.len() > 0 {
+                    state = stack.pop() ?? state.clone()
+                }
+            },
+            "cm" => {
+                if six_nums(operands) is .Some(m) {
+                    state.ctm = pdf_inspector.multiply_matrices(m, state.ctm)
+                }
+            },
+            "BT" => {
+                tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+                tlm = tm
+            },
+            "Tf" => {
+                if operands.len() >= 1u64 {
+                    if operand_name(operands[0]) is .Some(n) { state.font = n }
+                }
+                if num_at(operands, 1) is .Some(sz) { state.font_size = sz }
+            },
+            "Tc" => {
+                if num_at(operands, 0) is .Some(v) { state.char_spacing = v }
+            },
+            "Tw" => {
+                if num_at(operands, 0) is .Some(v) { state.word_spacing = v }
+            },
+            "Tz" => {
+                if num_at(operands, 0) is .Some(v) { state.horizontal_scale = v / 100.0 }
+            },
+            "TL" => {
+                if num_at(operands, 0) is .Some(v) { state.leading = v }
+            },
+            "Ts" => {
+                if num_at(operands, 0) is .Some(v) { state.rise = v }
+            },
+            "Tr" => {
+                if num_at(operands, 0) is .Some(v) { state.render_mode = v.to_i64() }
+            },
+            "Td" | "TD" => {
+                if two_nums(operands) is .Some(pair) {
+                    let tx = pair.0
+                    let ty = pair.1
+                    if name == "TD" { state.leading = -ty }
+                    tlm = pdf_inspector.multiply_matrices([1.0, 0.0, 0.0, 1.0, tx, ty], tlm)
+                    tm = tlm
+                }
+            },
+            "Tm" => {
+                if six_nums(operands) is .Some(m) {
+                    tlm = m
+                    tm = tlm
+                }
+            },
+            "T*" => {
+                tlm = pdf_inspector.multiply_matrices([1.0, 0.0, 0.0, 1.0, 0.0, -state.leading], tlm)
+                tm = tlm
+            },
+            "Tj" => {
+                if operands.len() >= 1u64 {
+                    if operand_bytes(operands[0]) is .Some(bytes) {
+                        show_math_glyphs(bytes, fonts, state, mut tm, mut glyphs)
+                    }
+                }
+            },
+            "'" | "\"" => {
+                let text_index: u64 = if name == "'" { 0u64 } else { 2u64 }
+                if name == "\"" {
+                    if num_at(operands, 0) is .Some(v) { state.word_spacing = v }
+                    if num_at(operands, 1) is .Some(v) { state.char_spacing = v }
+                }
+                tlm = pdf_inspector.multiply_matrices([1.0, 0.0, 0.0, 1.0, 0.0, -state.leading], tlm)
+                tm = tlm
+                if operands.len() > text_index {
+                    if operand_bytes(operands[text_index]) is .Some(bytes) {
+                        show_math_glyphs(bytes, fonts, state, mut tm, mut glyphs)
+                    }
+                }
+            },
+            "TJ" => {
+                if operands.len() >= 1u64 {
+                    match operands[0] {
+                        .Array(arr) => {
+                            for k in 0..arr.len() {
+                                match arr[k] {
+                                    .Str(raw) => show_math_glyphs(raw, fonts, state, mut tm, mut glyphs),
+                                    .Num(n) => {
+                                        let adjust = n.to_f32()
+                                        let tx = -adjust / 1000.0 * state.font_size * state.horizontal_scale
+                                        tm = pdf_inspector.multiply_matrices([1.0, 0.0, 0.0, 1.0, tx, 0.0], tm)
+                                    },
+                                    _ => {},
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            "Do" => {
+                if depth < MAX_FORM_DEPTH && counters.form_invocations < MAX_FORM_INVOCATIONS {
+                    if operands.len() >= 1u64 {
+                        if operand_name(operands[0]) is .Some(xname) {
+                            let form_id: Option<pdf.ObjId> = .None
+                            for xi in 0..xobjects.len() {
+                                if xobjects[xi].0 == xname {
+                                    form_id = .Some(xobjects[xi].1)
+                                    break
+                                }
+                            }
+                            if form_id is .Some(fid) {
+                                counters.form_invocations += 1
+                                if pdf.arena_get(d.doc.arena, fid) is .Stream { .. } {
+                                    let budget = if pdf_inspector.MAX_PAGE_CONTENT_BYTES > counters.form_bytes {
+                                        pdf_inspector.MAX_PAGE_CONTENT_BYTES - counters.form_bytes
+                                    } else {
+                                        0u64
+                                    }
+                                    let data_res: Result<Vec<u8>, pdf_inspector.PdfError> = try { .Ok(pdf_inspector.stream_bytes(mut d, fid)?) } catch { e => .Err(e) }
+                                    if data_res is .Ok(data) && data.len() <= budget {
+                                        counters.form_bytes += data.len()
+                                        let form_ops = pdf_inspector.tokenize(data)
+                                        let own_fonts = form_fonts(mut d, fid)
+                                        let form_ctx = if own_fonts.len() > 0 {
+                                            merge_fonts(fonts, own_fonts)
+                                        } else {
+                                            fonts.clone()
+                                        }
+                                        let form_xobjs = form_xobjects(mut d, fid)
+                                        let inner = state.clone()
+                                        if form_matrix(mut d, fid) is .Some(matrix) {
+                                            inner.ctm = pdf_inspector.multiply_matrices(matrix, inner.ctm)
+                                        }
+                                        walk_math_ops(mut d, form_ops, form_ctx, form_xobjs, inner, depth + 1, mut counters, mut glyphs)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Every glyph painted on the page in its reading frame. Glyphs whose
+/// baseline is not a quarter turn of the page's, or that are mirrored, are
+/// left out; the frame turns with the direction most glyphs run in.
+pub fn page_math_glyphs(mut d: pdf_inspector.PdfDoc, page: pdf.PageInfo, page_box: PageBox) -> (Vec<MathGlyph>, ReadingFrame) {
+    let frame = ReadingFrame { quarter_turns: 0u8, page_box }
+    let content = pdf_inspector.page_content_bytes(mut d, page)
+    let ops = pdf_inspector.tokenize(content)
+    let entries = pdf_inspector.page_font_entries(mut d, page)
+    let fonts = build_math_fonts(mut d, entries)
+    let xobjects: Vec<(str, pdf.ObjId)> = if page.inh_resources is .Some(res_id) {
+        collect_form_xobjects(mut d, res_id)
+    } else {
+        []
+    }
+    let counters = MathWalkCounters { operations: 0u64, form_invocations: 0u64, form_bytes: 0u64 }
+    let painted: Vec<PaintedGlyph> = []
+    let state = MathWalkState.default()
+    walk_math_ops(mut d, ops, fonts, xobjects, state, 0u64, mut counters, mut painted)
+    let votes: Vec<u64> = Vec.filled(4u64, 0u64)
+    for i in 0..painted.len() {
+        let qt = painted[i].quarter_turns.to_u64()
+        votes[qt] += 1
+    }
+    let qt: u8 = 0u8
+    let best: u64 = votes[0]
+    for k in 1..4u64 {
+        if votes[k] >= best {
+            best = votes[k]
+            qt = k.to_u8()
+        }
+    }
+    frame.quarter_turns = qt
+    let glyphs: Vec<MathGlyph> = []
+    for i in 0..painted.len() {
+        if painted[i].quarter_turns != qt { continue }
+        let (x, base) = frame.turn(painted[i].origin_x, painted[i].origin_y)
+        glyphs.push(MathGlyph {
+            text: painted[i].text.clone(),
+            code: painted[i].code,
+            font: painted[i].font.clone(),
+            x0: x,
+            x1: x + painted[i].advance,
+            base,
+            size: painted[i].size,
+            invisible: painted[i].invisible,
+            to_unicode: painted[i].to_unicode,
+        })
+    }
+    (glyphs, frame)
+}
+
+// ---------------------------------------------------------------------------
+// Page box and display frame
+// ---------------------------------------------------------------------------
+
+priv fn find_inherited_box(mut d: pdf_inspector.PdfDoc, page_id: pdf.ObjId, key: str) -> Option<PageBox> {
+    let id = page_id
+    for _ in 0..32u64 {
+        if !(pdf.arena_get(d.doc.arena, id) is .Dict { .. }) { return .None }
+        if pdf_inspector.dict_get(mut d, id, key) is .Some(obj_id) {
+            let rid = pdf.resolve_obj(d.data, mut d.doc, obj_id) ?? obj_id
+            if pdf.arena_get(d.doc.arena, rid) is .Array { .. } {
+                if pdf_inspector.obj_array_items(mut d, rid) is .Some(arr) {
+                    let vals: Vec<f32> = []
+                    for i in 0..arr.len() {
+                        if pdf_inspector.obj_f32(mut d, arr[i]) is .Some(v) { vals.push(v) }
+                    }
+                    if vals.len() >= 4u64 {
+                        if PageBox.from_corners(vals[0], vals[1], vals[2], vals[3]) is .Some(b) {
+                            return .Some(b)
+                        }
+                    }
+                }
+            }
+        }
+        if pdf_inspector.dict_get(mut d, id, "Parent") is .Some(pv) {
+            if pdf.arena_get(d.doc.arena, pv) is .Ref { .. } {
+                let pid = pdf.resolve_obj(d.data, mut d.doc, pv) ?? pv
+                id = pid
+            } else {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn visible_page_box(mut d: pdf_inspector.PdfDoc, page_id: pdf.ObjId) -> Option<PageBox> {
+    let media = find_inherited_box(mut d, page_id, "MediaBox")
+    let crop = find_inherited_box(mut d, page_id, "CropBox")
+    if media is .Some(m) && crop is .Some(c) {
+        return .Some(m.intersect(c) ?? m)
+    }
+    if media is .Some(m) { return .Some(m) }
+    if crop is .Some(c) {
+        let letter = letter_box()
+        return .Some(letter.intersect(c) ?? letter)
+    }
+    .None
+}
+
+priv fn rotate_from_degrees(degrees: f32) -> u8 {
+    if !std.f32.is_finite(degrees) { return 0u8 }
+    let folded = std.f32.rem_euclid(degrees, 360.0)
+    let q = std.f32.floor((folded + 45.0) / 90.0).to_i64()
+    (q % 4i64).to_u8()
+}
+
+/// The page's inheritable /Rotate as quarter turns clockwise (0..3).
+pub fn page_rotate_quarters(mut d: pdf_inspector.PdfDoc, page_id: pdf.ObjId) -> u8 {
+    let id = page_id
+    for _ in 0..32u64 {
+        if !(pdf.arena_get(d.doc.arena, id) is .Dict { .. }) { return 0u8 }
+        if pdf_inspector.dict_get(mut d, id, "Rotate") is .Some(rv) {
+            let rid = pdf.resolve_obj(d.data, mut d.doc, rv) ?? rv
+            let deg = pdf_inspector.obj_f32(mut d, rid) ?? 0.0
+            return rotate_from_degrees(deg)
+        }
+        if pdf_inspector.dict_get(mut d, id, "Parent") is .Some(pv) {
+            if pdf.arena_get(d.doc.arena, pv) is .Ref { .. } {
+                let pid = pdf.resolve_obj(d.data, mut d.doc, pv) ?? pv
+                id = pid
+            } else {
+                return 0u8
+            }
+        } else {
+            return 0u8
+        }
+    }
+    0u8
+}
+
+/// How one extracted page maps onto its rendered image: the page's /Rotate
+/// and the visible box it turns.
+@derive(Copy)
+pub struct DisplayPage {
+    pub rotate: u8
+    pub sheet: PageBox
+}
+
+pub fn DisplayPage.new(mut d: pdf_inspector.PdfDoc, page_id: pdf.ObjId, sheet: PageBox) -> DisplayPage {
+    DisplayPage { rotate: page_rotate_quarters(mut d, page_id), sheet }
+}
+
+/// A region rect given on the rendered page (top-left space), expressed in
+/// the sheet frame's top-left space.
+pub fn DisplayPage.region_to_sheet(dp: DisplayPage, rect: [f32; 4]) -> [f32; 4] {
+    let ax = rect[0]
+    let ay = rect[1]
+    let bx = rect[2]
+    let by = rect[3]
+    let x1 = std.f32.min(ax, bx)
+    let x2 = std.f32.max(ax, bx)
+    let y1 = std.f32.min(ay, by)
+    let y2 = std.f32.max(ay, by)
+    let sw = dp.sheet.width()
+    let sh = dp.sheet.height()
+    let dw = if dp.rotate == 1u8 || dp.rotate == 3u8 { sh } else { sw }
+    let dh = if dp.rotate == 1u8 || dp.rotate == 3u8 { sw } else { sh }
+    if dp.rotate == 1u8 { return [y1, dw - x2, y2, dw - x1] }
+    if dp.rotate == 2u8 { return [dw - x2, dh - y2, dw - x1, dh - y1] }
+    if dp.rotate == 3u8 { return [dh - y2, x1, dh - y1, x2] }
+    [x1, y1, x2, y2]
+}
+
+// ---------------------------------------------------------------------------
+// Public region API
+// ---------------------------------------------------------------------------
+
+const MIN_MATH_FONT_SHARE: f32 = 0.6
+const MAX_UNMAPPED_SHARE: f32 = 0.1
+const MIN_PAGE_MATH_GLYPHS: u64 = 3
+
+priv struct PageGlyphs {
+    glyphs: Vec<MathGlyph>
+    reading: ReadingFrame
+    display: Option<DisplayPage>
+    math_page: bool
+}
+
+priv fn region_latex(glyphs: Vec<MathGlyph>, rect: [f32; 4], math_page: bool) -> MathRegionLatex {
+    let ax = rect[0]
+    let ay = rect[1]
+    let bx = rect[2]
+    let by = rect[3]
+    let x1 = std.f32.min(ax, bx)
+    let x2 = std.f32.max(ax, bx)
+    let y1 = std.f32.min(ay, by)
+    let y2 = std.f32.max(ay, by)
+    let gs: Vec<G> = []
+    let invisible: u64 = 0
+    let unmapped: u64 = 0
+    let math: u64 = 0
+    for i in 0..glyphs.len() {
+        let m = glyphs[i]
+        let (g_opt, bad) = from_math_glyph(m)
+        let xc: f32 = 0.0
+        let yc: f32 = 0.0
+        if g_opt is .Some(g) {
+            xc = g.xc()
+            yc = g.yc()
+        } else {
+            xc = (m.x0 + m.x1) / 2.0
+            yc = m.base - 0.25 * m.size
+        }
+        if !(x1 - 1.0 <= xc && xc <= x2 + 1.0 && y1 - 3.0 <= yc && yc <= y2 + 3.0) {
+            continue
+        }
+        if m.invisible {
+            if g_opt is .Some(_) || bad { invisible += 1 }
+            continue
+        }
+        if bad { unmapped += 1 }
+        if g_opt is .Some(_) {
+            if is_math_font(font_key(m.font)) { math += 1 }
+            match g_opt {
+                .Some(g) => gs.push(g),
+                .None => {},
+            }
+        }
+    }
+    let visible = gs.len() + unmapped
+    let gate: MathGate = .Pass
+    if visible == 0 {
+        if invisible > 0 { gate = .Invisible } else { gate = .NoGlyphs }
+    } else if unmapped.to_f32() > MAX_UNMAPPED_SHARE * visible.to_f32() {
+        gate = .Unmapped
+    } else if !math_page && math.to_f32() < MIN_MATH_FONT_SHARE * gs.len().to_f32() {
+        gate = .NonMathFonts
+    }
+    let glyph_count = visible
+    let latex = if gate is .Pass {
+        render_line(merge_pieces(gs)).trim()
+    } else {
+        ""
+    }
+    MathRegionLatex { latex, gate, glyphs: glyph_count }
+}
+
+/// Read each region of `page_regions` (0-based page, `[x1, y1, x2, y2]`
+/// rects in PDF points, top-left origin) as a formula and write it as LaTeX.
+/// Pages out of range give regions with MathGate.NoGlyphs.
+pub fn extract_math_latex_in_regions_mem(
+    buffer: [u8],
+    page_regions: Vec<(u32, Vec<[f32; 4]>)>,
+    frame: PositionFrame,
+) -> Result<Vec<PageMathRegions>, pdf_inspector.PdfError> {
+    pdf_inspector.validate_pdf_bytes(buffer)?
+    let d = pdf_inspector.load_pdf_mem(buffer)?
+    let needed: Vec<u32> = []
+    for i in 0..page_regions.len() {
+        let p = page_regions[i].0
+        if p < 0xFFFF_FFFFu32 {
+            let p1 = p + 1u32
+            let seen = for k in 0..needed.len() {
+                if needed[k] == p1 { break true }
+            } else { false }
+            if !seen { needed.push(p1) }
+        }
+    }
+    let page_glyphs: Map<u32, PageGlyphs> = Map.new()
+    for ni in 0..needed.len() {
+        let page_num = needed[ni]
+        if page_num == 0u32 || page_num.to_u64() > d.pages.len() { continue }
+        let page = d.pages[(page_num - 1u32).to_u64()]
+        let page_id = pdf.get_obj(d.data, mut d.doc, page.obj_num) catch {
+            e => { let _ = pdf.format_pdf_error(e); continue }
+        }
+        let page_box = visible_page_box(mut d, page_id) ?? letter_box()
+        let (glyphs, reading) = page_math_glyphs(mut d, page, page_box)
+        let math_glyphs: u64 = 0
+        for gi in 0..glyphs.len() {
+            if !glyphs[gi].invisible && is_math_font(font_key(glyphs[gi].font)) { math_glyphs += 1 }
+        }
+        let display: Option<DisplayPage> = if frame is .Display {
+            .Some(DisplayPage.new(mut d, page_id, page_box))
+        } else {
+            .None
+        }
+        page_glyphs.insert(page_num, PageGlyphs {
+            glyphs,
+            reading,
+            display,
+            math_page: math_glyphs >= MIN_PAGE_MATH_GLYPHS,
+        })
+    }
+    let out: Vec<PageMathRegions> = []
+    for i in 0..page_regions.len() {
+        let page = page_regions[i].0
+        let rects = page_regions[i].1
+        let regions: Vec<MathRegionLatex> = []
+        let p1 = if page < 0xFFFF_FFFFu32 { page + 1u32 } else { 0u32 }
+        let pg_opt = page_glyphs.get_view(p1)
+        for ri in 0..rects.len() {
+            let rect = rects[ri]
+            if pg_opt is .Some(pg) {
+                let sheet = if pg.display is .Some(dp) { dp.region_to_sheet(rect) } else { rect }
+                regions.push(region_latex(pg.glyphs, pg.reading.sheet_rect(sheet), pg.math_page))
+            } else {
+                regions.push(MathRegionLatex { latex: "", gate: .NoGlyphs, glyphs: 0 })
+            }
+        }
+        out.push(PageMathRegions { page, regions })
+    }
+    .Ok(out)
+}
