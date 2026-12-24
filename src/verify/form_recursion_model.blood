@@ -60,7 +60,7 @@ priv fn model_step(m: FormModel, s: FormState, a: FormAct) -> Option<FormState> 
                 out.last_blocked = 0u8
                 return .Some(out)
             }
-            if s.depth >= 8u8 {
+            if s.depth >= 6u8 {
                 out.depth_blocked = if m.bug == 4u8 { false } else { true }
                 out.last_blocked = 2u8
                 return .Some(out)
@@ -100,7 +100,7 @@ priv fn model_check(s: FormState, mut broken: Vec<verify.FailureId>) {
     if s.phase > 1u8 {
         broken.push(verify.FailureId.invariant("phase-range", verify.FailureKind.Custom("bad-phase")))
     }
-    if s.depth > 8u8 || s.entered > 8u8 {
+    if s.depth > 6u8 || s.entered > 6u8 {
         broken.push(verify.FailureId.invariant("depth-range", verify.FailureKind.Custom("bad-depth")))
     }
     if s.entered != s.depth {
@@ -109,7 +109,7 @@ priv fn model_check(s: FormState, mut broken: Vec<verify.FailureId>) {
     if s.cycle_blocked && s.depth == 0u8 {
         broken.push(verify.FailureId.invariant("cycle-needs-depth", verify.FailureKind.Custom("bad-cycle")))
     }
-    if s.depth_blocked && s.depth != 8u8 {
+    if s.depth_blocked && s.depth != 6u8 {
         broken.push(verify.FailureId.invariant("depth-flag", verify.FailureKind.Custom("bad-depth-flag")))
     }
     if s.last_action == 2u8 && s.last_blocked == 0u8 {
@@ -119,7 +119,7 @@ priv fn model_check(s: FormState, mut broken: Vec<verify.FailureId>) {
         broken.push(verify.FailureId.invariant("cycle-flag", verify.FailureKind.Custom("cycle-flag")))
     }
     if s.last_blocked == 2u8 {
-        if s.depth != 8u8 {
+        if s.depth != 6u8 {
             broken.push(verify.FailureId.invariant("depth-cap", verify.FailureKind.Custom("bad-depth-cap")))
         }
         if !s.depth_blocked {
@@ -262,7 +262,7 @@ priv fn form_observe_real(fresh_count: u8, cycle_built: bool) -> (u8, bool, bool
             let a = pdf_inspector.analyze_page(mut doc, doc.pages[0])
             let entered = a.text_operator_count.to_u8()
             let cycle_blocked = cycle_built && entered == fresh_count
-            let depth_blocked = fresh_count > 8u8 && entered == 8u8
+            let depth_blocked = fresh_count > 6u8 && entered == 6u8
             (entered, cycle_blocked, depth_blocked)
         },
         .Err(_) => (0u8, false, false),
@@ -305,7 +305,7 @@ impl verify.Sut<FormState, FormAct> for FormSut {
         sut.depth = entered
         sut.cycle_blocked = cycle_blocked
         sut.depth_blocked = depth_blocked
-        sut.last_blocked = if sut.last_action == 1u8 && sut.fresh_count > 8u8 && entered == 8u8 {
+        sut.last_blocked = if sut.last_action == 1u8 && sut.fresh_count > 6u8 && entered == 6u8 {
             2u8
         } else if sut.last_action == 2u8 && sut.cycle_built && entered == sut.fresh_count {
             1u8
@@ -374,15 +374,15 @@ impl verify.Sut<FormState, FormAct> for BrokenFormSut {
         let e = entered
         let cb = cycle_blocked
         let db = depth_blocked
-        if sut.bug == 1u8 && sut.fresh_count > 8u8 { e = sut.fresh_count }
+        if sut.bug == 1u8 && sut.fresh_count > 6u8 { e = sut.fresh_count }
         if sut.bug == 2u8 && sut.cycle_built { cb = false; e = sut.fresh_count + 1u8 }
-        if sut.bug == 3u8 && sut.fresh_count > 8u8 { db = false }
+        if sut.bug == 3u8 && sut.fresh_count > 6u8 { db = false }
         if sut.bug == 4u8 && sut.last_action == 3u8 { e = 0u8 }
         sut.entered = e
         sut.depth = e
         sut.cycle_blocked = cb
         sut.depth_blocked = db
-        sut.last_blocked = if sut.last_action == 1u8 && sut.fresh_count > 8u8 && entered == 8u8 {
+        sut.last_blocked = if sut.last_action == 1u8 && sut.fresh_count > 6u8 && entered == 6u8 {
             2u8
         } else if sut.last_action == 2u8 && sut.cycle_built && entered == sut.fresh_count {
             1u8

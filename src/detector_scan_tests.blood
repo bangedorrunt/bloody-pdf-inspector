@@ -1949,7 +1949,7 @@ test "detector forms: deep nested chain terminates at depth cap" {
 }
 
 test "detector forms: nested form depth boundary" {
-    let at_cap_len = MAX_FORM_XOBJECT_DEPTH.to_u64()
+    let at_cap_len = MAX_FORM_XOBJECT_DEPTH.to_u64() + 1u64
     let pdf_at = dst_nested_form_chain(at_cap_len, false)
     let a = dst_analyze(pdf_at.clone())
     assert a.text_operator_count == 1u32

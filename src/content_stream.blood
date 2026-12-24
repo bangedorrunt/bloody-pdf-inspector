@@ -1653,7 +1653,7 @@ priv fn interpret_ops(
     mut clip_rects: Vec<PdfRect>,
     mut painted_rects: Vec<PdfRect>,
 ) {
-    if depth > 8 { return }
+    if depth > 5 { return }
     for oi in 0..ops.len() {
         let op = ops[oi]
         let name = op.operator

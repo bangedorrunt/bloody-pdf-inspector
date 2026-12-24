@@ -6,9 +6,9 @@ namespace pdf_inspector
 // Port of reference detector.rs (pinned fb599f2).
 // ---------------------------------------------------------------------------
 
-/// The Form XObject nesting cap: forms at depth 0..MAX_FORM_XOBJECT_DEPTH
-/// (MAX_FORM_XOBJECT_DEPTH forms) are walked; one level past is skipped.
-pub const MAX_FORM_XOBJECT_DEPTH: u8 = 8
+/// The Form XObject nesting cap: forms at depth 0..=MAX_FORM_XOBJECT_DEPTH
+/// (MAX_FORM_XOBJECT_DEPTH + 1 forms) are walked; one level past is skipped.
+pub const MAX_FORM_XOBJECT_DEPTH: u8 = 5
 
 /// Distinct alphanumeric characters a page must show for its text to count
 /// as real text next to a mass of path operators.
@@ -192,7 +192,7 @@ priv fn collect_images_from_resources(
                 total_area = std.u64.saturating_add(total_area, area)
                 if area >= threshold { has_template_image = true }
             } else if det_bytes_eq(name, b"Form") {
-                if depth >= MAX_FORM_XOBJECT_DEPTH { continue }
+                if depth > MAX_FORM_XOBJECT_DEPTH { continue }
                 det_visited_set(mut visited, xobj_ref, depth)
                 if stream_resources(mut d, xobj_ref) is .Some(fr) {
                     pending.push((fr, depth + 1u8))
@@ -909,7 +909,7 @@ pub fn scan_xobjects_in_resources(
                 .None
             }
             if subtype is .Some(st) && det_bytes_eq(st, b"Form") {
-                if depth >= MAX_FORM_XOBJECT_DEPTH { continue }
+                if depth > MAX_FORM_XOBJECT_DEPTH { continue }
                 let first_visit = true
                 if det_visited_get(visited, obj_id) is .Some(_) { first_visit = false }
                 det_visited_set(mut visited, obj_id, depth)
