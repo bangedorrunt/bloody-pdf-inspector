@@ -292,9 +292,10 @@ priv fn process_document(mut d: PdfDoc, options: PdfOptions) -> Result<PdfProces
     }
 
     let layout = compute_layout_complexity(ex.items.clone(), ex.rects.clone(), ex.lines.clone())
+    let (struct_roles, struct_tables) = structure_context(mut d)
     let markdown: Option<str> = .None
     if !(options.mode is .Analyze) {
-        let md = to_markdown_from_items_with_rects_and_lines(ex.items, options.markdown, ex.rects, ex.lines, page_count)
+        let md = to_markdown_from_items_with_rects_and_lines_context(ex.items, options.markdown, ex.rects, ex.lines, page_count, struct_roles, struct_tables)
         markdown = .Some(md)
     }
 
@@ -471,6 +472,7 @@ pub fn extract_pages_markdown_mem(buffer: [u8], pages: Option<Vec<u32>>) -> Resu
                 for p in 0..page_count { requested.push(p) }
             }
 
+            let (struct_roles, struct_tables) = structure_context(mut doc)
             let all_layout = compute_layout_complexity(all.items.clone(), all.rects.clone(), all.lines.clone())
             let layout_tables = all_layout.pages_with_tables.clone()
             let layout_columns = all_layout.pages_with_columns.clone()
@@ -507,7 +509,7 @@ pub fn extract_pages_markdown_mem(buffer: [u8], pages: Option<Vec<u32>>) -> Resu
                 let md = if has_text_quality_issue {
                     ""
                 } else if page_items.len() > 0 {
-                    to_markdown_from_items_with_rects_and_lines(page_items, md_options, page_rects, page_lines, page_count)
+                    to_markdown_from_items_with_rects_and_lines_context(page_items, md_options, page_rects, page_lines, page_count, struct_roles.clone(), struct_tables.clone())
                 } else {
                     ""
                 }

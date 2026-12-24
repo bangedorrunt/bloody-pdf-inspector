@@ -68,6 +68,18 @@ pub fn to_markdown_from_items_with_rects_and_lines(
     pdf_lines: Vec<PdfLine>,
     page_count: u32,
 ) -> str {
+    to_markdown_from_items_with_rects_and_lines_context(items, options, rects, pdf_lines, page_count, .None, [])
+}
+
+pub fn to_markdown_from_items_with_rects_and_lines_context(
+    items: Vec<TextItem>,
+    options: MarkdownOptions,
+    rects: Vec<PdfRect>,
+    pdf_lines: Vec<PdfLine>,
+    page_count: u32,
+    struct_roles: Option<Map<u32, Map<i64, StructRole>>>,
+    struct_tables: Vec<StructTable>,
+) -> str {
     if items.len() == 0 { return "" }
     let images: Vec<TextItem> = []
     let links: Vec<TextItem> = []
@@ -83,13 +95,7 @@ pub fn to_markdown_from_items_with_rects_and_lines(
     }
     if text_items.len() == 0 { return "" }
 
-    let removal = page_number_removal_mask(text_items)
-    let kept_text: Vec<TextItem> = []
-    for i in 0..text_items.len() {
-        if i < removal.len() && removal[i] { continue }
-        kept_text.push(text_items[i].clone())
-    }
-    let text_items = kept_text
+    let removal = page_number_removal_mask(text_items.clone())
     if text_items.len() == 0 { return "" }
 
     let font_stats = calculate_font_stats_from_items(text_items)
@@ -127,8 +133,12 @@ pub fn to_markdown_from_items_with_rects_and_lines(
     for pi in 0..pages.len() {
         let page = pages[pi]
         let page_items: Vec<TextItem> = []
+        let page_global: Vec<u64> = []
         for i in 0..text_items.len() {
-            if text_items[i].page == page { page_items.push(text_items[i].clone()) }
+            if text_items[i].page == page {
+                page_items.push(text_items[i].clone())
+                page_global.push(i)
+            }
         }
         let page_rects: Vec<PdfRect> = []
         for i in 0..rects.len() {
@@ -138,7 +148,7 @@ pub fn to_markdown_from_items_with_rects_and_lines(
         for i in 0..pdf_lines.len() {
             if pdf_lines[i].page == page { page_pdf_lines.push(pdf_lines[i]) }
         }
-        let (tables, claimed) = detect_page_tables(page_items, page_rects, page_pdf_lines, page, base_size)
+        let (tables, claimed) = detect_page_tables_with_structure(page_items, page_rects, page_pdf_lines, page, base_size, struct_tables.clone())
         if tables.len() > 0 { table_pages.push(page) }
         for ti in 0..tables.len() {
             let table = tables[ti]
@@ -151,7 +161,10 @@ pub fn to_markdown_from_items_with_rects_and_lines(
         }
         let remaining: Vec<TextItem> = []
         for i in 0..page_items.len() {
-            if !md_contains_u64(claimed, i) { remaining.push(page_items[i].clone()) }
+            if md_contains_u64(claimed, i) { continue }
+            let g = if i < page_global.len() { page_global[i] } else { i }
+            if g < removal.len() && removal[g] { continue }
+            remaining.push(page_items[i].clone())
         }
         let page_lines = group_into_lines_layout_with_tables(remaining, table_pages.clone())
         for li in 0..page_lines.len() {
@@ -165,7 +178,7 @@ pub fn to_markdown_from_items_with_rects_and_lines(
         lines
     }
 
-    to_markdown_from_lines_with_tables_and_images(lines, options, page_tables, page_images)
+    to_markdown_from_lines_with_tables_and_images_roles(lines, options, page_tables, page_images, struct_roles)
 }
 
 priv fn md_contains_u32(v: Vec<u32>, x: u32) -> bool {
@@ -202,11 +215,38 @@ priv fn detect_page_tables(
     page: u32,
     base_size: f32,
 ) -> (Vec<Table>, Vec<u64>) {
+    detect_page_tables_with_structure(items, rects, lines, page, base_size, [])
+}
+
+priv fn detect_page_tables_with_structure(
+    items: Vec<TextItem>,
+    rects: Vec<PdfRect>,
+    lines: Vec<PdfLine>,
+    page: u32,
+    base_size: f32,
+    struct_tables: Vec<StructTable>,
+) -> (Vec<Table>, Vec<u64>) {
     let tables: Vec<Table> = []
     let claimed: Vec<u64> = []
+    if struct_tables.len() > 0 {
+        let st_tables = detect_tables_from_struct_tree(items.clone(), struct_tables, page)
+        let denom = std.num.max<u64>(items.len(), 1)
+        for i in 0..st_tables.len() {
+            let t = st_tables[i].clone()
+            let coverage = t.item_indices.len().to_f32() / denom.to_f32()
+            if coverage < 0.5 { continue }
+            claim_table_indices(t.clone(), mut claimed)
+            tables.push(t)
+        }
+    }
     let (rect_tables, hints) = detect_tables_from_rects(items, rects, page)
     for i in 0..rect_tables.len() {
         let t = rect_tables[i].clone()
+        let overlaps = false
+        for k in 0..t.item_indices.len() {
+            if md_contains_u64(claimed, t.item_indices[k]) { overlaps = true; break }
+        }
+        if claimed.len() > 0 && overlaps { continue }
         claim_table_indices(t.clone(), mut claimed)
         tables.push(t)
     }

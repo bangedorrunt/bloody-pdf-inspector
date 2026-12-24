@@ -341,6 +341,264 @@ pub fn effective_font_size(base_size: f32, tm: [f32; 6]) -> f32 {
     std.f32.abs(base_size) * scale
 }
 
+@derive(Copy, Eq, Show)
+pub enum PageRotation {
+    Upright,
+    Ccw,
+    Cw,
+}
+
+pub fn PageRotation.baseline_rebase_degrees(r: PageRotation) -> f32 {
+    match r {
+        .Upright => 0.0,
+        .Ccw => -90.0,
+        .Cw => 90.0,
+    }
+}
+
+pub fn PageRotation.rotate_point(r: PageRotation, x: f32, y: f32) -> (f32, f32) {
+    match r {
+        .Upright => (x, y),
+        .Ccw => (y, -x),
+        .Cw => (-y, x),
+    }
+}
+
+pub fn PageRotation.rotate_box(r: PageRotation, x: f32, y: f32, width: f32, height: f32) -> (f32, f32, f32, f32) {
+    let x0 = std.f32.min(x, x + width)
+    let x1 = std.f32.max(x, x + width)
+    let y0 = std.f32.min(y, y + height)
+    let y1 = std.f32.max(y, y + height)
+    match r {
+        .Upright => (x0, y0, x1 - x0, y1 - y0),
+        .Ccw => (y0, -x1, y1 - y0, x1 - x0),
+        .Cw => (-y1, x0, y1 - y0, x1 - x0),
+    }
+}
+
+pub fn PageRotation.unrotate_box(r: PageRotation, x: f32, y: f32, width: f32, height: f32) -> (f32, f32, f32, f32) {
+    let x0 = std.f32.min(x, x + width)
+    let x1 = std.f32.max(x, x + width)
+    let y0 = std.f32.min(y, y + height)
+    let y1 = std.f32.max(y, y + height)
+    match r {
+        .Upright => (x0, y0, x1 - x0, y1 - y0),
+        .Ccw => (-y1, x0, y1 - y0, x1 - x0),
+        .Cw => (y0, -x1, y1 - y0, x1 - x0),
+    }
+}
+
+pub struct RotationVotes {
+    pub horizontal: u32,
+    pub ccw: u32,
+    pub cw: u32,
+}
+
+pub fn RotationVotes.default() -> RotationVotes {
+    RotationVotes { horizontal: 0u32, ccw: 0u32, cw: 0u32 }
+}
+
+pub fn RotationVotes.cast(mut v: RotationVotes, a: f32, b: f32) {
+    let tan_20: f32 = 0.364
+    let ax = std.f32.abs(a)
+    let bx = std.f32.abs(b)
+    if bx <= ax * tan_20 {
+        v.horizontal += 1u32
+    } else if ax <= bx * tan_20 {
+        if b > 0.0 { v.ccw += 1u32 } else { v.cw += 1u32 }
+    }
+}
+
+pub fn reading_direction(combined: [f32; 6], font_size: f32) -> (f32, f32) {
+    if font_size < 0.0 { (-combined[0], -combined[1]) } else { (combined[0], combined[1]) }
+}
+
+pub const CLIP_TOLERANCE: f32 = 0.01
+
+@derive(Copy)
+pub struct ClipRect {
+    pub left: f32
+    pub bottom: f32
+    pub right: f32
+    pub top: f32
+}
+
+pub fn ClipRect.intersection(a: ClipRect, b: ClipRect) -> Option<ClipRect> {
+    let left = std.f32.max(a.left, b.left)
+    let bottom = std.f32.max(a.bottom, b.bottom)
+    let right = std.f32.min(a.right, b.right)
+    let top = std.f32.min(a.top, b.top)
+    if left < right && bottom < top {
+        .Some(ClipRect { left, bottom, right, top })
+    } else {
+        .None
+    }
+}
+
+pub fn ClipRect.from_path(operands: Vec<Operand>, ctm: [f32; 6]) -> Option<ClipRect> {
+    if operands.len() != 4 { return .None }
+    for i in 0..6 {
+        if !std.f32.is_finite(ctm[i]) { return .None }
+    }
+    if ctm[1] != 0.0 || ctm[2] != 0.0 { return .None }
+    let .Some(x) = operand_num(operands[0]) else { return .None }
+    let .Some(y) = operand_num(operands[1]) else { return .None }
+    let .Some(w) = operand_num(operands[2]) else { return .None }
+    let .Some(h) = operand_num(operands[3]) else { return .None }
+    let xa = ctm[0] * x + ctm[4]
+    let xb = ctm[0] * (x + w) + ctm[4]
+    let ya = ctm[3] * y + ctm[5]
+    let yb = ctm[3] * (y + h) + ctm[5]
+    if !std.f32.is_finite(xa) || !std.f32.is_finite(xb) || !std.f32.is_finite(ya) || !std.f32.is_finite(yb) {
+        return .None
+    }
+    let left = std.f32.min(xa, xb)
+    let right = std.f32.max(xa, xb)
+    let bottom = std.f32.min(ya, yb)
+    let top = std.f32.max(ya, yb)
+    if left < right && bottom < top {
+        .Some(ClipRect { left, bottom, right, top })
+    } else {
+        .None
+    }
+}
+
+pub fn ClipRect.contains_advance(r: ClipRect, item: TextItem) -> bool {
+    is_upright(item)
+        && item.advance_known
+        && item.width > 0.0
+        && std.f32.is_finite(item.x) && std.f32.is_finite(item.y) && std.f32.is_finite(item.width)
+        && item.x >= r.left - CLIP_TOLERANCE
+        && item.x + item.width <= r.right + CLIP_TOLERANCE
+        && item.y >= r.bottom - CLIP_TOLERANCE
+        && item.y <= r.top + CLIP_TOLERANCE
+}
+
+pub fn ClipRect.excludes_run(r: ClipRect, item: TextItem) -> bool {
+    if !(item.item_type is .Text) { return false }
+    if !is_upright(item) { return false }
+    if !item.advance_known { return false }
+    if !(item.width > 0.0 && item.height > 0.0) { return false }
+    if !std.f32.is_finite(item.x) || !std.f32.is_finite(item.y) || !std.f32.is_finite(item.width) || !std.f32.is_finite(item.height) {
+        return false
+    }
+    let pad = item.height * 0.25
+    item.x + item.width + pad <= r.left
+        || item.x - pad >= r.right
+        || item.y + item.height + pad <= r.bottom
+        || item.y - pad >= r.top
+}
+
+pub fn excluded_by_clip(item: TextItem, clip: Option<ClipRect>) -> bool {
+    match clip {
+        .Some(r) => r.excludes_run(item),
+        .None => false,
+    }
+}
+
+pub fn separated_runs(previous: TextItem, previous_clip: Option<ClipRect>, next: TextItem, next_clip: Option<ClipRect>) -> bool {
+    match (previous_clip, next_clip) {
+        (.Some(pr), .Some(nr)) => {
+            (pr.right + CLIP_TOLERANCE < nr.left || nr.right + CLIP_TOLERANCE < pr.left)
+                && pr.contains_advance(previous)
+                && nr.contains_advance(next)
+        },
+        _ => false,
+    }
+}
+
+@derive(Copy)
+pub enum Clip {
+    Unbounded,
+    Rect { rect: ClipRect },
+    Unknown,
+}
+
+pub fn clip_rect_of(st: InterpState) -> Option<ClipRect> {
+    match st.clip_active {
+        .Rect { rect } => if st.clip_text_pending { .None } else { .Some(rect) },
+        _ => .None,
+    }
+}
+
+priv fn observe_clip(mut st: InterpState, op: str, operands: Vec<Operand>) {
+    if op == "q" {
+        st.clip_saved.push(st.clip_active)
+    } else if op == "Q" {
+        if st.clip_saved.len() > 0 {
+            let popped = st.clip_saved.pop() ?? .Unbounded
+            st.clip_active = popped
+        } else {
+            st.clip_active = .Unknown
+        }
+    } else if op == "cm" {
+        let valid = operands.len() == 6
+        if valid {
+            for i in 0..operands.len() {
+                match operand_num(operands[i]) {
+                    .Some(v) => if !std.f32.is_finite(v) { valid = false; break },
+                    .None => { valid = false; break },
+                }
+            }
+        }
+        if !valid { st.clip_active = .Unknown }
+    } else if op == "re" {
+        if st.clip_path is .None {
+            match ClipRect.from_path(operands, st.ctm) {
+                .Some(r) => st.clip_path = .Some(.Rect { rect: r }),
+                .None => st.clip_path = .Some(.Unknown),
+            }
+        } else {
+            st.clip_path = .Some(.Unknown)
+        }
+    } else if op == "m" || op == "l" || op == "c" || op == "v" || op == "y" || op == "h" {
+        st.clip_path = .Some(.Unknown)
+    } else if op == "W" || op == "W*" {
+        st.clip_pending = true
+    } else if op == "n" || op == "S" || op == "s" || op == "f" || op == "F" || op == "f*" || op == "B" || op == "B*" || op == "b" || op == "b*" {
+        if st.clip_pending {
+            let active = st.clip_active
+            let path = st.clip_path
+            let new_active: Clip = .Unknown
+            match active {
+                .Unbounded => match path {
+                    .Some(p) => match p {
+                        .Rect { rect } => new_active = .Rect { rect },
+                        _ => {},
+                    },
+                    .None => {},
+                },
+                .Rect { rect: a } => match path {
+                    .Some(p) => match p {
+                        .Rect { rect: b } => match a.intersection(b) {
+                            .Some(r) => new_active = .Rect { rect: r },
+                            .None => {},
+                        },
+                        _ => {},
+                    },
+                    .None => {},
+                },
+                _ => {},
+            }
+            st.clip_active = new_active
+        }
+        st.clip_path = .None
+        st.clip_pending = false
+    } else if op == "Tr" {
+        let v = 0.0
+        if operands.len() > 0 { v = operand_num(operands[0]) ?? 0.0 }
+        if v >= 4.0 {
+            st.clip_active = .Unknown
+            st.clip_text_pending = true
+        }
+    } else if op == "ET" {
+        if st.clip_text_pending {
+            st.clip_active = .Unknown
+            st.clip_text_pending = false
+        }
+    }
+}
+
 @derive(Copy)
 pub struct RunGeometry {
     pub x: f32
@@ -560,6 +818,58 @@ pub struct PageExtraction {
     pub lines: Vec<PdfLine>
     pub cmap_stats: Vec<(str, CidDecodeStats)>
     pub visual_rtl: bool
+    pub rotation: PageRotation
+    pub clips: Vec<Option<ClipRect>>
+}
+
+pub fn correct_rotated_page(
+    move items: Vec<TextItem>,
+    move rects: Vec<PdfRect>,
+    move lines: Vec<PdfLine>,
+    votes: RotationVotes,
+) -> (Vec<TextItem>, Vec<PdfRect>, Vec<PdfLine>, PageRotation) {
+    let rotated = votes.ccw + votes.cw
+    let total = votes.horizontal + rotated
+    if total < 2u32 || rotated * 3u32 < total * 2u32 {
+        return (items, rects, lines, .Upright)
+    }
+    let rotation: PageRotation = if votes.cw > votes.ccw {
+        .Cw
+    } else if votes.cw < votes.ccw {
+        .Ccw
+    } else {
+        return (items, rects, lines, .Upright)
+    }
+    let out_items: Vec<TextItem> = []
+    for i in 0..items.len() {
+        let it = items[i]
+        let (nx, ny, nw, nh) = rotation.rotate_box(it.x, it.y, it.width, it.height)
+        let rot = if it.item_type is .Text { normalize_degrees(it.rotation + rotation.baseline_rebase_degrees()) } else { it.rotation }
+        out_items.push(TextItem {
+            text: it.text.clone(), x: nx, y: ny, width: nw, height: nh, rotation: rot,
+            advance_known: it.advance_known, font: it.font.clone(), font_tag: it.font_tag.clone(),
+            legacy_symbol_rewrite: it.legacy_symbol_rewrite, font_size: it.font_size, page: it.page,
+            is_bold: it.is_bold, is_italic: it.is_italic, font_weight: it.font_weight,
+            bold_source: it.bold_source, fixed_pitch: it.fixed_pitch, fill_color: it.fill_color,
+            stroke_color: it.stroke_color, render_mode: it.render_mode, is_underline: it.is_underline,
+            is_strikeout: it.is_strikeout, layout_strikeout: it.layout_strikeout,
+            item_type: it.item_type, mcid: it.mcid, baseline_shift: it.baseline_shift,
+        })
+    }
+    let out_rects: Vec<PdfRect> = []
+    for i in 0..rects.len() {
+        let r = rects[i]
+        let (nx, ny, nw, nh) = rotation.rotate_box(r.x, r.y, r.width, r.height)
+        out_rects.push(PdfRect { x: nx, y: ny, width: nw, height: nh, page: r.page })
+    }
+    let out_lines: Vec<PdfLine> = []
+    for i in 0..lines.len() {
+        let l = lines[i]
+        let (x1, y1) = rotation.rotate_point(l.x1, l.y1)
+        let (x2, y2) = rotation.rotate_point(l.x2, l.y2)
+        out_lines.push(PdfLine { x1: x1, y1: y1, x2: x2, y2: y2, stroke_width: l.stroke_width, page: l.page })
+    }
+    (out_items, out_rects, out_lines, rotation)
 }
 
 pub struct RtlVotes {
@@ -630,6 +940,16 @@ pub struct InterpState {
     pub pending_rects: Vec<PdfRect>
     pub pending_space: Option<PendingSpace>
     pub pending_word_gaps: Option<PendingWordGaps>
+    pub rot_horizontal: u32
+    pub rot_ccw: u32
+    pub rot_cw: u32
+    pub clip_active: Clip
+    pub clip_saved: Vec<Clip>
+    pub clip_path: Option<Clip>
+    pub clip_pending: bool
+    pub clip_text_pending: bool
+    pub shown_clip: Option<ClipRect>
+    pub item_clips: Vec<Option<ClipRect>>
 }
 
 pub fn InterpState.default() -> InterpState {
@@ -658,6 +978,28 @@ pub fn InterpState.default() -> InterpState {
         pending_rects: [],
         pending_space: .None,
         pending_word_gaps: .None,
+        rot_horizontal: 0u32,
+        rot_ccw: 0u32,
+        rot_cw: 0u32,
+        clip_active: .Unbounded,
+        clip_saved: [],
+        clip_path: .None,
+        clip_pending: false,
+        clip_text_pending: false,
+        shown_clip: .None,
+        item_clips: [],
+    }
+}
+
+priv fn cast_rotation_vote(mut st: InterpState, combined: [f32; 6], font_size: f32) {
+    let (a, b) = reading_direction(combined, font_size)
+    let tan_20: f32 = 0.364
+    let ax = std.f32.abs(a)
+    let bx = std.f32.abs(b)
+    if bx <= ax * tan_20 {
+        st.rot_horizontal += 1u32
+    } else if ax <= bx * tan_20 {
+        if b > 0.0 { st.rot_ccw += 1u32 } else { st.rot_cw += 1u32 }
     }
 }
 
@@ -749,10 +1091,30 @@ pub fn extract_page(
             for r in clip_rects { rects.push(r) }
         }
     }
+    let item_clips = st.item_clips.clone()
+    let on_page_candidates: Vec<u64> = []
+    for ci in 0..votes.candidates.len() {
+        let idx = votes.candidates[ci]
+        if idx < items.len() {
+            let clip: Option<ClipRect> = if idx < item_clips.len() { item_clips[idx] } else { .None }
+            if !excluded_by_clip(items[idx], clip) { on_page_candidates.push(idx) }
+        }
+    }
     let logical_items: Vec<u64> = []
-    let visual_rtl = fix_visual_order_rtl(mut items, votes.candidates, votes.logical_ops, votes.visual_ops, logical_items)
+    let visual_rtl = fix_visual_order_rtl(mut items, on_page_candidates, votes.logical_ops, votes.visual_ops, logical_items)
+    let kept_items: Vec<TextItem> = []
+    let kept_clips: Vec<Option<ClipRect>> = []
+    for i in 0..items.len() {
+        let clip: Option<ClipRect> = if i < item_clips.len() { item_clips[i] } else { .None }
+        if excluded_by_clip(items[i], clip) { continue }
+        kept_items.push(items[i].clone())
+        kept_clips.push(clip)
+    }
+    let items = kept_items
+    let item_clips = kept_clips
+    let (items, rects, lines, rotation) = correct_rotated_page(move items, move rects, move lines, RotationVotes { horizontal: st.rot_horizontal, ccw: st.rot_ccw, cw: st.rot_cw })
     mark_underlined_items(mut items, rects.clone(), lines.clone(), page_num)
-    PageExtraction { items, rects, lines, cmap_stats, visual_rtl }
+    PageExtraction { items, rects, lines, cmap_stats, visual_rtl, rotation, clips: item_clips }
 }
 
 priv fn dedup_rects(mut rects: Vec<PdfRect>) {
@@ -846,6 +1208,12 @@ priv fn interpret_ops(
         let op = ops[oi]
         let name = op.operator
         let operands = op.operands
+        observe_clip(mut st, name, operands.clone())
+        if name == "Tj" || name == "TJ" || name == "'" || name == "\"" {
+            st.shown_clip = clip_rect_of(st)
+        } else {
+            st.shown_clip = .None
+        }
         match name {
             "q" => {
                 st.stack.push(SavedState {
@@ -1102,7 +1470,22 @@ priv fn interpret_ops(
                                             }
                                             let form_resources: Option<pdf.ObjId> = if form_res is .Some(fr) { .Some(fr) } else { resources }
                                             let form_xobjects: Vec<(str, pdf.ObjId)> = if form_res is .Some(fr) { xobjects_from_resources(mut d, fr) } else { xobjects.clone() }
+                                            let saved_clip_active = st.clip_active
+                                            let saved_clip_saved = st.clip_saved.clone()
+                                            let saved_clip_path = st.clip_path
+                                            let saved_clip_pending = st.clip_pending
+                                            let saved_clip_text_pending = st.clip_text_pending
+                                            st.clip_active = .Unknown
+                                            st.clip_saved = []
+                                            st.clip_path = .None
+                                            st.clip_pending = false
+                                            st.clip_text_pending = false
                                             interpret_ops(mut d, form_ops, form_fonts, form_xobjects, form_resources, page_num, include_invisible, depth + 1, mut st, mut items, mut rects, mut lines, mut cmap_stats, mut votes, mut fill_rects, mut clip_rects)
+                                            st.clip_active = saved_clip_active
+                                            st.clip_saved = saved_clip_saved
+                                            st.clip_path = saved_clip_path
+                                            st.clip_pending = saved_clip_pending
+                                            st.clip_text_pending = saved_clip_text_pending
                                             st.ctm = saved_ctm
                                             st.text_rendering_mode = saved_mode
                                             st.fill_is_white = saved_white
@@ -1136,6 +1519,7 @@ priv fn interpret_ops(
                                             layout_strikeout: false, item_type: .Image, mcid: current_mcid(st),
                                             baseline_shift: 0.0,
                                         })
+                                        st.item_clips.push(st.shown_clip)
                                     }
                                 }
                                 break
@@ -1435,6 +1819,7 @@ priv fn emit_actual_text(
     let reflection = if paint_scale < 0.0 { -1.0 } else { 1.0 }
     let adv = if advance_ts is .Some(a) { a * reflection } else { at.estimate_ts * reflection }
     let geom = run_geometry(combined, if advance_ts is .Some(_) { .Some(adv) } else { .None }, at.estimate_ts * reflection, rendered_size, font.type3_y_flip)
+    cast_rotation_vote(mut st, combined, paint_size * paint_scale)
     note_rtl_vote(mut votes, items.len(), at.text, combined, st.text_rendering_mode, st.fill_is_white)
     let display = font.display_name()
     let mcid: Option<i64> = if at.mcid is .Some(m) { .Some(m) } else { current_mcid(st) }
@@ -1451,6 +1836,7 @@ priv fn emit_actual_text(
         is_underline: false, is_strikeout: false, layout_strikeout: false,
         item_type: .Text, mcid: mcid, baseline_shift: 0.0,
     })
+    st.item_clips.push(st.shown_clip)
 }
 
 priv fn show_string(
@@ -1502,6 +1888,7 @@ priv fn show_string(
         let old = std.mem.replace(mut st.pending_space, .None)
         if old is .Some(ps) { ps.resolve(mut items, geom, text.clone(), rendered_size) }
     }
+    cast_rotation_vote(mut st, combined, st.current_font_size * st.horizontal_scale)
     note_rtl_vote(mut votes, items.len(), text.clone(), combined, st.text_rendering_mode, st.fill_is_white)
     push_text_item(mut st, font, text.clone(), geom, rendered_size, page_num, mut items)
     st.pending_word_gaps = PendingWordGaps.for_shown_string(
@@ -1678,6 +2065,7 @@ priv fn show_array(
     }
     if sub_items.len() > 0 {
         let combined = multiply_matrices(st.text_matrix, st.ctm)
+        cast_rotation_vote(mut st, combined, st.current_font_size * st.horizontal_scale)
         let rendered_size = effective_font_size(st.current_font_size, combined) * type3_scale
         for si in 0..sub_items.len() {
             let (text, start_w, end_w, estimate_ts, _sym) = sub_items[si]
@@ -1768,4 +2156,5 @@ priv fn push_text_item(
         mcid: current_mcid(st),
         baseline_shift: 0.0,
     })
+    st.item_clips.push(st.shown_clip)
 }
