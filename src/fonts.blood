@@ -103,9 +103,9 @@ pub fn build_page_fonts(mut d: PdfDoc, page: pdf.PageInfo) -> Vec<FontInfo> {
     out
 }
 
-pub fn find_font(fonts: Vec<FontInfo>, name: str) -> Option<FontInfo> {
+pub fn find_font(fonts: Vec<FontInfo>, name: str) -> Option<view FontInfo> from { fonts } {
     for i in 0..fonts.len() {
-        if fonts[i].resource_name == name { return .Some(fonts[i].clone()) }
+        if fonts[i].resource_name == name { return fonts.get_view(i) }
     }
     .None
 }
