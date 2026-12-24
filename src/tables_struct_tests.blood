@@ -1,0 +1,999 @@
+namespace pdf_inspector
+
+// Tests for tables_struct.blood: structured cells, structure-tree table
+// detection, TSR APIs, letterspacing helpers, and fixture integration.
+
+fn ts_item(text: str, x: f32, y: f32, width: f32, height: f32, page: u32, mcid: Option<i64>) -> TextItem {
+    TextItem {
+        text: text.clone(), x, y, width, height, rotation: 0.0,
+        advance_known: true, font: "Test", font_tag: "", legacy_symbol_rewrite: false,
+        font_size: height, page, is_bold: false, is_italic: false, font_weight: .None,
+        bold_source: .None, fixed_pitch: .None, fill_color: .None, stroke_color: .None,
+        render_mode: .None, is_underline: false, is_strikeout: false, layout_strikeout: false,
+        item_type: .Text, mcid, baseline_shift: 0.0,
+    }
+}
+
+fn ts_item_rot(text: str, x: f32, y: f32, width: f32, height: f32, rotation: f32) -> TextItem {
+    let it = ts_item(text, x, y, width, height, 1, .None)
+    it.rotation = rotation
+    it.font_size = if rotation == 0.0 { height } else { width }
+    it
+}
+
+fn ts_strs(xs: [str]) -> Vec<str> { xs.to_vec() }
+fn ts_f32s(xs: [f32]) -> Vec<f32> { xs.to_vec() }
+fn ts_mcids(xs: [(i64, u32)]) -> Vec<(i64, u32)> { xs.to_vec() }
+
+fn ts_cell(row: u64, col: u64, rowspan: u64, colspan: u64, is_header: bool, text: str, bbox: [f32; 4]) -> StructuredCell {
+    StructuredCell { row, col, rowspan, colspan, is_header, text: text.clone(), page_pt_bbox: bbox }
+}
+
+fn ts_cell_simple(row: u64, col: u64, is_header: bool, text: str) -> StructuredCell {
+    ts_cell(row, col, 1, 1, is_header, text, [0.0, 0.0, 0.0, 0.0])
+}
+
+fn ts_stc(is_header: bool, mcids: Vec<(i64, u32)>) -> StructTableCell {
+    StructTableCell { is_header, mcids: mcids.clone() }
+}
+
+fn ts_row(cells: Vec<StructTableCell>) -> StructTableRow {
+    StructTableRow { cells: cells.clone() }
+}
+
+fn ts_table(rows: Vec<StructTableRow>) -> StructTable {
+    StructTable { rows: rows.clone() }
+}
+
+fn ts_synthetic_3x3_tokens() -> Vec<str> {
+    ts_strs([
+        "<html>", "<body>", "<table>", "<tbody>", "<tr>",
+        "<td", " colspan=\"4\"", ">", "</td>", "</tr>",
+        "<tr>", "<td></td>", "<td></td>", "<td></td>", "<td></td>", "</tr>",
+        "<tr>", "<td></td>", "<td></td>", "<td></td>", "<td></td>", "</tr>",
+        "</tbody>", "</table>", "</body>", "</html>",
+    ])
+}
+
+fn ts_synthetic_3x3_bboxes() -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = []
+    out.push(ts_f32s([3.0, 2.0, 395.0, 2.0, 396.0, 59.0, 3.0, 59.0]))
+    out.push(ts_f32s([26.0, 62.0, 140.0, 62.0, 141.0, 120.0, 26.0, 120.0]))
+    out.push(ts_f32s([149.0, 64.0, 248.0, 64.0, 248.0, 119.0, 149.0, 119.0]))
+    out.push(ts_f32s([257.0, 64.0, 350.0, 64.0, 350.0, 119.0, 257.0, 119.0]))
+    out.push(ts_f32s([359.0, 64.0, 395.0, 64.0, 395.0, 119.0, 359.0, 119.0]))
+    out.push(ts_f32s([26.0, 122.0, 140.0, 122.0, 140.0, 178.0, 26.0, 178.0]))
+    out.push(ts_f32s([149.0, 124.0, 248.0, 124.0, 248.0, 179.0, 149.0, 179.0]))
+    out.push(ts_f32s([257.0, 124.0, 350.0, 124.0, 350.0, 179.0, 257.0, 179.0]))
+    out.push(ts_f32s([359.0, 124.0, 395.0, 124.0, 395.0, 179.0, 359.0, 179.0]))
+    out
+}
+
+// ─── structured.rs tests ─────────────────────────────────────────────
+
+test "tables_struct: parse_structure_synthetic_3x3" {
+    let slots = parse_structure(ts_synthetic_3x3_tokens())
+    assert slots.len() == 9
+    assert slots[0].row == 0
+    assert slots[0].col == 0
+    assert slots[0].colspan == 4
+    assert slots[0].rowspan == 1
+    for i in 1..5 {
+        assert slots[i].row == 1
+        assert slots[i].col == i - 1
+        assert slots[i].colspan == 1
+        assert slots[i].rowspan == 1
+    }
+    for i in 5..9 {
+        assert slots[i].row == 2
+        assert slots[i].col == i - 5
+        assert slots[i].colspan == 1
+    }
+}
+
+test "tables_struct: polygon_to_aabb_8elt" {
+    let coords = ts_f32s([3.0, 2.0, 395.0, 2.0, 396.0, 59.0, 3.0, 59.0])
+    let aabb = polygon_to_aabb(coords) ?? [0.0f32, 0.0, 0.0, 0.0]
+    assert aabb[0] == 3.0
+    assert aabb[1] == 2.0
+    assert aabb[2] == 396.0
+    assert aabb[3] == 59.0
+}
+
+test "tables_struct: polygon_to_aabb_4elt" {
+    let aabb = polygon_to_aabb(ts_f32s([5.0, 10.0, 50.0, 60.0])) ?? [0.0f32, 0.0, 0.0, 0.0]
+    assert aabb[0] == 5.0
+    assert aabb[1] == 10.0
+    assert aabb[2] == 50.0
+    assert aabb[3] == 60.0
+}
+
+test "tables_struct: polygon_to_aabb_4elt_unordered" {
+    let aabb = polygon_to_aabb(ts_f32s([50.0, 60.0, 5.0, 10.0])) ?? [0.0f32, 0.0, 0.0, 0.0]
+    assert aabb[0] == 5.0
+    assert aabb[1] == 10.0
+    assert aabb[2] == 50.0
+    assert aabb[3] == 60.0
+}
+
+test "tables_struct: polygon_to_aabb_invalid_len" {
+    assert polygon_to_aabb(ts_f32s([1.0, 2.0, 3.0])) is .None
+    assert polygon_to_aabb(ts_f32s([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])) is .None
+    let empty: Vec<f32> = []
+    assert polygon_to_aabb(empty) is .None
+}
+
+test "tables_struct: synthetic_3x3_aabbs_inside_crop" {
+    let bboxes = ts_synthetic_3x3_bboxes()
+    assert bboxes.len() == 9
+    for i in 0..bboxes.len() {
+        let aabb = polygon_to_aabb(bboxes[i].clone()) ?? [0.0f32, 0.0, 0.0, 0.0]
+        assert aabb[0] < aabb[2]
+        assert aabb[1] < aabb[3]
+        assert aabb[0] >= 0.0 && aabb[2] <= 500.0
+        assert aabb[1] >= 0.0 && aabb[3] <= 200.0
+    }
+}
+
+test "tables_struct: normalize_cell_bands_splits_overlapping_slanet_rows" {
+    let cells: Vec<StructuredCell> = []
+    cells.push(ts_cell(0, 0, 1, 1, true, "", [10.0, 100.0, 90.0, 120.0]))
+    cells.push(ts_cell(0, 1, 1, 1, true, "", [90.0, 100.0, 170.0, 120.0]))
+    cells.push(ts_cell(1, 0, 1, 1, false, "", [10.0, 116.0, 90.0, 136.0]))
+    cells.push(ts_cell(1, 1, 1, 1, false, "", [90.0, 116.0, 170.0, 136.0]))
+    normalize_cell_bands(mut cells)
+    assert cells[0].page_pt_bbox[3] == cells[2].page_pt_bbox[1]
+    assert cells[1].page_pt_bbox[3] == cells[3].page_pt_bbox[1]
+    assert std.f32.abs(cells[0].page_pt_bbox[3] - 118.0) < 0.01
+}
+
+test "tables_struct: normalize_cell_bands_preserves_colspan_extent" {
+    let cells: Vec<StructuredCell> = []
+    cells.push(ts_cell(0, 0, 1, 2, true, "", [8.0, 80.0, 172.0, 98.0]))
+    cells.push(ts_cell(1, 0, 1, 1, false, "", [10.0, 96.0, 90.0, 114.0]))
+    cells.push(ts_cell(1, 1, 1, 1, false, "", [88.0, 96.0, 170.0, 114.0]))
+    normalize_cell_bands(mut cells)
+    assert cells[0].page_pt_bbox[0] <= cells[1].page_pt_bbox[0]
+    assert cells[0].page_pt_bbox[2] >= cells[2].page_pt_bbox[2]
+}
+
+test "tables_struct: parse_int_attr_basic" {
+    assert parse_int_attr(" colspan=\"4\"", "colspan") is .Some(4)
+    assert parse_int_attr(" rowspan=\"2\"", "rowspan") is .Some(2)
+    assert parse_int_attr("colspan='3'", "colspan") is .Some(3)
+    assert parse_int_attr(" colspan=\"4\"", "rowspan") is .None
+    assert parse_int_attr(" class=\"foo\"", "colspan") is .None
+}
+
+test "tables_struct: parse_structure_rowspan_pushes_next_row_right" {
+    let tokens = ts_strs([
+        "<table>", "<tbody>", "<tr>", "<td", " rowspan=\"2\"", ">", "</td>",
+        "<td></td>", "</tr>", "<tr>", "<td></td>", "</tr>", "</tbody>", "</table>",
+    ])
+    let slots = parse_structure(tokens)
+    assert slots.len() == 3
+    assert slots[0].row == 0 && slots[0].col == 0
+    assert slots[0].rowspan == 2
+    assert slots[1].row == 0 && slots[1].col == 1
+    assert slots[2].row == 1 && slots[2].col == 1
+}
+
+test "tables_struct: parse_structure_thead_marks_headers" {
+    let tokens = ts_strs([
+        "<table>", "<thead>", "<tr>", "<th></th>", "<th></th>", "</tr>", "</thead>",
+        "<tbody>", "<tr>", "<td></td>", "<td></td>", "</tr>", "</tbody>", "</table>",
+    ])
+    let slots = parse_structure(tokens)
+    assert slots.len() == 4
+    assert slots[0].is_header && slots[1].is_header
+    assert !slots[2].is_header && !slots[3].is_header
+}
+
+test "tables_struct: parse_structure_th_outside_thead_still_header" {
+    let tokens = ts_strs([
+        "<table>", "<tbody>", "<tr>", "<th></th>", "<td></td>", "</tr>", "</tbody>", "</table>",
+    ])
+    let slots = parse_structure(tokens)
+    assert slots.len() == 2
+    assert slots[0].is_header
+    assert !slots[1].is_header
+}
+
+test "tables_struct: parse_structure_th_with_attrs" {
+    let tokens = ts_strs([
+        "<table>", "<thead>", "<tr>", "<th", " colspan=\"2\"", ">", "</th>", "</tr>", "</thead>", "</table>",
+    ])
+    let slots = parse_structure(tokens)
+    assert slots.len() == 1
+    assert slots[0].colspan == 2
+    assert slots[0].is_header
+}
+
+test "tables_struct: cells_to_markdown_synthetic_3x3" {
+    let cells: Vec<StructuredCell> = []
+    cells.push(ts_cell(0, 0, 1, 4, false, "Title", [0.0, 0.0, 0.0, 0.0]))
+    cells.push(ts_cell_simple(1, 0, false, "a"))
+    cells.push(ts_cell_simple(1, 1, false, "b"))
+    cells.push(ts_cell_simple(1, 2, false, "c"))
+    cells.push(ts_cell_simple(1, 3, false, "d"))
+    let md = cells_to_markdown(cells)
+    assert md.starts_with("|Title||||\n")
+    assert md.contains("|---|---|---|---|\n")
+    assert md.contains("|a|b|c|d|\n")
+}
+
+test "tables_struct: cells_to_markdown_escapes_pipes" {
+    let cells: Vec<StructuredCell> = []
+    cells.push(ts_cell_simple(0, 0, false, "a|b"))
+    cells.push(ts_cell_simple(0, 1, false, "x"))
+    let md = cells_to_markdown(cells)
+    assert md.contains("|a\\|b|x|")
+}
+
+test "tables_struct: cells_to_markdown_collapses_whitespace_and_newlines" {
+    let cells: Vec<StructuredCell> = []
+    cells.push(ts_cell_simple(0, 0, false, "foo  \n  bar\tbaz"))
+    let md = cells_to_markdown(cells)
+    assert md.contains("|foo bar baz|")
+}
+
+test "tables_struct: cells_to_markdown_separator_after_last_header_row" {
+    let cells: Vec<StructuredCell> = []
+    cells.push(ts_cell_simple(0, 0, true, "H0a"))
+    cells.push(ts_cell_simple(0, 1, true, "H0b"))
+    cells.push(ts_cell_simple(1, 0, true, "H1a"))
+    cells.push(ts_cell_simple(1, 1, true, "H1b"))
+    cells.push(ts_cell_simple(2, 0, false, "d0a"))
+    cells.push(ts_cell_simple(2, 1, false, "d0b"))
+    cells.push(ts_cell_simple(3, 0, false, "d1a"))
+    cells.push(ts_cell_simple(3, 1, false, "d1b"))
+    let md = cells_to_markdown(cells)
+    assert md == "|H0a|H0b|\n|H1a|H1b|\n|---|---|\n|d0a|d0b|\n|d1a|d1b|\n"
+}
+
+test "tables_struct: cells_to_markdown_separator_when_row_0_not_header" {
+    let cells: Vec<StructuredCell> = []
+    cells.push(ts_cell_simple(0, 0, false, "x0a"))
+    cells.push(ts_cell_simple(0, 1, false, "x0b"))
+    cells.push(ts_cell_simple(1, 0, true, "Hdr1"))
+    cells.push(ts_cell_simple(1, 1, true, "Hdr2"))
+    cells.push(ts_cell_simple(2, 0, false, "data1"))
+    cells.push(ts_cell_simple(2, 1, false, "data2"))
+    let md = cells_to_markdown(cells)
+    assert !md.starts_with("|x0a|x0b|\n|---|")
+    assert md.contains("|Hdr1|Hdr2|\n|---|---|\n|data1|data2|")
+}
+
+test "tables_struct: cells_to_markdown_no_headers_falls_back_to_row_0" {
+    let cells: Vec<StructuredCell> = []
+    cells.push(ts_cell_simple(0, 0, false, "a"))
+    cells.push(ts_cell_simple(0, 1, false, "b"))
+    cells.push(ts_cell_simple(1, 0, false, "c"))
+    cells.push(ts_cell_simple(1, 1, false, "d"))
+    let md = cells_to_markdown(cells)
+    assert md == "|a|b|\n|---|---|\n|c|d|\n"
+}
+
+// ─── detect_struct.rs tests ──────────────────────────────────────────
+
+test "tables_struct: basic_struct_table" {
+    let items: Vec<TextItem> = []
+    items.push(ts_item("Name", 50.0, 700.0, 20.0, 10.0, 1, .Some(10)))
+    items.push(ts_item("Age", 200.0, 700.0, 15.0, 10.0, 1, .Some(11)))
+    items.push(ts_item("Alice", 50.0, 680.0, 25.0, 10.0, 1, .Some(20)))
+    items.push(ts_item("30", 200.0, 680.0, 10.0, 10.0, 1, .Some(21)))
+    items.push(ts_item("Bob", 50.0, 660.0, 15.0, 10.0, 1, .Some(30)))
+    items.push(ts_item("25", 200.0, 660.0, 10.0, 10.0, 1, .Some(31)))
+    let struct_tables: Vec<StructTable> = []
+    let r0: Vec<StructTableCell> = []
+    r0.push(ts_stc(true, ts_mcids([(10, 1)])))
+    r0.push(ts_stc(true, ts_mcids([(11, 1)])))
+    let r1: Vec<StructTableCell> = []
+    r1.push(ts_stc(false, ts_mcids([(20, 1)])))
+    r1.push(ts_stc(false, ts_mcids([(21, 1)])))
+    let r2: Vec<StructTableCell> = []
+    r2.push(ts_stc(false, ts_mcids([(30, 1)])))
+    r2.push(ts_stc(false, ts_mcids([(31, 1)])))
+    let rows: Vec<StructTableRow> = []
+    rows.push(ts_row(r0))
+    rows.push(ts_row(r1))
+    rows.push(ts_row(r2))
+    struct_tables.push(ts_table(rows))
+    let tables = detect_tables_from_struct_tree(items, struct_tables, 1)
+    assert tables.len() == 1
+    let table = tables[0]
+    assert table.cells.len() == 3
+    assert table.cells[0][0] == "Name" && table.cells[0][1] == "Age"
+    assert table.cells[1][0] == "Alice" && table.cells[1][1] == "30"
+    assert table.cells[2][0] == "Bob" && table.cells[2][1] == "25"
+    assert table.item_indices.len() == 6
+}
+
+test "tables_struct: rejects_low_mcid_coverage" {
+    let items: Vec<TextItem> = []
+    items.push(ts_item("Orphan", 50.0, 700.0, 30.0, 10.0, 1, .Some(999)))
+    items.push(ts_item("Text", 200.0, 700.0, 20.0, 10.0, 1, .None))
+    let struct_tables: Vec<StructTable> = []
+    let r0: Vec<StructTableCell> = []
+    r0.push(ts_stc(false, ts_mcids([(10, 1)])))
+    r0.push(ts_stc(false, ts_mcids([(11, 1)])))
+    let r1: Vec<StructTableCell> = []
+    r1.push(ts_stc(false, ts_mcids([(20, 1)])))
+    r1.push(ts_stc(false, ts_mcids([(21, 1)])))
+    let rows: Vec<StructTableRow> = []
+    rows.push(ts_row(r0))
+    rows.push(ts_row(r1))
+    struct_tables.push(ts_table(rows))
+    let tables = detect_tables_from_struct_tree(items, struct_tables, 1)
+    assert tables.len() == 0
+}
+
+test "tables_struct: filters_by_page" {
+    let items: Vec<TextItem> = []
+    items.push(ts_item("A", 50.0, 700.0, 5.0, 10.0, 2, .Some(10)))
+    items.push(ts_item("B", 200.0, 700.0, 5.0, 10.0, 2, .Some(11)))
+    items.push(ts_item("C", 50.0, 680.0, 5.0, 10.0, 2, .Some(20)))
+    items.push(ts_item("D", 200.0, 680.0, 5.0, 10.0, 2, .Some(21)))
+    let struct_tables: Vec<StructTable> = []
+    let r0: Vec<StructTableCell> = []
+    r0.push(ts_stc(false, ts_mcids([(10, 2)])))
+    r0.push(ts_stc(false, ts_mcids([(11, 2)])))
+    let r1: Vec<StructTableCell> = []
+    r1.push(ts_stc(false, ts_mcids([(20, 2)])))
+    r1.push(ts_stc(false, ts_mcids([(21, 2)])))
+    let rows: Vec<StructTableRow> = []
+    rows.push(ts_row(r0))
+    rows.push(ts_row(r1))
+    struct_tables.push(ts_table(rows))
+    assert detect_tables_from_struct_tree(items, struct_tables.clone(), 1).len() == 0
+    assert detect_tables_from_struct_tree(items, struct_tables, 2).len() == 1
+}
+
+test "tables_struct: realigns_ragged_rows_and_recovers_untagged_header" {
+    let items: Vec<TextItem> = []
+    items.push(ts_item("Category", 50.0, 120.0, 40.0, 10.0, 1, .None))
+    items.push(ts_item("Potentially", 150.0, 120.0, 55.0, 10.0, 1, .None))
+    items.push(ts_item("Summary", 250.0, 120.0, 35.0, 10.0, 1, .None))
+    items.push(ts_item("Most commonly", 350.0, 120.0, 65.0, 10.0, 1, .None))
+    items.push(ts_item("concerning aspect", 150.0, 110.0, 80.0, 10.0, 1, .None))
+    items.push(ts_item("suggested", 350.0, 110.0, 45.0, 10.0, 1, .None))
+    items.push(ts_item("of circumstances", 150.0, 100.0, 75.0, 10.0, 1, .None))
+    items.push(ts_item("intervention", 350.0, 100.0, 50.0, 10.0, 1, .None))
+    items.push(ts_item("Existence of red-teaming", 150.0, 80.0, 120.0, 10.0, 1, .Some(10)))
+    items.push(ts_item("Important for safety", 250.0, 80.0, 100.0, 10.0, 1, .Some(11)))
+    items.push(ts_item("Ensure welfare interviews", 350.0, 80.0, 120.0, 10.0, 1, .Some(12)))
+    items.push(ts_item("Identity & self-knowledge", 50.0, 60.0, 120.0, 10.0, 1, .Some(20)))
+    items.push(ts_item("Lack of knowledge", 150.0, 60.0, 90.0, 10.0, 1, .Some(21)))
+    items.push(ts_item("Overall negative", 250.0, 60.0, 80.0, 10.0, 1, .Some(22)))
+    items.push(ts_item("Describe training process", 350.0, 60.0, 120.0, 10.0, 1, .Some(23)))
+    items.push(ts_item("Uncertainty around other copies", 150.0, 40.0, 140.0, 10.0, 1, .Some(30)))
+    items.push(ts_item("High uncertainty", 250.0, 40.0, 80.0, 10.0, 1, .Some(31)))
+    items.push(ts_item("No intervention suggested", 350.0, 40.0, 120.0, 10.0, 1, .Some(32)))
+    let struct_tables: Vec<StructTable> = []
+    let r0: Vec<StructTableCell> = []
+    r0.push(ts_stc(false, ts_mcids([(10, 1)])))
+    r0.push(ts_stc(false, ts_mcids([(11, 1)])))
+    r0.push(ts_stc(false, ts_mcids([(12, 1)])))
+    let r1: Vec<StructTableCell> = []
+    r1.push(ts_stc(false, ts_mcids([(20, 1)])))
+    r1.push(ts_stc(false, ts_mcids([(21, 1)])))
+    r1.push(ts_stc(false, ts_mcids([(22, 1)])))
+    r1.push(ts_stc(false, ts_mcids([(23, 1)])))
+    let r2: Vec<StructTableCell> = []
+    r2.push(ts_stc(false, ts_mcids([(30, 1)])))
+    r2.push(ts_stc(false, ts_mcids([(31, 1)])))
+    r2.push(ts_stc(false, ts_mcids([(32, 1)])))
+    let rows: Vec<StructTableRow> = []
+    rows.push(ts_row(r0))
+    rows.push(ts_row(r1))
+    rows.push(ts_row(r2))
+    struct_tables.push(ts_table(rows))
+    let tables = detect_tables_from_struct_tree(items, struct_tables, 1)
+    assert tables.len() == 1
+    let table = tables[0]
+    assert table.cells.len() == 4
+    assert table.cells[0][0] == "Category"
+    assert table.cells[0][1] == "Potentially concerning aspect of circumstances"
+    assert table.cells[0][2] == "Summary"
+    assert table.cells[0][3] == "Most commonly suggested intervention"
+    assert table.cells[1][0] == ""
+    assert table.cells[1][1] == "Existence of red-teaming"
+    assert table.cells[2][0] == "Identity & self-knowledge"
+    assert table.cells[3][0] == ""
+    assert table.columns.len() == 4
+    assert table.columns[0] < table.columns[1] && table.columns[1] < table.columns[2] && table.columns[2] < table.columns[3]
+    assert table.item_indices.len() == items.len()
+}
+
+test "tables_struct: does_not_absorb_caption_above_ragged_struct_table" {
+    let items: Vec<TextItem> = []
+    items.push(ts_item("Table 5-7: Summary of responses", 50.0, 120.0, 150.0, 10.0, 1, .None))
+    items.push(ts_item("Aspect one", 150.0, 80.0, 60.0, 10.0, 1, .Some(10)))
+    items.push(ts_item("Summary one", 250.0, 80.0, 60.0, 10.0, 1, .Some(11)))
+    items.push(ts_item("Category", 50.0, 60.0, 40.0, 10.0, 1, .Some(20)))
+    items.push(ts_item("Aspect two", 150.0, 60.0, 60.0, 10.0, 1, .Some(21)))
+    items.push(ts_item("Summary two", 250.0, 60.0, 60.0, 10.0, 1, .Some(22)))
+    items.push(ts_item("Aspect three", 150.0, 40.0, 60.0, 10.0, 1, .Some(30)))
+    items.push(ts_item("Summary three", 250.0, 40.0, 60.0, 10.0, 1, .Some(31)))
+    let struct_tables: Vec<StructTable> = []
+    let r0: Vec<StructTableCell> = []
+    r0.push(ts_stc(false, ts_mcids([(10, 1)])))
+    r0.push(ts_stc(false, ts_mcids([(11, 1)])))
+    let r1: Vec<StructTableCell> = []
+    r1.push(ts_stc(false, ts_mcids([(20, 1)])))
+    r1.push(ts_stc(false, ts_mcids([(21, 1)])))
+    r1.push(ts_stc(false, ts_mcids([(22, 1)])))
+    let r2: Vec<StructTableCell> = []
+    r2.push(ts_stc(false, ts_mcids([(30, 1)])))
+    r2.push(ts_stc(false, ts_mcids([(31, 1)])))
+    let rows: Vec<StructTableRow> = []
+    rows.push(ts_row(r0))
+    rows.push(ts_row(r1))
+    rows.push(ts_row(r2))
+    struct_tables.push(ts_table(rows))
+    let tables = detect_tables_from_struct_tree(items, struct_tables, 1)
+    assert tables.len() == 1
+    let table = tables[0]
+    assert table.cells.len() == 3
+    for r in 0..table.cells.len() {
+        for c in 0..table.cells[r].len() {
+            assert !table.cells[r][c].contains("Table 5-7")
+        }
+    }
+    for i in 0..table.item_indices.len() { assert table.item_indices[i] != 0 }
+}
+
+test "tables_struct: keeps_existing_tagged_header_without_absorbing_intro_or_caption" {
+    let items: Vec<TextItem> = []
+    items.push(ts_item("Eighteen people left other comments regarding the Project.", 50.0, 130.0, 300.0, 10.0, 1, .None))
+    items.push(ts_item("Table 5-1:", 220.0, 130.0, 50.0, 10.0, 1, .None))
+    items.push(ts_item("Other Comments", 350.0, 130.0, 80.0, 10.0, 1, .None))
+    items.push(ts_item("Theme", 50.0, 110.0, 40.0, 10.0, 1, .Some(10)))
+    items.push(ts_item("Specific Concern/Inquiry", 200.0, 110.0, 130.0, 10.0, 1, .Some(11)))
+    items.push(ts_item("Response", 420.0, 110.0, 50.0, 10.0, 1, .Some(12)))
+    items.push(ts_item("Traffic", 50.0, 90.0, 40.0, 10.0, 1, .Some(20)))
+    items.push(ts_item("Road conditions", 200.0, 90.0, 80.0, 10.0, 1, .Some(21)))
+    items.push(ts_item("Maintenance response", 420.0, 90.0, 120.0, 10.0, 1, .Some(22)))
+    items.push(ts_item("Noise", 50.0, 70.0, 30.0, 10.0, 1, .Some(30)))
+    items.push(ts_item("Dust concerns", 200.0, 70.0, 80.0, 10.0, 1, .Some(31)))
+    items.push(ts_item("Mitigation response", 420.0, 70.0, 120.0, 10.0, 1, .Some(32)))
+    items.push(ts_item("Resource Use", 50.0, 50.0, 70.0, 10.0, 1, .Some(40)))
+    items.push(ts_item("Snowmobile trails", 200.0, 50.0, 100.0, 10.0, 1, .Some(41)))
+    items.push(ts_item("Access response", 420.0, 50.0, 100.0, 10.0, 1, .Some(42)))
+    let struct_tables: Vec<StructTable> = []
+    let r0: Vec<StructTableCell> = []
+    r0.push(ts_stc(true, ts_mcids([(10, 1)])))
+    r0.push(ts_stc(true, ts_mcids([(11, 1)])))
+    r0.push(ts_stc(true, ts_mcids([(12, 1)])))
+    let r1: Vec<StructTableCell> = []
+    r1.push(ts_stc(false, ts_mcids([(20, 1)])))
+    r1.push(ts_stc(false, ts_mcids([(21, 1)])))
+    r1.push(ts_stc(false, ts_mcids([(22, 1)])))
+    let r2: Vec<StructTableCell> = []
+    r2.push(ts_stc(false, ts_mcids([(30, 1)])))
+    r2.push(ts_stc(false, ts_mcids([(31, 1)])))
+    r2.push(ts_stc(false, ts_mcids([(32, 1)])))
+    let r3: Vec<StructTableCell> = []
+    r3.push(ts_stc(false, ts_mcids([(40, 1)])))
+    r3.push(ts_stc(false, ts_mcids([(41, 1)])))
+    r3.push(ts_stc(false, ts_mcids([(42, 1)])))
+    let rows: Vec<StructTableRow> = []
+    rows.push(ts_row(r0))
+    rows.push(ts_row(r1))
+    rows.push(ts_row(r2))
+    rows.push(ts_row(r3))
+    struct_tables.push(ts_table(rows))
+    let tables = detect_tables_from_struct_tree(items, struct_tables, 1)
+    assert tables.len() == 1
+    let table = tables[0]
+    assert table.cells.len() == 4
+    assert table.cells[0][0] == "Theme"
+    assert table.cells[0][1] == "Specific Concern/Inquiry"
+    assert table.cells[0][2] == "Response"
+    for i in 0..table.item_indices.len() {
+        assert table.item_indices[i] != 0 && table.item_indices[i] != 1 && table.item_indices[i] != 2
+    }
+}
+
+test "tables_struct: does_not_recover_header_for_narrow_two_column_table" {
+    let items: Vec<TextItem> = []
+    items.push(ts_item("Alpha", 50.0, 120.0, 25.0, 10.0, 1, .None))
+    items.push(ts_item("Beta", 200.0, 120.0, 20.0, 10.0, 1, .None))
+    items.push(ts_item("First value", 200.0, 80.0, 55.0, 10.0, 1, .Some(10)))
+    items.push(ts_item("Only labeled row", 50.0, 60.0, 80.0, 10.0, 1, .Some(20)))
+    items.push(ts_item("Second value", 200.0, 60.0, 65.0, 10.0, 1, .Some(21)))
+    items.push(ts_item("Third value", 200.0, 40.0, 55.0, 10.0, 1, .Some(30)))
+    let struct_tables: Vec<StructTable> = []
+    let r0: Vec<StructTableCell> = []
+    r0.push(ts_stc(false, ts_mcids([(10, 1)])))
+    let r1: Vec<StructTableCell> = []
+    r1.push(ts_stc(false, ts_mcids([(20, 1)])))
+    r1.push(ts_stc(false, ts_mcids([(21, 1)])))
+    let r2: Vec<StructTableCell> = []
+    r2.push(ts_stc(false, ts_mcids([(30, 1)])))
+    let rows: Vec<StructTableRow> = []
+    rows.push(ts_row(r0))
+    rows.push(ts_row(r1))
+    rows.push(ts_row(r2))
+    struct_tables.push(ts_table(rows))
+    let tables = detect_tables_from_struct_tree(items, struct_tables, 1)
+    assert tables.len() == 1
+    let table = tables[0]
+    assert table.cells.len() == 3
+    assert table.cells[0][0] == "First value" && table.cells[0][1] == ""
+    assert table.cells[1][0] == "Only labeled row" && table.cells[1][1] == "Second value"
+    assert table.cells[2][0] == "Third value" && table.cells[2][1] == ""
+    for i in 0..table.item_indices.len() {
+        assert table.item_indices[i] != 0 && table.item_indices[i] != 1
+    }
+}
+
+test "tables_struct: ragged_rows_without_recovered_header_keep_legacy_alignment" {
+    let items: Vec<TextItem> = []
+    items.push(ts_item("Date", 150.0, 120.0, 20.0, 10.0, 1, .Some(10)))
+    items.push(ts_item("Title", 250.0, 120.0, 20.0, 10.0, 1, .Some(11)))
+    items.push(ts_item("PE", 350.0, 120.0, 10.0, 10.0, 1, .Some(12)))
+    items.push(ts_item("Bidder", 450.0, 120.0, 30.0, 10.0, 1, .Some(13)))
+    items.push(ts_item("Amount", 550.0, 120.0, 30.0, 10.0, 1, .Some(14)))
+    items.push(ts_item("1", 50.0, 100.0, 5.0, 10.0, 1, .Some(20)))
+    items.push(ts_item("8/1", 150.0, 100.0, 15.0, 10.0, 1, .Some(21)))
+    items.push(ts_item("Procurement", 250.0, 100.0, 55.0, 10.0, 1, .Some(22)))
+    items.push(ts_item("PUC", 350.0, 100.0, 20.0, 10.0, 1, .Some(23)))
+    items.push(ts_item("Vendor", 450.0, 100.0, 30.0, 10.0, 1, .Some(24)))
+    items.push(ts_item("SR1", 550.0, 100.0, 15.0, 10.0, 1, .Some(25)))
+    let struct_tables: Vec<StructTable> = []
+    let r0: Vec<StructTableCell> = []
+    r0.push(ts_stc(true, ts_mcids([(10, 1)])))
+    r0.push(ts_stc(true, ts_mcids([(11, 1)])))
+    r0.push(ts_stc(true, ts_mcids([(12, 1)])))
+    r0.push(ts_stc(true, ts_mcids([(13, 1)])))
+    r0.push(ts_stc(true, ts_mcids([(14, 1)])))
+    let r1: Vec<StructTableCell> = []
+    r1.push(ts_stc(false, ts_mcids([(20, 1)])))
+    r1.push(ts_stc(false, ts_mcids([(21, 1)])))
+    r1.push(ts_stc(false, ts_mcids([(22, 1)])))
+    r1.push(ts_stc(false, ts_mcids([(23, 1)])))
+    r1.push(ts_stc(false, ts_mcids([(24, 1)])))
+    r1.push(ts_stc(false, ts_mcids([(25, 1)])))
+    let rows: Vec<StructTableRow> = []
+    rows.push(ts_row(r0))
+    rows.push(ts_row(r1))
+    struct_tables.push(ts_table(rows))
+    let tables = detect_tables_from_struct_tree(items, struct_tables, 1)
+    assert tables.len() == 1
+    let table = tables[0]
+    assert table.cells[0][0] == "Date"
+    assert table.cells[0][4] == "Amount"
+    assert table.cells[0][5] == ""
+}
+
+// ─── TSR helper tests (lib.rs) ───────────────────────────────────────
+
+test "tables_struct: tsr_text_fill_does_not_pull_neighboring_overlapping_rows" {
+    let items: Vec<TextItem> = []
+    items.push(ts_item("Branch Name", 12.0, 88.0, 55.0, 8.0, 1, .None))
+    items.push(ts_item("Deposits", 112.0, 88.0, 36.0, 8.0, 1, .None))
+    items.push(ts_item("Oak Street", 12.0, 72.0, 48.0, 8.0, 1, .None))
+    items.push(ts_item("100", 112.0, 72.0, 18.0, 8.0, 1, .None))
+    items.push(ts_item("Boardwalk", 12.0, 55.2, 46.0, 8.0, 1, .None))
+    items.push(ts_item("200", 112.0, 55.2, 18.0, 8.0, 1, .None))
+    let cells: Vec<StructuredCell> = []
+    cells.push(ts_cell(0, 0, 1, 1, true, "", [10.0, 100.0, 100.0, 125.0]))
+    cells.push(ts_cell(0, 1, 1, 1, true, "", [100.0, 100.0, 170.0, 125.0]))
+    cells.push(ts_cell(1, 0, 1, 1, false, "", [10.0, 116.0, 100.0, 141.0]))
+    cells.push(ts_cell(1, 1, 1, 1, false, "", [100.0, 116.0, 170.0, 141.0]))
+    cells.push(ts_cell(2, 0, 1, 1, false, "", [10.0, 132.8, 100.0, 157.8]))
+    cells.push(ts_cell(2, 1, 1, 1, false, "", [100.0, 132.8, 170.0, 157.8]))
+    normalize_cell_bands(mut cells)
+    for i in 0..cells.len() {
+        let x1 = cells[i].page_pt_bbox[0]
+        let y1 = cells[i].page_pt_bbox[1]
+        let x2 = cells[i].page_pt_bbox[2]
+        let y2 = cells[i].page_pt_bbox[3]
+        cells[i].text = collect_text_in_tsr_cell(items, x1, y1, x2, y2, 200.0, .Standard, 0.10)
+    }
+    assert cells[0].text == "Branch Name"
+    assert cells[2].text == "Oak Street"
+    assert cells[4].text == "Boardwalk"
+    assert !cells[0].text.contains("Oak Street")
+    assert !cells[2].text.contains("Branch Name")
+    assert !cells[2].text.contains("Boardwalk")
+}
+
+test "tables_struct: multi_row_expansion_splits_overstuffed_tsr_row" {
+    let items: Vec<TextItem> = []
+    items.push(ts_item("Branch Name", 20.0, 166.0, 55.0, 8.0, 1, .None))
+    items.push(ts_item("Deposits", 120.0, 166.0, 36.0, 8.0, 1, .None))
+    items.push(ts_item("Oak Street", 20.0, 136.0, 48.0, 8.0, 1, .None))
+    items.push(ts_item("100", 120.0, 136.0, 18.0, 8.0, 1, .None))
+    items.push(ts_item("Boardwalk", 20.0, 116.0, 46.0, 8.0, 1, .None))
+    items.push(ts_item("200", 120.0, 116.0, 18.0, 8.0, 1, .None))
+    let cells: Vec<StructuredCell> = []
+    cells.push(ts_cell(0, 0, 1, 1, true, "Branch Name", [10.0, 20.0, 100.0, 40.0]))
+    cells.push(ts_cell(0, 1, 1, 1, true, "Deposits", [110.0, 20.0, 190.0, 40.0]))
+    cells.push(ts_cell(1, 0, 1, 1, false, "Oak Street Boardwalk", [10.0, 40.0, 100.0, 100.0]))
+    cells.push(ts_cell(1, 1, 1, 1, false, "100 200", [110.0, 40.0, 190.0, 100.0]))
+    let expanded = try_expand_multi_row_cells(cells, items, 200.0, .Standard, 0.10) ?? []
+    assert expanded.len() > 0
+    let md = cells_to_markdown(expanded)
+    let max_row: u64 = 0
+    for i in 0..expanded.len() { if expanded[i].row > max_row { max_row = expanded[i].row } }
+    assert max_row + 1 == 3
+    assert md.contains("|Oak Street|100|")
+    assert md.contains("|Boardwalk|200|")
+    assert !md.contains("Oak Street Boardwalk")
+}
+
+test "tables_struct: tsr_assignment_caps_uses_median_geometry" {
+    let cells: Vec<StructuredCell> = []
+    cells.push(ts_cell(0, 0, 1, 1, false, "", [0.0, 0.0, 100.0, 20.0]))
+    cells.push(ts_cell(0, 1, 1, 1, false, "", [100.0, 0.0, 200.0, 20.0]))
+    cells.push(ts_cell(1, 0, 1, 1, false, "", [0.0, 20.0, 100.0, 40.0]))
+    let (cap_x, cap_y) = tsr_assignment_caps(cells)
+    assert cap_x == 100.0
+    assert cap_y == 20.0
+}
+
+test "tables_struct: tsr_assignment_caps_floor_protects_degenerate_input" {
+    let cells: Vec<StructuredCell> = []
+    cells.push(ts_cell(0, 0, 1, 1, false, "", [0.0, 0.0, 1.0, 1.0]))
+    let (cap_x, cap_y) = tsr_assignment_caps(cells)
+    assert cap_x == 5.0
+    assert cap_y == 5.0
+}
+
+test "tables_struct: stage2_recovers_left_aligned_header_text_outside_data_band" {
+    let items: Vec<TextItem> = []
+    items.push(ts_item("Address", 175.0, 104.0, 50.0, 8.0, 1, .None))
+    items.push(ts_item("205 W Oak St", 420.0, 84.0, 100.0, 8.0, 1, .None))
+    items.push(ts_item("155 E Boardwalk Dr", 420.0, 64.0, 100.0, 8.0, 1, .None))
+    let cells: Vec<StructuredCell> = []
+    cells.push(ts_cell(0, 0, 1, 1, true, "", [410.0, 88.0, 700.0, 100.0]))
+    cells.push(ts_cell(1, 0, 1, 1, false, "", [410.0, 108.0, 700.0, 116.0]))
+    cells.push(ts_cell(2, 0, 1, 1, false, "", [410.0, 128.0, 700.0, 136.0]))
+    let page_h: f32 = 200.0
+    let claimed: Set<u64> = Set.new()
+    for ci in 0..cells.len() {
+        let bounds = region_bounds(
+            cells[ci].page_pt_bbox[0], cells[ci].page_pt_bbox[1],
+            cells[ci].page_pt_bbox[2], cells[ci].page_pt_bbox[3],
+            page_h, .Standard,
+        )
+        let matched: Vec<TextItem> = []
+        for i in 0..items.len() {
+            if tsr_region_contains_item(items[i], bounds) {
+                claimed.insert(i)
+                matched.push(items[i].clone())
+            }
+        }
+        let text = collect_text_from_matched_items(matched, 0.10)
+        cells[ci].text = replace_newlines_with_space(text)
+    }
+    assert cells[0].text == ""
+    assert cells[1].text.contains("Oak")
+    assert cells[2].text.contains("Boardwalk")
+    tsr_assign_orphan_items(items, mut cells, claimed, page_h, .Standard)
+    assert cells[0].text == "Address"
+    assert !cells[1].text.contains("Address")
+    assert !cells[2].text.contains("Address")
+}
+
+test "tables_struct: stage2_recovers_y_shifted_col0_in_consecutive_rows" {
+    let items: Vec<TextItem> = []
+    items.push(ts_item("Bellevue", 30.0, 235.0, 45.0, 8.0, 1, .None))
+    items.push(ts_item("Glenwood", 30.0, 215.0, 45.0, 8.0, 1, .None))
+    items.push(ts_item("Metro Crossing", 30.0, 195.0, 70.0, 8.0, 1, .None))
+    let cells: Vec<StructuredCell> = []
+    cells.push(ts_cell(0, 0, 1, 1, false, "", [10.0, 546.0, 200.0, 560.0]))
+    cells.push(ts_cell(1, 0, 1, 1, false, "", [10.0, 566.0, 200.0, 580.0]))
+    cells.push(ts_cell(2, 0, 1, 1, false, "", [10.0, 586.0, 200.0, 600.0]))
+    let page_h: f32 = 800.0
+    let claimed: Set<u64> = Set.new()
+    for ci in 0..cells.len() {
+        let bounds = region_bounds(
+            cells[ci].page_pt_bbox[0], cells[ci].page_pt_bbox[1],
+            cells[ci].page_pt_bbox[2], cells[ci].page_pt_bbox[3],
+            page_h, .Standard,
+        )
+        let matched: Vec<TextItem> = []
+        for i in 0..items.len() {
+            if tsr_region_contains_item(items[i], bounds) {
+                claimed.insert(i)
+                matched.push(items[i].clone())
+            }
+        }
+        let text = collect_text_from_matched_items(matched, 0.10)
+        cells[ci].text = replace_newlines_with_space(text)
+    }
+    for ci in 0..cells.len() { assert cells[ci].text == "" }
+    tsr_assign_orphan_items(items, mut cells, claimed, page_h, .Standard)
+    assert cells[0].text == "Bellevue"
+    assert cells[1].text == "Glenwood"
+    assert cells[2].text == "Metro Crossing"
+}
+
+test "tables_struct: stage2_rejects_cross_line_stacking_into_same_cell" {
+    let cells: Vec<StructuredCell> = []
+    cells.push(ts_cell(0, 0, 1, 1, false, "", [10.0, 100.0, 100.0, 110.0]))
+    cells.push(ts_cell(1, 0, 1, 1, false, "", [10.0, 112.0, 100.0, 122.0]))
+    let items: Vec<TextItem> = []
+    items.push(ts_item("Shawnee", 30.0, 94.0, 50.0, 8.0, 1, .None))
+    items.push(ts_item("BlueValley", 30.0, 80.0, 60.0, 8.0, 1, .None))
+    let claimed: Set<u64> = Set.new()
+    tsr_assign_orphan_items(items, mut cells, claimed, 200.0, .Standard)
+    assert cells[0].text == "Shawnee"
+    assert cells[1].text == "BlueValley"
+    assert !cells[0].text.contains("BlueValley")
+    assert !cells[1].text.contains("Shawnee")
+}
+
+test "tables_struct: stage2_allows_same_line_orphans_to_stack_into_one_cell" {
+    let cells: Vec<StructuredCell> = []
+    cells.push(ts_cell(0, 0, 1, 1, false, "", [10.0, 100.0, 200.0, 110.0]))
+    let items: Vec<TextItem> = []
+    items.push(ts_item("Blue", 30.0, 94.0, 25.0, 8.0, 1, .None))
+    items.push(ts_item("Valley", 60.0, 94.0, 35.0, 8.0, 1, .None))
+    items.push(ts_item("Parkway", 100.0, 94.0, 45.0, 8.0, 1, .None))
+    let claimed: Set<u64> = Set.new()
+    tsr_assign_orphan_items(items, mut cells, claimed, 200.0, .Standard)
+    assert cells[0].text == "Blue Valley Parkway"
+}
+
+test "tables_struct: stage2_does_not_overwrite_filled_cells_or_admit_far_orphans" {
+    let items: Vec<TextItem> = []
+    items.push(ts_item("Real", 50.0, 100.0, 30.0, 8.0, 1, .None))
+    items.push(ts_item("FigureTitle", 50.0, 20.0, 60.0, 8.0, 1, .None))
+    let cells: Vec<StructuredCell> = []
+    cells.push(ts_cell(0, 0, 1, 1, false, "", [40.0, 96.0, 100.0, 108.0]))
+    cells.push(ts_cell(1, 0, 1, 1, false, "Pre-filled", [40.0, 116.0, 100.0, 128.0]))
+    let claimed: Set<u64> = Set.new()
+    claimed.insert(0)
+    tsr_assign_orphan_items(items, mut cells, claimed, 200.0, .Standard)
+    assert cells[0].text == ""
+    assert cells[1].text == "Pre-filled"
+}
+
+// ─── rotated run / region tests ──────────────────────────────────────
+
+const TS_STAMP: str = "arXiv:2301.00001v1 [cs.CL] 1 Jan 2023"
+
+test "tables_struct: vertical_margin_run_overlaps_only_the_margin_region" {
+    let page_h: f32 = 792.0
+    let margin = region_bounds(0.0, 0.0, 50.0, 792.0, page_h, .Standard)
+    let body = region_bounds(60.0, 0.0, 612.0, 792.0, page_h, .Standard)
+    let stamp = ts_item_rot(TS_STAMP, 12.0, 200.0, 20.0, 400.0, 90.0)
+    assert region_overlaps_item(stamp, margin)
+    assert !region_overlaps_item(stamp, body)
+    assert region_item_overlap_area(stamp, margin) > 0.0
+    assert region_item_overlap_area(stamp, body) == 0.0
+}
+
+test "tables_struct: collect_text_in_region_finds_the_vertical_run_by_its_box" {
+    let items: Vec<TextItem> = []
+    items.push(ts_item_rot(TS_STAMP, 12.0, 200.0, 20.0, 400.0, 90.0))
+    items.push(ts_item_rot("Body text", 72.0, 500.0, 50.0, 11.0, 0.0))
+    assert collect_text_in_region(items, 0.0, 0.0, 50.0, 792.0, 792.0) == TS_STAMP
+    assert collect_text_in_region(items, 60.0, 0.0, 612.0, 792.0, 792.0) == "Body text"
+}
+
+test "tables_struct: clockwise_frame_region_bounds_follow_the_turned_page" {
+    let page_h: f32 = 792.0
+    let header = ts_item_rot("HEADER", -700.0, 580.0, 36.0, 10.0, 0.0)
+    let strip = region_bounds(570.0, 80.0, 600.0, 140.0, page_h, .Rotated90Cw)
+    let body = region_bounds(60.0, 80.0, 500.0, 700.0, page_h, .Rotated90Cw)
+    assert region_overlaps_item(header, strip)
+    assert !region_overlaps_item(header, body)
+    let one: Vec<TextItem> = []
+    one.push(header.clone())
+    assert infer_region_coord_space(one) == .Standard
+    let neg: Vec<TextItem> = []
+    neg.push(ts_item_rot("x", 100.0, -200.0, 36.0, 12.0, 0.0))
+    assert infer_region_coord_space(neg) == .Rotated90Ccw
+    let pos: Vec<TextItem> = []
+    pos.push(ts_item_rot("x", 100.0, 200.0, 36.0, 12.0, 0.0))
+    assert infer_region_coord_space(pos) == .Standard
+    assert collect_text_in_region_in_frame(one, 570.0, 80.0, 600.0, 140.0, page_h, .Cw) == "HEADER"
+    assert collect_text_in_region_in_frame(one, 570.0, 80.0, 600.0, 140.0, page_h, .Upright) == ""
+    let coords: [RegionCoordSpace] = [.Standard, .Rotated90Ccw, .Rotated90Cw]
+    for i in 0..coords.len() {
+        let b = region_bounds(570.0, 80.0, 600.0, 140.0, page_h, coords[i])
+        let back = extracted_bbox_to_page_top_left([b.x_min, b.y_min, b.x_max, b.y_max], page_h, coords[i])
+        assert back[0] == 570.0 && back[1] == 80.0 && back[2] == 600.0 && back[3] == 140.0
+    }
+}
+
+test "tables_struct: tsr_line_clustering_uses_the_estimated_height_of_unknown_advances" {
+    let estimated = count_cps(TS_STAMP).to_f32() * 0.5 * 20.0
+    let stamp = ts_item_rot(TS_STAMP, 12.0, 200.0, 20.0, estimated, 90.0)
+    stamp.advance_known = false
+    let lines = cluster_tsr_cell_text_lines([stamp])
+    assert lines.len() == 1
+    assert std.f32.abs(lines[0].half_height - estimated * 0.5) < 1e-3
+}
+
+test "tables_struct: vertical_run_without_font_widths_still_overlaps_its_region" {
+    let page_h: f32 = 792.0
+    let margin = region_bounds(0.0, 0.0, 50.0, 792.0, page_h, .Standard)
+    let estimated = count_cps(TS_STAMP).to_f32() * 0.5 * 20.0
+    let stamp = ts_item_rot(TS_STAMP, 12.0, 200.0, 20.0, estimated, 90.0)
+    stamp.advance_known = false
+    assert region_overlaps_item(stamp, margin)
+    assert region_item_overlap_area(stamp, margin) > 0.0
+    assert tsr_region_contains_item(stamp, margin)
+}
+
+test "tables_struct: token_splitting_leaves_rotated_runs_whole" {
+    let stamp = ts_item_rot("two words", 12.0, 200.0, 20.0, 100.0, 90.0)
+    let tokens = split_item_into_token_subitems(stamp)
+    assert tokens.len() == 1
+    assert tokens[0].text == "two words"
+    assert tokens[0].x == 12.0 && tokens[0].width == 20.0
+    let flipped = ts_item_rot("two words", 72.0, 500.0, 90.0, 10.0, 180.0)
+    assert split_item_into_token_subitems(flipped).len() == 1
+    let body = ts_item_rot("two words", 72.0, 500.0, 90.0, 10.0, 0.0)
+    assert split_item_into_token_subitems(body).len() == 2
+}
+
+test "tables_struct: token_splitting_spreads_only_an_unknown_zero_width_run" {
+    let zero = ts_item_rot("two words", 72.0, 500.0, 0.0, 10.0, 0.0)
+    let tokens = split_item_into_token_subitems(zero)
+    assert tokens.len() == 2
+    assert tokens[0].x == 72.0 && tokens[1].x == 72.0
+    let unknown = zero.clone()
+    unknown.advance_known = false
+    let tokens2 = split_item_into_token_subitems(unknown)
+    assert tokens2.len() == 2
+    assert tokens2[1].x > tokens2[0].x + 15.0
+}
+
+// ─── letterspacing tests ─────────────────────────────────────────────
+
+test "tables_struct: fix_letterspaced_items_returns_adaptive_threshold" {
+    let fs: f32 = 12.0
+    let char_w = fs * 0.5
+    let letter_gap = fs * 0.6
+    let word_gap = fs * 1.2
+    let words = ts_strs(["H e l l o", "W o r l d", "F o o", "B a r", "B a z", "Q u x", "T e s t", "D a t a", "M o r e", "T e x t"])
+    let items: Vec<TextItem> = []
+    let x: f32 = 100.0
+    for wi in 0..words.len() {
+        let word = words[wi]
+        let char_count: u64 = 0
+        for c in word.chars() { if !std.text.is_whitespace(c) { char_count += 1 } }
+        let w = char_count.to_f32() * char_w + (char_count - 1).to_f32() * letter_gap
+        items.push(ts_item(word, x, 100.0, w, fs, 1, .None))
+        x += w + if wi % 3 == 2 { word_gap } else { letter_gap }
+    }
+    let threshold = fix_letterspaced_items(mut items)
+    assert threshold > 0.50
+    assert items[0].text == "Hello"
+    assert items[1].text == "World"
+    assert items[2].text == "Foo"
+    assert items[9].text == "Text"
+}
+
+// ─── fixture integration tests ───────────────────────────────────────
+
+test "tables_struct: bare_name_struct.pdf roles and no tagged tables" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/bare_name_struct.pdf")?
+        let doc = load_pdf_mem_with_struct_fix(data)?
+        let roles = structure_roles_for_page(mut doc, 1)
+        assert roles.len() > 0u64
+        let tables = structure_tables_for_page(mut doc)
+        assert tables.len() == 0u64
+    }
+}
+
+test "tables_struct: 2013-app2.pdf tagged table markdown matches reference header" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/2013-app2.pdf")?
+        let doc = load_pdf_mem_with_struct_fix(data.clone())?
+        let tables = structure_tables_for_page(mut doc)
+        assert tables.len() == 1u64
+        assert tables[0].rows.len() > 100u64
+        let doc2 = load_pdf_mem_with_struct_fix(data)?
+        let page1 = extract_page_items_with_mcid(mut doc2, 1u32)
+        let page_tables = tagged_tables_for_page(page1, tables.clone(), 1)
+        assert page_tables.len() == 1u64
+        let md = table_to_markdown(page_tables[0].clone())
+        assert md.starts_with("|Date|Procurement Title|PE|Bidder|Amount||\n")
+        assert md.contains("|---|---|---|---|---|---|\n")
+        assert md.contains("|JAN||||||\n")
+        assert md.contains("|1|8/1|Procurement of Criticals Spare Parts for Engine Maintenance on Mahe|PUC|Wartsila Eastern Africa Ltd|Euro97,922.30|\n")
+        let all_items: Vec<TextItem> = []
+        for p in 1..=8u32 {
+            let page_items = extract_page_items_with_mcid(mut doc2, p)
+            for i in 0..page_items.len() { all_items.push(page_items[i].clone()) }
+        }
+        let doc_tables = tagged_tables_document(all_items, tables, 8u32)
+        assert doc_tables.len() == 6u64
+    }
+}
+
+test "tables_struct: extract_tables_with_structure_cells_mem fills cells" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/2013-app2.pdf")?
+        let inputs: Vec<TsrTableInput> = []
+        let bboxes: Vec<Vec<f32>> = []
+        bboxes.push(ts_f32s([0.0, 0.0, 421.0, 297.0]))
+        bboxes.push(ts_f32s([421.0, 0.0, 842.0, 297.0]))
+        bboxes.push(ts_f32s([0.0, 297.0, 421.0, 595.0]))
+        bboxes.push(ts_f32s([421.0, 297.0, 842.0, 595.0]))
+        inputs.push(TsrTableInput {
+            page: 0u32,
+            crop_pdf_pt_bbox: [0.0f32, 0.0, 842.0, 595.0],
+            render_dpi: 72.0,
+            structure_tokens: ts_strs([
+                "<table>", "<tr>", "<td></td>", "<td></td>", "</tr>",
+                "<tr>", "<td></td>", "<td></td>", "</tr>", "</table>",
+            ]),
+            cell_bboxes: bboxes,
+        })
+        let cells_lists = extract_tables_with_structure_cells_mem(data.clone(), inputs.clone())?
+        assert cells_lists.len() == 1u64
+        assert cells_lists[0].len() == 4u64
+        let nonempty: u64 = 0
+        for i in 0..4u64 {
+            if cells_lists[0][i].text.trim().len() > 0 { nonempty += 1 }
+        }
+        assert nonempty == 4u64
+        let mds = extract_tables_with_structure_mem(data.clone(), inputs.clone())?
+        assert mds.len() == 1u64
+        assert mds[0].starts_with("|")
+        assert mds[0].contains("|---|---|")
+        let clean_inputs: Vec<TsrTableInput> = []
+        let clean_bboxes: Vec<Vec<f32>> = []
+        clean_bboxes.push(ts_f32s([0.0, 0.0, 421.0, 12.0]))
+        clean_bboxes.push(ts_f32s([421.0, 0.0, 842.0, 12.0]))
+        clean_inputs.push(TsrTableInput {
+            page: 0u32,
+            crop_pdf_pt_bbox: [0.0f32, 38.0, 842.0, 50.0],
+            render_dpi: 72.0,
+            structure_tokens: ts_strs([
+                "<table>", "<tr>", "<td></td>", "<td></td>", "</tr>", "</table>",
+            ]),
+            cell_bboxes: clean_bboxes,
+        })
+        let auto = extract_tables_with_structure_auto_mem(data, clean_inputs)?
+        assert auto.len() == 1u64
+        assert auto[0].markdown.len() > 0u64
+        assert auto[0].fallback_reason is .None
+    }
+}
+
+test "tables_struct: extract_tables_with_structure out-of-range page is empty" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/2013-app2.pdf")?
+        let inputs: Vec<TsrTableInput> = []
+        inputs.push(TsrTableInput {
+            page: 99u32,
+            crop_pdf_pt_bbox: [0.0f32, 0.0, 100.0, 100.0],
+            render_dpi: 72.0,
+            structure_tokens: ts_strs(["<table>", "<tr>", "<td></td>", "</tr>", "</table>"]),
+            cell_bboxes: [],
+        })
+        let cells_lists = extract_tables_with_structure_cells_mem(data.clone(), inputs.clone())?
+        assert cells_lists.len() == 1u64
+        assert cells_lists[0].len() == 0u64
+        let mds = extract_tables_with_structure_mem(data, inputs)?
+        assert mds.len() == 1u64
+        assert mds[0] == ""
+    }
+}
+
+test "tables_struct: detect_tsr_quality_issue phantom empty row" {
+    let cells: Vec<StructuredCell> = []
+    cells.push(ts_cell(0, 0, 1, 1, false, "a", [0.0, 0.0, 10.0, 10.0]))
+    cells.push(ts_cell(1, 0, 1, 1, false, "", [0.0, 10.0, 10.0, 20.0]))
+    cells.push(ts_cell(2, 0, 1, 1, false, "b", [0.0, 20.0, 10.0, 30.0]))
+    let input = TsrTableInput {
+        page: 0u32,
+        crop_pdf_pt_bbox: [0.0f32, 0.0, 10.0, 30.0],
+        render_dpi: 72.0,
+        structure_tokens: [],
+        cell_bboxes: [],
+    }
+    let issue = detect_tsr_quality_issue([], input, cells)?
+    assert issue is .Some(.PhantomEmptyRow)
+}

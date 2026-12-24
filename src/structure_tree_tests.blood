@@ -1,0 +1,197 @@
+namespace pdf_inspector
+
+priv fn st_role_names() -> Vec<str> {
+    [
+        "Document", "Part", "Art", "Sect", "Div", "BlockQuote", "Caption", "TOC", "TOCI",
+        "Index", "NonStruct", "Private", "H", "H1", "H2", "H3", "H4", "H5", "H6", "P", "L",
+        "LI", "Lbl", "LBody", "Table", "TR", "TH", "TD", "THead", "TBody", "TFoot", "Span",
+        "Quote", "Note", "Reference", "BibEntry", "Code", "Link", "Annot", "Figure", "Formula",
+        "Form", "Ruby", "RB", "RT", "RP", "Warichu", "WT", "WP",
+    ].to_vec()
+}
+
+test "structure role: from_name and name roundtrip" {
+    let names = st_role_names()
+    for i in 0..names.len() {
+        let name = names[i]
+        let role = StructRole.from_name(name)
+        assert role.name() == name
+    }
+    let custom = StructRole.from_name("CustomTag")
+    assert custom is .Other { .. }
+    assert custom.name() == "CustomTag"
+}
+
+test "structure role: from_name_with_role_map resolves chains and cycles" {
+    let role_map: Map<str, str> = Map.new()
+    role_map.insert("Heading1", "H1")
+    role_map.insert("Body", "P")
+    role_map.insert("MyTag", "Heading1")
+    assert StructRole.from_name_with_role_map("Heading1", role_map) is .H1
+    assert StructRole.from_name_with_role_map("Body", role_map) is .P
+    assert StructRole.from_name_with_role_map("MyTag", role_map) is .H1
+    assert StructRole.from_name_with_role_map("H2", role_map) is .H2
+    let cyc: Map<str, str> = Map.new()
+    cyc.insert("A", "B")
+    cyc.insert("B", "A")
+    let r = StructRole.from_name_with_role_map("A", cyc)
+    assert r is .Other { .. }
+}
+
+test "structure role: non-heading content roles" {
+    let blocking = [
+        StructRole.L, StructRole.LI, StructRole.Lbl, StructRole.LBody, StructRole.BlockQuote,
+        StructRole.Quote, StructRole.Caption, StructRole.TOC, StructRole.TOCI, StructRole.Index,
+        StructRole.Note, StructRole.Reference, StructRole.BibEntry, StructRole.Code,
+        StructRole.Formula, StructRole.Form, StructRole.Table, StructRole.TR, StructRole.TH,
+        StructRole.TD, StructRole.THead, StructRole.TBody, StructRole.TFoot,
+    ]
+    for i in 0..blocking.len() {
+        assert blocking[i].is_non_heading_content()
+    }
+    let allowing = [
+        StructRole.H, StructRole.H1, StructRole.H3, StructRole.P, StructRole.Div,
+        StructRole.Sect, StructRole.Span, StructRole.Figure,
+    ]
+    for i in 0..allowing.len() {
+        assert !allowing[i].is_non_heading_content()
+    }
+}
+
+test "structure walk: budget and work accounting" {
+    let w = StructWalk.new()
+    w.budget = 1
+    assert w.charge()
+    assert !w.truncated
+    assert !w.charge()
+    assert w.truncated
+    assert !w.charge()
+    let w2 = StructWalk.new()
+    w2.budget = 1
+    assert w2.charge()
+    assert !w2.truncated
+    assert w2.exhausted()
+    assert w2.truncated
+    let w3 = StructWalk.new()
+    w3.budget = 1
+    assert !w3.exhausted()
+    assert !w3.charge_n(2)
+    assert w3.exhausted()
+    assert w3.truncated
+    let w4 = StructWalk.new()
+    w4.work = 2
+    assert w4.spend_work()
+    assert w4.spend_work()
+    assert !w4.spend_work()
+    assert w4.truncated
+}
+
+test "structure tree: fix_bare_struct_names patches known names only" {
+    let input: Vec<u8> = std.bytes.of_str("/StructTreeRoot /S Code\n/Type /StructElem")
+    let fixed = fix_bare_struct_names(input)
+    let s = std.text.from_utf8_lossy(fixed)
+    assert s.contains("/S /Code")
+    let already: Vec<u8> = std.bytes.of_str("/StructTreeRoot /S /Code\n/Type /StructElem")
+    let fixed2 = fix_bare_struct_names(already)
+    assert std.text.from_utf8_lossy(fixed2) == "/StructTreeRoot /S /Code\n/Type /StructElem"
+    let multiple: Vec<u8> = std.bytes.of_str("/StructTreeRoot /S H1\n/foo\n/S P\n/bar")
+    let fixed3 = fix_bare_struct_names(multiple)
+    let s3 = std.text.from_utf8_lossy(fixed3)
+    assert s3.contains("/S /H1")
+    assert s3.contains("/S /P")
+    let unknown: Vec<u8> = std.bytes.of_str("/StructTreeRoot /S FooBar\n")
+    let fixed4 = fix_bare_struct_names(unknown)
+    assert std.text.from_utf8_lossy(fixed4).contains("/S FooBar")
+    let no_tree: Vec<u8> = std.bytes.of_str("/S Code\nno struct tree")
+    let fixed5 = fix_bare_struct_names(no_tree)
+    assert std.text.from_utf8_lossy(fixed5) == "/S Code\nno struct tree"
+}
+
+test "structure tree: bare_name_struct.pdf parses H1 and Code" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/bare_name_struct.pdf")?
+        let doc = load_pdf_mem_with_struct_fix(data)?
+        let .Some(tree) = StructTree.from_doc(mut doc) else { assert false; return }
+        let flat = tree.flatten()
+        let has_h1 = false
+        let has_code = false
+        for i in 0..flat.len() {
+            if flat[i].role is .H1 { has_h1 = true }
+            if flat[i].role is .Code { has_code = true }
+        }
+        assert has_h1
+        assert has_code
+        assert tree.mcid_count() == 3u64
+    }
+}
+
+test "structure tree: 2013-app2.pdf parses tree, roles and tables" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/2013-app2.pdf")?
+        let doc = load_pdf_mem_with_struct_fix(data)?
+        let .Some(tree) = StructTree.from_doc(mut doc) else { assert false; return }
+        assert tree.children.len() > 0u64
+        assert tree.mcid_count() > 0u64
+        let flat = tree.flatten()
+        let has_p = false
+        let has_table = false
+        for i in 0..flat.len() {
+            if flat[i].role is .P { has_p = true }
+            if flat[i].role is .Table { has_table = true }
+        }
+        assert has_p
+        assert has_table
+        let page_ids = doc_page_ids(doc)
+        let roles = tree.mcid_to_roles(page_ids)
+        assert roles.len() > 0u64
+        let tables = tree.extract_tables(page_ids)
+        assert tables.len() == 1u64
+        assert tables[0].rows.len() > 100u64
+    }
+}
+
+test "structure elements: extract_structure_elements_mem on 2013-app2.pdf" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/2013-app2.pdf")?
+        let elements = extract_structure_elements_mem(data, .None)?
+        assert elements.len() > 1000u64
+        let sorted = true
+        for i in 1..elements.len() {
+            let a = elements[i - 1]
+            let b = elements[i]
+            if a.page > b.page || (a.page == b.page && a.mcid > b.mcid) { sorted = false; break }
+        }
+        assert sorted
+        let has_p = false
+        for i in 0..elements.len() {
+            if elements[i].role == "P" { has_p = true; break }
+        }
+        assert has_p
+        let page1 = extract_structure_elements_mem(data, .Some([1u32]))?
+        assert page1.len() > 0u64
+        for i in 0..page1.len() { assert page1[i].page == 1u32 }
+    }
+}
+
+test "structure tree: MCID annotation matches 2013-app2 first page items" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/2013-app2.pdf")?
+        let doc = load_pdf_mem_with_struct_fix(data)?
+        let ex = extract_document_with_mcid(mut doc, .Some([1u32]))
+        let found_date = false
+        let found_title = false
+        for i in 0..ex.items.len() {
+            let it = ex.items[i]
+            if it.text.trim() == "Date" {
+                assert it.mcid is .Some(1)
+                found_date = true
+            }
+            if it.text.trim() == "Procurement Title" {
+                assert it.mcid is .Some(2)
+                found_title = true
+            }
+        }
+        assert found_date
+        assert found_title
+    }
+}
