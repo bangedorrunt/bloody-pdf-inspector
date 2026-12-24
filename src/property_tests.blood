@@ -155,7 +155,7 @@ test "property: underline detection only marks candidate text items" {
         for i in 0..items.len() {
             let it = items[i]
             if it.is_underline || it.is_strikeout || it.layout_strikeout {
-                if !(it.item_type is .Text) || it.text.trim().len() == 0u64 || it.width <= 0.0 || !it.advance_known {
+                if !(it.item_type is .Text) || it.text.trim_view().len() == 0u64 || it.width <= 0.0 || !it.advance_known {
                     ok = false
                 }
             }

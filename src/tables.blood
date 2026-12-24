@@ -347,7 +347,7 @@ pub fn normalize_key_value_rows(rows: Vec<KeyValueRow>, header_inferred: bool) -
 pub fn append_key_value_text(mut target: str, addition: str) {
     let a = addition.trim()
     if a.len() == 0 { return }
-    if target.trim().len() > 0 { target.push(" ") }
+    if target.trim_view().len() > 0 { target.push(" ") }
     target.push(a)
 }
 
@@ -715,7 +715,7 @@ pub fn merge_superscript_marker_rows(mut row_ys: Vec<f32>, mut cells: Vec<Vec<st
         if next is .Some(n) && n.1 <= 10.0 && n.1 < best_gap { best_gap = n.1; target = .Some(n.0) }
         if target is .None { row_idx += 1; continue }
         let ti = target ?? 0
-        if cells[ti][marker_col].trim().len() == 0 {
+        if cells[ti][marker_col].trim_view().len() == 0 {
             cells[ti][marker_col] = marker
         } else {
             cells[ti][marker_col].push(marker)
@@ -729,7 +729,7 @@ pub fn try_build_key_value_table_from_rows(items: [TextItem], page: u32) -> Opti
     let page_items: Vec<u64> = []
     for idx in 0..items.len() {
         let item = items[idx]
-        if item.page == page && item.text.trim().len() > 0 { page_items.push(idx) }
+        if item.page == page && item.text.trim_view().len() > 0 { page_items.push(idx) }
     }
     if page_items.len() < 2 { return .None }
     let font_sizes: Vec<f32> = []
@@ -862,7 +862,7 @@ pub fn try_build_key_value_table_from_rows(items: [TextItem], page: u32) -> Opti
             if cells.len() > 0 {
                 let last = cells.len() - 1
                 if cells[last].len() > 1 {
-                    if cells[last][1].trim().len() > 0 { cells[last][1].push(" ") }
+                    if cells[last][1].trim_view().len() > 0 { cells[last][1].push(" ") }
                     cells[last][1].push(row.right)
                     for idx in row.item_indices { item_indices.push(idx) }
                 }
@@ -1056,7 +1056,7 @@ pub fn try_build_table_from_columns(items: [TextItem], page: u32) -> Option<Tabl
     let total_cells = (row_ys.len() * columns.len()).to_f32()
     let filled_cells: u64 = 0
     for row in cells {
-        for cell in row { if cell.trim().len() > 0 { filled_cells += 1 } }
+        for cell in row { if cell.trim_view().len() > 0 { filled_cells += 1 } }
     }
     let fill_rate = filled_cells.to_f32() / total_cells
     if fill_rate < 0.15 { return .None }
@@ -1064,7 +1064,7 @@ pub fn try_build_table_from_columns(items: [TextItem], page: u32) -> Option<Tabl
     let multi_col_rows: u64 = 0
     for row in cells {
         let non_empty: u64 = 0
-        for cell in row { if cell.trim().len() > 0 { non_empty += 1 } }
+        for cell in row { if cell.trim_view().len() > 0 { non_empty += 1 } }
         if non_empty >= 2 { multi_col_rows += 1 }
     }
     if multi_col_rows * 2 < row_ys.len() { return .None }
@@ -1099,7 +1099,7 @@ pub fn try_build_table_from_columns(items: [TextItem], page: u32) -> Option<Tabl
     for ci in 0..columns.len() { items_per_col.push(0) }
     for row in cells {
         for ci in 0..row.len() {
-            if row[ci].trim().len() > 0 { items_per_col[ci] += 1 }
+            if row[ci].trim_view().len() > 0 { items_per_col[ci] += 1 }
         }
     }
     let max_col_items: u64 = 0

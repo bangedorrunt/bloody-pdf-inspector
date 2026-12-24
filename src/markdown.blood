@@ -103,7 +103,7 @@ priv struct BandSpec {
     lines: Vec<PdfLine>
 }
 
-priv fn md_band_to_global(band_idx: u64, band_index_map: Vec<u64>, group: Vec<(u64, TextItem)>) -> Option<u64> {
+priv fn md_band_to_global(band_idx: u64, band_index_map: [u64], group: Vec<(u64, TextItem)>) -> Option<u64> {
     if band_idx < band_index_map.len() {
         let page_idx = band_index_map[band_idx]
         if page_idx < group.len() { return .Some(group[page_idx].0) }
@@ -128,16 +128,16 @@ priv fn md_record_table(
 }
 
 priv fn md_run_heuristic(
-    subset_items: Vec<TextItem>,
-    index_map: Vec<u64>,
+    subset_items: [TextItem],
+    index_map: [u64],
     min_items: u64,
-    band_index_map: Vec<u64>,
+    band_index_map: [u64],
     group: Vec<(u64, TextItem)>,
     page: u32,
     base_size: f32,
     page_content_width: f32,
     was_split: bool,
-    running_furniture: Vec<(str, i32, i32)>,
+    running_furniture: [(str, i32, i32)],
     chart_prose_order: Option<ChartProseOrder>,
     mut table_items: Vec<u64>,
     mut page_tables: Vec<(u32, Vec<PositionedMarkdown>)>,
@@ -155,7 +155,7 @@ priv fn md_run_heuristic(
             let idx = table.item_indices[k]
             if idx < index_map.len() {
                 let band_idx = index_map[idx]
-                if md_band_to_global(band_idx, band_index_map.clone(), group.clone()) is .Some(g) {
+                if md_band_to_global(band_idx, band_index_map, group) is .Some(g) {
                     if !md_contains_u64(table_items, g) { table_items.push(g) }
                 }
             }
@@ -247,20 +247,18 @@ pub fn to_markdown_from_items_with_rects_and_lines_full(
     let pages_with_detected_tables: Vec<u32> = []
     let pages_with_tables: Vec<u32> = []
 
-    let running_furniture = running_furniture_keys(text_items.clone())
+    let running_furniture = running_furniture_keys(text_items)
 
     let page_groups: Map<u32, Vec<(u64, TextItem)>> = Map.new()
     for gi in 0..text_items.len() {
         let item = text_items[gi]
-        let cur = page_groups.lookup(item.page) ?? []
-        cur.push((gi, item.clone()))
-        page_groups.insert(item.page, cur)
+        page_groups.push_entry(item.page, (gi, item.clone()))
     }
 
     let page_chart_map: Map<u32, Vec<(f32, f32, f32, f32)>> = if has_precomputed_chart_regions {
         precomputed_chart_regions.clone()
     } else {
-        let pairs = chart_regions_by_page(text_items.clone(), rects.clone(), pdf_lines.clone())
+        let pairs = chart_regions_by_page(text_items, rects, pdf_lines)
         let m: Map<u32, Vec<(f32, f32, f32, f32)>> = Map.new()
         for pair in pairs { m.insert(pair.0, pair.1.clone()) }
         m
@@ -277,11 +275,12 @@ pub fn to_markdown_from_items_with_rects_and_lines_full(
     let page_chart_prose_splits: Map<u32, f32> = Map.new()
     let page_chart_prose_orders: Map<u32, ChartProseOrder> = Map.new()
 
+    let empty_group: Vec<(u64, TextItem)> = []
     for pi in 0..pages.len() {
         let page = pages[pi]
-        let group = page_groups.lookup(page) ?? []
+        let group = page_groups.get_view(page) ?? empty_group
         let page_items: Vec<TextItem> = []
-        for pair in group.clone() { page_items.push(pair.1.clone()) }
+        for gi in 0..group.len() { page_items.push(group[gi].1.clone()) }
         let page_content_width = content_width(page_items)
         let chart_regions = page_chart_map.lookup(page) ?? []
         let page_layout_items = items_outside_chart_regions(page_items, chart_regions)
@@ -361,10 +360,10 @@ pub fn to_markdown_from_items_with_rects_and_lines_full(
         }
 
         for bi in 0..band_specs.len() {
-            let band_items = band_specs[bi].items.clone()
-            let band_index_map = band_specs[bi].index_map.clone()
-            let band_rects = band_specs[bi].rects.clone()
-            let band_lines = band_specs[bi].lines.clone()
+            let band_items = band_specs[bi].items
+            let band_index_map = band_specs[bi].index_map
+            let band_rects = band_specs[bi].rects
+            let band_lines = band_specs[bi].lines
             if band_items.len() == 0u64 { continue }
             let rect_claimed: Vec<u64> = []
             if chart_regions.len() > 0u64 {
@@ -383,7 +382,7 @@ pub fn to_markdown_from_items_with_rects_and_lines_full(
                     for k in 0..table.item_indices.len() {
                         let idx = table.item_indices[k]
                         if !md_contains_u64(rect_claimed, idx) { rect_claimed.push(idx) }
-                        if md_band_to_global(idx, band_index_map.clone(), group.clone()) is .Some(g) {
+                        if md_band_to_global(idx, band_index_map, group) is .Some(g) {
                             if !md_contains_u64(table_items, g) { table_items.push(g) }
                         }
                     }
@@ -404,7 +403,7 @@ pub fn to_markdown_from_items_with_rects_and_lines_full(
                 for k in 0..table.item_indices.len() {
                     let idx = table.item_indices[k]
                     if !md_contains_u64(rect_claimed, idx) { rect_claimed.push(idx) }
-                    if md_band_to_global(idx, band_index_map.clone(), group.clone()) is .Some(g) {
+                    if md_band_to_global(idx, band_index_map, group) is .Some(g) {
                         if !md_contains_u64(table_items, g) { table_items.push(g) }
                     }
                 }
@@ -418,7 +417,7 @@ pub fn to_markdown_from_items_with_rects_and_lines_full(
                     for k in 0..table.item_indices.len() {
                         let idx = table.item_indices[k]
                         if !md_contains_u64(rect_claimed, idx) { rect_claimed.push(idx) }
-                        if md_band_to_global(idx, band_index_map.clone(), group.clone()) is .Some(g) {
+                        if md_band_to_global(idx, band_index_map, group) is .Some(g) {
                             if !md_contains_u64(table_items, g) { table_items.push(g) }
                         }
                     }
@@ -447,7 +446,7 @@ pub fn to_markdown_from_items_with_rects_and_lines_full(
                             let inside_idx = table.item_indices[k]
                             if inside_idx < inside_map.len() {
                                 let band_idx = inside_map[inside_idx]
-                                if md_band_to_global(band_idx, band_index_map.clone(), group.clone()) is .Some(g) {
+                                if md_band_to_global(band_idx, band_index_map, group) is .Some(g) {
                                     if !md_contains_u64(table_items, g) { table_items.push(g) }
                                 }
                             }
@@ -463,7 +462,7 @@ pub fn to_markdown_from_items_with_rects_and_lines_full(
             if rect_claimed.len() == 0u64 && hint_regions.len() == 0u64 {
                 let identity_map: Vec<u64> = []
                 for i in 0..band_items.len() { identity_map.push(i) }
-                md_run_heuristic(band_items.clone(), identity_map, 6u64, band_index_map.clone(), group.clone(), page, base_size, page_content_width, was_split, running_furniture.clone(), chart_prose_order, mut table_items, mut page_tables, mut pages_with_detected_tables, mut pages_with_tables)
+                md_run_heuristic(band_items, identity_map, 6u64, band_index_map, group, page, base_size, page_content_width, was_split, running_furniture, chart_prose_order, mut table_items, mut page_tables, mut pages_with_detected_tables, mut pages_with_tables)
             } else if rect_claimed.len() == 0u64 && hint_regions.len() > 0u64 {
                 let padding: f32 = 15.0
                 for hi in 0..hint_regions.len() {
@@ -477,7 +476,7 @@ pub fn to_markdown_from_items_with_rects_and_lines_full(
                             inside_map.push(idx)
                         }
                     }
-                    md_run_heuristic(inside_items, inside_map.clone(), 6u64, band_index_map.clone(), group.clone(), page, base_size, page_content_width, was_split, running_furniture.clone(), chart_prose_order, mut table_items, mut page_tables, mut pages_with_detected_tables, mut pages_with_tables)
+                    md_run_heuristic(inside_items, inside_map, 6u64, band_index_map, group, page, base_size, page_content_width, was_split, running_furniture, chart_prose_order, mut table_items, mut page_tables, mut pages_with_detected_tables, mut pages_with_tables)
                     for band_idx in inside_map {
                         if !md_contains_u64(rect_claimed, band_idx) { rect_claimed.push(band_idx) }
                     }
@@ -490,7 +489,7 @@ pub fn to_markdown_from_items_with_rects_and_lines_full(
                         outside_map.push(idx)
                     }
                 }
-                md_run_heuristic(outside_items, outside_map, 6u64, band_index_map.clone(), group.clone(), page, base_size, page_content_width, was_split, running_furniture.clone(), chart_prose_order, mut table_items, mut page_tables, mut pages_with_detected_tables, mut pages_with_tables)
+                md_run_heuristic(outside_items, outside_map, 6u64, band_index_map, group, page, base_size, page_content_width, was_split, running_furniture, chart_prose_order, mut table_items, mut page_tables, mut pages_with_detected_tables, mut pages_with_tables)
             } else {
                 let unclaimed_items: Vec<TextItem> = []
                 let unclaimed_map: Vec<u64> = []
@@ -500,12 +499,12 @@ pub fn to_markdown_from_items_with_rects_and_lines_full(
                         unclaimed_map.push(idx)
                     }
                 }
-                md_run_heuristic(unclaimed_items, unclaimed_map, 6u64, band_index_map.clone(), group.clone(), page, base_size, page_content_width, was_split, running_furniture.clone(), chart_prose_order, mut table_items, mut page_tables, mut pages_with_detected_tables, mut pages_with_tables)
+                md_run_heuristic(unclaimed_items, unclaimed_map, 6u64, band_index_map, group, page, base_size, page_content_width, was_split, running_furniture, chart_prose_order, mut table_items, mut page_tables, mut pages_with_detected_tables, mut pages_with_tables)
             }
 
             let band_has_tables = false
             for idx in 0..band_items.len() {
-                if md_band_to_global(idx, band_index_map.clone(), group.clone()) is .Some(g) {
+                if md_band_to_global(idx, band_index_map, group) is .Some(g) {
                     if md_contains_u64(table_items, g) { band_has_tables = true; break }
                 }
             }
@@ -514,7 +513,7 @@ pub fn to_markdown_from_items_with_rects_and_lines_full(
                 if try_build_table_from_columns(band_items, page) is .Some(table) {
                     for k in 0..table.item_indices.len() {
                         let idx = table.item_indices[k]
-                        if md_band_to_global(idx, band_index_map.clone(), group.clone()) is .Some(g) {
+                        if md_band_to_global(idx, band_index_map, group) is .Some(g) {
                             if !md_contains_u64(table_items, g) { table_items.push(g) }
                         }
                     }
@@ -586,7 +585,7 @@ pub fn to_markdown_from_items_with_rects_and_lines_full(
                     let idx = table.item_indices[k]
                     if idx < chart_free_map.len() {
                         let band_idx = chart_free_map[idx]
-                        if md_band_to_global(band_idx, merged_band.index_map.clone(), group.clone()) is .Some(g) {
+                        if md_band_to_global(band_idx, merged_band.index_map, group) is .Some(g) {
                             if !md_contains_u64(table_items, g) { table_items.push(g) }
                         }
                     }
@@ -994,14 +993,14 @@ priv fn page_number_removal_mask(items: Vec<TextItem>) -> Vec<bool> {
     let pages: Vec<u32> = []
     for i in 0..n {
         if !(items[i].item_type is .Text || items[i].item_type is .FormField) { continue }
-        if items[i].text.trim().len() == 0 { continue }
+        if items[i].text.trim_view().len() == 0 { continue }
         if !md_contains_u32(pages, items[i].page) { pages.push(items[i].page) }
     }
     for pi in 0..pages.len() {
         let page = pages[pi]
         let idxs: Vec<u64> = []
         for i in 0..n {
-            if items[i].page == page && (items[i].item_type is .Text || items[i].item_type is .FormField) && items[i].text.trim().len() > 0 {
+            if items[i].page == page && (items[i].item_type is .Text || items[i].item_type is .FormField) && items[i].text.trim_view().len() > 0 {
                 idxs.push(i)
             }
         }
@@ -1592,7 +1591,7 @@ pub fn furniture_key(item: TextItem) -> (str, i32, i32) {
 pub fn running_furniture_keys(items: [TextItem]) -> Vec<(str, i32, i32)> {
     let page_extent: Map<u32, (f32, f32)> = Map.new()
     for item in items {
-        if item.text.trim().len() == 0 { continue }
+        if item.text.trim_view().len() == 0 { continue }
         let page = item.page
         if page_extent.lookup(page) is .Some(ext) {
             page_extent.insert(page, (std.f32.min(ext.0, item.y), std.f32.max(ext.1, item.y)))
@@ -1602,7 +1601,7 @@ pub fn running_furniture_keys(items: [TextItem]) -> Vec<(str, i32, i32)> {
     }
     let pages_by_key: Map<(str, i32, i32), Vec<u32>> = Map.new()
     for item in items {
-        if item.text.trim().len() == 0 { continue }
+        if item.text.trim_view().len() == 0 { continue }
         let .Some(ext) = page_extent.lookup(item.page) else { continue }
         let extent = ext.1 - ext.0
         if extent <= 0.0 { continue }
@@ -1634,7 +1633,7 @@ pub fn is_running_furniture_table(
     for idx in table.item_indices {
         if idx >= detection_items.len() { continue }
         let item = detection_items[idx]
-        if item.text.trim().len() == 0 { continue }
+        if item.text.trim_view().len() == 0 { continue }
         total += 1u64
         let key = furniture_key(item)
         for r in running {
@@ -1746,11 +1745,11 @@ pub fn is_parallel_prose_table(table: Table) -> bool {
     for row in table.cells {
         if found_header_row { break }
         let any_non_empty = false
-        for cell in row { if cell.trim().len() > 0u64 { any_non_empty = true; break } }
+        for cell in row { if cell.trim_view().len() > 0u64 { any_non_empty = true; break } }
         if !any_non_empty { continue }
         found_header_row = true
         let filled: Vec<str> = []
-        for cell in row { if cell.trim().len() > 0u64 { filled.push(cell.clone()) } }
+        for cell in row { if cell.trim_view().len() > 0u64 { filled.push(cell.clone()) } }
         if filled.len() >= 2u64 {
             let all_short = true
             for cell in filled {
@@ -1791,7 +1790,7 @@ pub fn is_parallel_prose_table(table: Table) -> bool {
         let previous_non_empty: Option<str> = .None
         for row in table.cells {
             let current = if column < row.len() { row[column].clone() } else { "" }
-            if current.trim().len() == 0u64 { continue }
+            if current.trim_view().len() == 0u64 { continue }
             if previous_non_empty is .Some(prev) {
                 if is_cross_row_prose_continuation(prev, current) {
                     continuation_fragments += 1u64

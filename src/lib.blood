@@ -309,7 +309,7 @@ priv fn process_document(mut d: PdfDoc, options: PdfOptions) -> Result<PdfProces
     let ex = extract_positioned_text_with_folio_context(mut d, options.page_filter)
     if pdf_type is .Mixed {
         let sample = sample_text(ex.items, options.page_filter)
-        if is_garbage_text(sample) || sample.trim().len() == 0 {
+        if is_garbage_text(sample) || sample.trim_view().len() == 0 {
             ex = extract_positioned_text_include_invisible_with_folio_context(mut d, options.page_filter)
         }
     }

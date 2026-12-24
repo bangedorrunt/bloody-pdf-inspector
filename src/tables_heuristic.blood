@@ -393,8 +393,7 @@ pub fn ScriptBodyIndex.is_script_attachment(index: ScriptBodyIndex, items: [Text
     let attach_gap = std.f32.max(small.font_size, 4.0) * 0.6
     let lo_y = small.y - index.max_window
     let hi_y = small.y + index.max_window
-    let lo: u64 = 0
-    while lo < index.by_y.len() && items[index.by_y[lo]].y < lo_y { lo += 1 }
+    let lo = lower_bound_item_y(items, index.by_y, lo_y)
     let k = lo
     while k < index.by_y.len() {
         let body = items[index.by_y[k]]
@@ -1518,7 +1517,7 @@ pub fn cell_is_inline_leader(cell: str) -> bool {
     if !tail_numeric || !has_digit { return false }
     let before_alpha = false
     for ch in before.chars() { if std.text.is_alphabetic(ch) { before_alpha = true; break } }
-    before_alpha || before.trim().len() == 0
+    before_alpha || before.trim_view().len() == 0
 }
 
 priv fn tables_trim_leader_start_pub(s: str) -> str {

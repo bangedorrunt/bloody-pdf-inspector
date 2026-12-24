@@ -628,7 +628,7 @@ priv fn recover_unclaimed_header_row(mut table: Table, items: [TextItem], has_ra
     for idx in 0..items.len() {
         let item = items[idx]
         if claimed.contains(idx) { continue }
-        if item.text.trim().len() == 0 { continue }
+        if item.text.trim_view().len() == 0 { continue }
         if item.y <= top_row_y { continue }
         if item.y - top_row_y > MAX_HEADER_DISTANCE { continue }
         if item.x < x_min || item.x > x_max { continue }
@@ -1248,7 +1248,7 @@ pub fn tsr_assign_orphan_items(
         if claimed.contains(i) { continue }
         let item = items[i]
         let item_w = effective_width(item)
-        if item.text.trim().len() == 0 { continue }
+        if item.text.trim_view().len() == 0 { continue }
         let cx = item.x + item_w * 0.5
         let cy = item.y + effective_height(item) * 0.5
         let best: Option<(u64, f32)> = .None
@@ -1496,7 +1496,7 @@ pub fn collect_items_in_tsr_cell(
     let bounds = region_bounds(x1, y1, x2, y2, page_height, coord_space)
     let out: Vec<TextItem> = []
     for i in 0..items.len() {
-        if items[i].text.trim().len() > 0 && tsr_region_contains_item(items[i], bounds) {
+        if items[i].text.trim_view().len() > 0 && tsr_region_contains_item(items[i], bounds) {
             out.push(items[i].clone())
         }
     }
@@ -1743,7 +1743,7 @@ pub fn detect_tsr_quality_issue(
         let row_has_content: Vec<bool> = []
         for _ in 0..(max_row + 1) { row_has_content.push(false) }
         for i in 0..cells.len() {
-            if cells[i].text.trim().len() > 0 { row_has_content[cells[i].row] = true }
+            if cells[i].text.trim_view().len() > 0 { row_has_content[cells[i].row] = true }
         }
         for r in 1..max_row {
             if !row_has_content[r] && row_has_content[r - 1] && row_has_content[r + 1] {
@@ -1776,7 +1776,7 @@ pub fn detect_tsr_quality_issue(
     for i in 0..cells.len() {
         let cell = cells[i]
         if cell.rowspan > 1 { continue }
-        if cell.text.trim().len() == 0 { continue }
+        if cell.text.trim_view().len() == 0 { continue }
         let cell_items = collect_items_in_tsr_cell(items, cell, page_h, coords)
         if cell_items.len() < 2 { continue }
         if cluster_tsr_cell_text_lines(cell_items).len() < 2 { continue }
@@ -1934,24 +1934,24 @@ priv fn heuristic_table_markdown_for_region(buffer: [u8], input: TsrTableInput) 
         let (rect_tables, _) = detect_tables_from_rects(matched, region_rects, page_1idx)
         for i in 0..rect_tables.len() {
             let md = table_to_markdown(rect_tables[i].clone())
-            if md.trim().len() > 0 { return md }
+            if md.trim_view().len() > 0 { return md }
         }
     }
     if region_lines.len() > 0 {
         let line_tables = detect_tables_from_lines(matched, region_lines, page_1idx)
         for i in 0..line_tables.len() {
             let md = table_to_markdown(line_tables[i].clone())
-            if md.trim().len() > 0 { return md }
+            if md.trim_view().len() > 0 { return md }
         }
     }
     let detected = detect_tables_with_page_width(matched, base_font_size, false, page_w)
     for i in 0..detected.len() {
         let md = table_to_markdown(detected[i].clone())
-        if md.trim().len() > 0 { return md }
+        if md.trim_view().len() > 0 { return md }
     }
     if try_build_table_from_columns(matched, page_1idx) is .Some(table) {
         let md = table_to_markdown(table)
-        if md.trim().len() > 0 { return md }
+        if md.trim_view().len() > 0 { return md }
     }
     ""
 }
@@ -1999,7 +1999,7 @@ pub fn extract_tables_with_structure_auto_mem(
                 match issue {
                     .MultiRowInCell { expanded_cells: .Some(expanded_cells) } => {
                         let expanded_md = cells_to_markdown(expanded_cells.view_of())
-                        if expanded_md.trim().len() > 0 {
+                        if expanded_md.trim_view().len() > 0 {
                             results.push(TableExtractionResult {
                                 markdown: expanded_md,
                                 fallback_reason: .Some("multi_row_in_cell_expanded"),
@@ -2011,7 +2011,7 @@ pub fn extract_tables_with_structure_auto_mem(
                 }
                 if handled { continue }
                 let heuristic_md = heuristic_table_markdown_for_region(buffer, inputs[i].clone())
-                if heuristic_md.trim().len() == 0 {
+                if heuristic_md.trim_view().len() == 0 {
                     let suffix = reason.clone()
                     suffix.push("_heuristic_empty")
                     results.push(TableExtractionResult { markdown: tsr_md, fallback_reason: .Some(suffix) })
@@ -2036,7 +2036,7 @@ pub fn tagged_tables_for_page(items: [TextItem], struct_tables: [StructTable], p
     let st_tables = detect_tables_from_struct_tree(items, struct_tables, page)
     let page_item_count: u64 = 0
     for i in 0..items.len() {
-        if items[i].page == page && items[i].text.trim().len() > 0 { page_item_count += 1 }
+        if items[i].page == page && items[i].text.trim_view().len() > 0 { page_item_count += 1 }
     }
     let denom = std.num.max<u64>(page_item_count, 1)
     let out: Vec<Table> = []

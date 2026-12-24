@@ -402,13 +402,13 @@ pub fn remove_page_numbers(text: str) -> str {
         if is_page_number_line(trimmed) {
             let prev_is_break = i > 0u64 && lines[i - 1u64].trim() == "---"
             let next_is_break = i + 1u64 < lines.len() && lines[i + 1u64].trim() == "---"
-            let prev_is_empty = i > 0u64 && lines[i - 1u64].trim().len() == 0u64
-            let next_is_empty = i + 1u64 < lines.len() && lines[i + 1u64].trim().len() == 0u64
+            let prev_is_empty = i > 0u64 && lines[i - 1u64].trim_view().len() == 0u64
+            let next_is_empty = i + 1u64 < lines.len() && lines[i + 1u64].trim_view().len() == 0u64
             let is_isolated = (prev_is_break || prev_is_empty || i == 0u64)
                 && (next_is_break || next_is_empty || i + 1u64 == lines.len())
             let before_break = i + 1u64 < lines.len()
                 && (lines[i + 1u64].trim() == "---"
-                    || (i + 2u64 < lines.len() && lines[i + 1u64].trim().len() == 0u64 && lines[i + 2u64].trim() == "---"))
+                    || (i + 2u64 < lines.len() && lines[i + 1u64].trim_view().len() == 0u64 && lines[i + 2u64].trim() == "---"))
             if is_isolated || before_break { continue }
         }
         result.push(line.clone())

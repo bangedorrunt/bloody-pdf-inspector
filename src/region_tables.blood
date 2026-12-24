@@ -123,7 +123,7 @@ pub fn markdown_table_shape(markdown: str) -> MarkdownTableShape {
         if cells.len() > raw_cols { raw_cols = cells.len() }
         let non_empty: u64 = 0
         for ci in 0..cells.len() {
-            if cells[ci].trim().len() > 0 { non_empty += 1 }
+            if cells[ci].trim_view().len() > 0 { non_empty += 1 }
         }
         if non_empty > cols { cols = non_empty }
     }
@@ -163,7 +163,7 @@ pub fn line_table_collapses_text_rows(table: Table, items: [TextItem], shape: Ma
     for ri in 0..table.cells.len() {
         let row = table.cells[ri]
         let any = for ci in 0..row.len() {
-            if row[ci].trim().len() > 0 { break true }
+            if row[ci].trim_view().len() > 0 { break true }
         } else { false }
         if any { non_empty_rows += 1 }
     }
@@ -176,7 +176,7 @@ pub fn line_table_collapses_text_rows(table: Table, items: [TextItem], shape: Ma
         let idx = table.item_indices[k]
         if idx >= items.len() { continue }
         let item = items[idx]
-        if item.text.trim().len() == 0 { continue }
+        if item.text.trim_view().len() == 0 { continue }
         captured_chars += std.text.char_count(item.text)
         captured_ys.push(item.y)
     }
@@ -228,7 +228,7 @@ pub fn wide_table_sparse_prefix_undercount(markdown: str) -> bool {
     let empty_count: u64 = 0
     let empty_idx: u64 = 0
     for ci in 0..raw_cols {
-        if header[ci].trim().len() == 0 {
+        if header[ci].trim_view().len() == 0 {
             empty_count += 1
             empty_idx = ci
         }
@@ -242,7 +242,7 @@ pub fn wide_table_sparse_prefix_undercount(markdown: str) -> bool {
     for ri in 1..rows.len() {
         let row = rows[ri]
         let all_empty = for ci in 0..row.len() {
-            if row[ci].trim().len() > 0 { break false }
+            if row[ci].trim_view().len() > 0 { break false }
         } else { true }
         if all_empty { continue }
         data_rows += 1
@@ -250,7 +250,7 @@ pub fn wide_table_sparse_prefix_undercount(markdown: str) -> bool {
         let take_n = if prefix_end > 1u64 { prefix_end - 1u64 } else { 0u64 }
         for ci in 1..row.len() {
             if ci - 1u64 >= take_n { break }
-            if row[ci].trim().len() == 0 { empty_prefix_cells += 1 }
+            if row[ci].trim_view().len() == 0 { empty_prefix_cells += 1 }
         }
         if empty_prefix_cells >= 2u64 { sparse_prefix_rows += 1 }
     }
@@ -280,7 +280,7 @@ pub fn text_cluster_column_undercount(items: [TextItem], shape: MarkdownTableSha
 pub fn x_cluster_item_counts(items: [TextItem]) -> Vec<u64> {
     let xs: Vec<f32> = []
     for i in 0..items.len() {
-        if items[i].text.trim().len() > 0 { xs.push(items[i].x) }
+        if items[i].text.trim_view().len() > 0 { xs.push(items[i].x) }
     }
     if xs.len() == 0u64 { return [] }
     xs.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
@@ -402,7 +402,7 @@ pub fn numbered_rowspan_hierarchy_needs_ocr(markdown: str) -> bool {
     for ri in 1..rows.len() {
         let row = rows[ri]
         if row.len() > 0u64 && starts_with_numbered_label(row[0]) { numbered_group_rows += 1 }
-        if row.len() > 1u64 && row[0].trim().len() == 0u64 && compact_title_like_cell(row[1]) { blank_first_subrows += 1 }
+        if row.len() > 1u64 && row[0].trim_view().len() == 0u64 && compact_title_like_cell(row[1]) { blank_first_subrows += 1 }
     }
     numbered_group_rows >= 2u64 && blank_first_subrows >= 2u64
 }
@@ -465,7 +465,7 @@ pub fn looks_like_partial_table_ex(markdown: str, layout_assisted: bool) -> bool
                 let shares_spacer = false
                 if layout_assisted && layout_assisted_empty_header_has_dense_body(markdown, n_cols) {
                     for idx in 0..data_inner.len() {
-                        if data_inner[idx].trim().len() == 0u64 && region_contains_u64(header_empty_indices, idx) {
+                        if data_inner[idx].trim_view().len() == 0u64 && region_contains_u64(header_empty_indices, idx) {
                             shares_spacer = true
                             break
                         }
@@ -546,7 +546,7 @@ pub fn layout_assisted_empty_header_has_dense_body(markdown: str, n_cols: u64) -
         let row = rows[ri]
         let filled: u64 = 0
         for ci in 0..row.len() {
-            if row[ci].trim().len() > 0u64 { filled += 1 }
+            if row[ci].trim_view().len() > 0u64 { filled += 1 }
         }
         if filled == 0u64 { continue }
         data_row_count += 1
@@ -594,7 +594,7 @@ pub fn markdown_table_body_is_dense(markdown: str) -> bool {
         let row = rows[ri]
         let filled: u64 = 0
         for ci in 0..row.len() {
-            if row[ci].trim().len() > 0u64 { filled += 1 }
+            if row[ci].trim_view().len() > 0u64 { filled += 1 }
         }
         if filled == 0u64 { continue }
         data_row_count += 1

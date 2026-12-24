@@ -76,7 +76,7 @@ test "content_stream: separated runs require disjoint clips containing advances"
 test "content_stream: clip tracker intersects, restores, and abstains on text clip" {
     let st = InterpState.default()
     let re_ops: Vec<Operand> = [.Num(0.0), .Num(0.0), .Num(100.0), .Num(100.0)]
-    observe_clip(mut st, "re", re_ops.clone())
+    observe_clip(mut st, "re", re_ops)
     observe_clip(mut st, "W", [])
     observe_clip(mut st, "n", [])
     let .Some(r1) = clip_rect_of(st) else { assert false; return }

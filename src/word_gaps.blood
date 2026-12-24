@@ -3,13 +3,12 @@ namespace pdf_inspector
 // Word gaps written as character spacing, and letter gaps written as TJ
 // offsets. Ported from reference/pdf-inspector/src/extractor/word_gaps.rs.
 
-pub fn word_gap_threshold(font_info: Option<FontInfo>) -> f32 {
-    match font_info {
-        .Some(fi) => {
-            let space_em = fi.space_width.to_f32() * fi.units_scale
-            std.f32.max(space_em * 1000.0 * 0.4, 80.0)
-        },
-        .None => 120.0,
+pub fn word_gap_threshold(font_info: FontInfo, has_font: bool) -> f32 {
+    if has_font {
+        let space_em = font_info.space_width.to_f32() * font_info.units_scale
+        std.f32.max(space_em * 1000.0 * 0.4, 80.0)
+    } else {
+        120.0
     }
 }
 
@@ -73,16 +72,14 @@ pub struct WordGapCandidate {
 pub fn word_gap_candidate(
     raw: [u8],
     text: str,
-    font_info: Option<FontInfo>,
+    font_info: FontInfo,
+    has_font: bool,
     font_size: f32,
     char_spacing: f32,
     word_spacing: f32,
     threshold: f32,
 ) -> Option<WordGapCandidate> {
-    let is_cid = match font_info {
-        .Some(fi) => fi.is_cid,
-        .None => false,
-    }
+    let is_cid = if has_font { font_info.is_cid } else { false }
     let code_len: u64 = if is_cid { 2u64 } else { 1u64 }
     if font_size <= 0.0 || raw.len() % code_len != 0 { return .None }
     let codes: Vec<Vec<u8>> = []
@@ -101,10 +98,7 @@ pub fn word_gap_candidate(
         if spacing_is_word_gap(spacing, font_size, threshold) { any_gap = true; break }
     }
     if !any_gap { return .None }
-    let font = match font_info {
-        .Some(fi) => fi,
-        .None => FontInfo.default(),
-    }
+    let font = font_info
     let labels: Vec<str> = []
     let concat = ""
     for ci in 0..codes.len() {
@@ -182,7 +176,8 @@ pub fn PendingWordGaps.for_shown_string(
     item: u64,
     raw: [u8],
     text: str,
-    font_info: Option<FontInfo>,
+    font_info: FontInfo,
+    has_font: bool,
     font_size: f32,
     char_spacing: f32,
     word_spacing: f32,
@@ -190,8 +185,8 @@ pub fn PendingWordGaps.for_shown_string(
     ctm: [f32; 6],
     horizontal_scale: f32,
 ) -> Option<PendingWordGaps> {
-    let threshold = word_gap_threshold(font_info)
-    let .Some(candidate) = word_gap_candidate(raw, text, font_info, font_size, char_spacing, word_spacing, threshold) else { return .None }
+    let threshold = word_gap_threshold(font_info, has_font)
+    let .Some(candidate) = word_gap_candidate(raw, text, font_info, has_font, font_size, char_spacing, word_spacing, threshold) else { return .None }
     .Some(PendingWordGaps.new(
         item,
         expand_ligatures(candidate.spaced_text),
@@ -220,8 +215,9 @@ pub fn PendingWordGaps.resolve(p: PendingWordGaps, mut items: Vec<TextItem>, nex
     }
 }
 
-pub fn is_dependent_sign(raw: [u8], font_info: Option<FontInfo>) -> bool {
-    let .Some(fi) = font_info else { return false }
+pub fn is_dependent_sign(raw: [u8], font_info: FontInfo, has_font: bool) -> bool {
+    if !has_font { return false }
+    let fi = font_info
     let code_len: u64 = if fi.is_cid { 2u64 } else { 1u64 }
     if raw.len() % code_len != 0 { return false }
     let n = raw.len() / code_len
@@ -239,11 +235,8 @@ pub fn is_dependent_sign(raw: [u8], font_info: Option<FontInfo>) -> bool {
     true
 }
 
-pub fn is_single_glyph(raw: [u8], font_info: Option<FontInfo>) -> bool {
-    let code_len: u64 = match font_info {
-        .Some(fi) => if fi.is_cid { 2u64 } else { 1u64 },
-        .None => 1u64,
-    }
+pub fn is_single_glyph(raw: [u8], font_info: FontInfo, has_font: bool) -> bool {
+    let code_len: u64 = if has_font { if font_info.is_cid { 2u64 } else { 1u64 } } else { 1u64 }
     raw.len() == code_len
 }
 
@@ -277,14 +270,14 @@ priv fn tj_is_letters(el: Option<TjElement>) -> bool {
     }
 }
 
-pub fn tj_tracking(array: Vec<Operand>, font_info: Option<FontInfo>, space_threshold: f32) -> Option<f32> {
+pub fn tj_tracking(array: [Operand], font_info: FontInfo, has_font: bool, space_threshold: f32) -> Option<f32> {
     let elements: Vec<TjElement> = []
     for i in 0..array.len() {
         match array[i] {
             .Num(n) => elements.push(.Offset(n.to_f32())),
             .Str(raw) => {
                 if raw.len() == 0 { continue }
-                let sign = is_dependent_sign(raw.clone(), font_info)
+                let sign = is_dependent_sign(raw, font_info, has_font)
                 elements.push(.Str { raw: raw.clone(), sign })
             },
             _ => {},
@@ -335,7 +328,7 @@ pub fn tj_tracking(array: Vec<Operand>, font_info: Option<FontInfo>, space_thres
                 numbers_since_string += 1
             },
             .Str { raw, .. } => {
-                if !is_single_glyph(raw.clone(), font_info) { return .None }
+                if !is_single_glyph(raw, font_info, has_font) { return .None }
                 if strings.len() > 0 {
                     if numbers_since_string > 1 { return .None }
                     gaps.push(pending)
@@ -357,10 +350,7 @@ pub fn tj_tracking(array: Vec<Operand>, font_info: Option<FontInfo>, space_thres
     let tracking = lower_median(letter_gaps)
     let tracking_max = std.f32.min(space_threshold * 3.0, 450.0)
     if tracking < space_threshold * 0.5 || tracking > tracking_max { return .None }
-    let font = match font_info {
-        .Some(fi) => fi,
-        .None => FontInfo.default(),
-    }
+    let font = font_info
     let texts: Vec<str> = []
     let letters: u64 = 0
     let punctuation: u64 = 0

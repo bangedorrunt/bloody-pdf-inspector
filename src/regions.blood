@@ -131,7 +131,7 @@ pub fn extract_text_in_regions_mem_with_options(
         let items = page_data.items.clone()
         let coords_rotated = page_data.rotation
         let has_visible_text = for i in 0..items.len() {
-            if !(items[i].item_type is .Image) && items[i].text.trim().len() > 0u64 { break true }
+            if !(items[i].item_type is .Image) && items[i].text.trim_view().len() > 0u64 { break true }
         } else { false }
         if !has_visible_text {
             let analysis = analyze_page(mut d, page)
@@ -209,10 +209,10 @@ pub fn extract_text_in_regions_mem_with_options(
             } else {
                 .None
             }
-            let lost_to_neighbor = text.trim().len() == 0u64 && ocr_reason is .None
+            let lost_to_neighbor = text.trim_view().len() == 0u64 && ocr_reason is .None
                 && assigned_count == 0u64 && had_candidates[k]
             let needs_ocr = !lost_to_neighbor
-                && (ocr_reason is .Some(_) || text.trim().len() == 0u64 || is_garbage_text(text))
+                && (ocr_reason is .Some(_) || text.trim_view().len() == 0u64 || is_garbage_text(text))
             page_results.push(RegionText { text, needs_ocr, ocr_reason })
         }
         results.push(PageRegionResult { page: page_0idx, regions: page_results })
@@ -506,7 +506,7 @@ pub fn evaluate_table_candidate(
     line_region_has_vertical_rules: bool,
 ) -> Option<TableCandidate> {
     let md = table_to_markdown(table)
-    if md.trim().len() == 0u64 { return .None }
+    if md.trim_view().len() == 0u64 { return .None }
     if is_garbage_text(md) || is_cid_garbage(md) || detect_encoding_issues(md) || looks_like_partial_table_ex(md, true) {
         return .None
     }
