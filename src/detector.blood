@@ -135,36 +135,165 @@ priv fn add_unique(mut chars: Vec<u8>, b: u8) {
     chars.push(b)
 }
 
-pub fn analyze_page(mut d: PdfDoc, page: pdf.PageInfo) -> PageAnalysis {
-    let a = PageAnalysis.default()
-    let fonts = build_page_fonts(mut d, page)
-    let entries = page_font_entries(mut d, page)
-    let content = page_content_bytes(mut d, page)
-    let ops = tokenize(content)
-    let box = page_box(mut d, page)
-    let page_area = std.f32.max(1.0, (box.2 - box.0) * (box.3 - box.1))
-    let unique: Vec<u8> = []
-    let used_font_names: Vec<str> = []
-    let ctm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
-    let ctm_stack: Vec<[f32; 6]> = []
-    let render_mode: i32 = 0
-    let mode_stack: Vec<i32> = []
-    let current_font: str = ""
-    let image_draw_area: f32 = 0.0
-    let image_draws: u32 = 0
-    let decoded_alnum: u64 = 0
-    let decoded_distinct: Vec<u8> = []
-    let through_cid_cmap = false
+pub struct ScanSaved {
+    pub ctm: [f32; 6]
+    pub render_mode: i32
+    pub fill_is_white: bool
+    pub current_font: str
+    pub current_font_id: Option<pdf.ObjId>
+    pub clip: (f32, f32, f32, f32)
+}
 
+pub struct DetectScan {
+    pub text_ops: u32
+    pub executed_text_ops: u32
+    pub hidden_text_ops: u32
+    pub image_count: u32
+    pub image_draw_area: f32
+    pub path_ops: u32
+    pub font_changes: u32
+    pub unique: Vec<u8>
+    pub used_font_ids: Vec<pdf.ObjId>
+    pub font_infos: Vec<(pdf.ObjId, FontInfo)>
+    pub decoded_alnum: u64
+    pub decoded_distinct: Vec<u8>
+    pub through_cid_cmap: bool
+    pub has_inline_image: bool
+    pub render_mode: i32
+    pub ctm: [f32; 6]
+    pub fill_is_white: bool
+    pub current_font: str
+    pub current_font_id: Option<pdf.ObjId>
+    pub state_stack: Vec<ScanSaved>
+    pub visited_forms: Vec<pdf.ObjId>
+    pub depth: u64
+    pub clip: (f32, f32, f32, f32)
+}
+
+pub fn DetectScan.default(box: (f32, f32, f32, f32)) -> DetectScan {
+    DetectScan {
+        text_ops: 0, executed_text_ops: 0, hidden_text_ops: 0, image_count: 0,
+        image_draw_area: 0.0, path_ops: 0, font_changes: 0, unique: [],
+        used_font_ids: [], font_infos: [], decoded_alnum: 0, decoded_distinct: [],
+        through_cid_cmap: false, has_inline_image: false, render_mode: 0,
+        ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], fill_is_white: false, current_font: "",
+        current_font_id: .None, state_stack: [], visited_forms: [], depth: 0, clip: box,
+    }
+}
+
+priv fn font_entries_from_resources(mut d: PdfDoc, res_id: pdf.ObjId) -> Vec<(str, pdf.ObjId)> {
+    let entries: Vec<(str, pdf.ObjId)> = []
+    let .Some(font_dict) = dict_get_dict(mut d, res_id, "Font") else { return entries }
+    let rid = pdf.resolve_obj(d.data, mut d.doc, font_dict) ?? font_dict
+    match pdf.arena_get(d.doc.arena, rid) {
+        .Dict { start, len } => {
+            let ents = d.doc.arena.entries.view_of()
+            let s = start.to_u64()
+            let n = len.to_u64()
+            if s <= ents.len() && n <= ents.len() - s {
+                for i in 0..n {
+                    let e = ents[s + i]
+                    let key = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), e.key)
+                    entries.push((key, e.val))
+                }
+            }
+        },
+        _ => {},
+    }
+    entries
+}
+
+priv fn build_fonts_from_entries(mut d: PdfDoc, entries: Vec<(str, pdf.ObjId)>) -> Vec<FontInfo> {
+    let out: Vec<FontInfo> = []
+    for i in 0..entries.len() {
+        let name = entries[i].0.clone()
+        let val = entries[i].1
+        let fid = pdf.resolve_obj(d.data, mut d.doc, val) ?? val
+        if pdf.arena_get(d.doc.arena, fid) is .Dict { .. } {
+            out.push(parse_font(mut d, name, fid))
+        }
+    }
+    out
+}
+
+priv fn scan_add_image_area(mut sc: DetectScan) {
+    let x0 = sc.ctm[4]
+    let y0 = sc.ctm[5]
+    let x1 = sc.ctm[0] + sc.ctm[4]
+    let y1 = sc.ctm[1] + sc.ctm[5]
+    let x2 = sc.ctm[2] + sc.ctm[4]
+    let y2 = sc.ctm[3] + sc.ctm[5]
+    let x3 = sc.ctm[0] + sc.ctm[2] + sc.ctm[4]
+    let y3 = sc.ctm[1] + sc.ctm[3] + sc.ctm[5]
+    let xmin = std.f32.max(sc.clip.0, std.f32.min(std.f32.min(x0, x1), std.f32.min(x2, x3)))
+    let xmax = std.f32.min(sc.clip.2, std.f32.max(std.f32.max(x0, x1), std.f32.max(x2, x3)))
+    let ymin = std.f32.max(sc.clip.1, std.f32.min(std.f32.min(y0, y1), std.f32.min(y2, y3)))
+    let ymax = std.f32.min(sc.clip.3, std.f32.max(std.f32.max(y0, y1), std.f32.max(y2, y3)))
+    if xmax > xmin && ymax > ymin {
+        sc.image_draw_area += (xmax - xmin) * (ymax - ymin)
+    }
+}
+
+priv fn scan_show_bytes(raw: Vec<u8>, font: Option<FontInfo>, mut sc: DetectScan) {
+    for i in 0..raw.len() { add_unique(mut sc.unique, raw[i]) }
+    if font is .Some(fi) {
+        if fi.is_cid && fi.to_unicode is .Some(cmap) {
+            sc.through_cid_cmap = true
+            let (text, _) = cmap.decode(raw)
+            for c in text.chars() {
+                if is_alnum_cp(c) {
+                    sc.decoded_alnum += 1
+                    let b = (c & 0xFFu32).to_u8()
+                    let seen = false
+                    for k in 0..sc.decoded_distinct.len() { if sc.decoded_distinct[k] == b { seen = true; break } }
+                    if !seen { sc.decoded_distinct.push(b) }
+                }
+            }
+        }
+    }
+}
+
+priv fn scan_font_info(sc: DetectScan, font_id: Option<pdf.ObjId>) -> Option<FontInfo> {
+    let .Some(fid) = font_id else { return .None }
+    for i in 0..sc.font_infos.len() {
+        if sc.font_infos[i].0 == fid { return .Some(sc.font_infos[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn scan_content_ops(
+    mut d: PdfDoc,
+    ops: Vec<Op>,
+    fonts: Vec<FontInfo>,
+    entries: Vec<(str, pdf.ObjId)>,
+    resources: Option<pdf.ObjId>,
+    box: (f32, f32, f32, f32),
+    mut sc: DetectScan,
+) {
     for oi in 0..ops.len() {
         let op = ops[oi]
         let name = op.operator
         let operands = op.operands
         match name {
-            "q" => { ctm_stack.push(ctm); mode_stack.push(render_mode) },
+            "q" => {
+                sc.state_stack.push(ScanSaved {
+                    ctm: sc.ctm, render_mode: sc.render_mode, fill_is_white: sc.fill_is_white,
+                    current_font: sc.current_font.clone(), current_font_id: sc.current_font_id, clip: sc.clip,
+                })
+            },
             "Q" => {
-                if ctm_stack.len() > 0 { ctm = ctm_stack.pop() ?? ctm }
-                if mode_stack.len() > 0 { render_mode = mode_stack.pop() ?? 0 }
+                if sc.state_stack.len() > 0 {
+                    let sv = sc.state_stack.pop() ?? ScanSaved {
+                        ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], render_mode: 0, fill_is_white: false,
+                        current_font: "", current_font_id: .None, clip: box,
+                    }
+                    sc.ctm = sv.ctm
+                    sc.render_mode = sv.render_mode
+                    sc.fill_is_white = sv.fill_is_white
+                    sc.current_font = sv.current_font
+                    sc.current_font_id = sv.current_font_id
+                    sc.clip = sv.clip
+                }
             },
             "cm" => {
                 if operands.len() >= 6 {
@@ -173,47 +302,90 @@ pub fn analyze_page(mut d: PdfDoc, page: pdf.PageInfo) -> PageAnalysis {
                         operand_num(operands[2]) ?? 0.0, operand_num(operands[3]) ?? 1.0,
                         operand_num(operands[4]) ?? 0.0, operand_num(operands[5]) ?? 0.0,
                     ]
-                    ctm = multiply_matrices(m, ctm)
+                    sc.ctm = multiply_matrices(m, sc.ctm)
                 }
             },
-            "BT" => { render_mode = 0 },
+            "g" => {
+                if operands.len() >= 1 {
+                    if operand_num(operands[0]) is .Some(g) { sc.fill_is_white = g > 0.95 }
+                }
+            },
+            "rg" => {
+                if operands.len() >= 3 {
+                    let r = operand_num(operands[0]) ?? 0.0
+                    let g = operand_num(operands[1]) ?? 0.0
+                    let b = operand_num(operands[2]) ?? 0.0
+                    sc.fill_is_white = r > 0.95 && g > 0.95 && b > 0.95
+                }
+            },
+            "k" => {
+                if operands.len() >= 4 {
+                    let c = operand_num(operands[0]) ?? 1.0
+                    let m = operand_num(operands[1]) ?? 1.0
+                    let y = operand_num(operands[2]) ?? 1.0
+                    let k = operand_num(operands[3]) ?? 1.0
+                    sc.fill_is_white = c < 0.05 && m < 0.05 && y < 0.05 && k < 0.05
+                }
+            },
+            "BT" => { sc.render_mode = 0 },
             "Tr" => {
                 if operands.len() >= 1 {
-                    if operand_num(operands[0]) is .Some(v) { render_mode = v.to_i32() }
+                    if operand_num(operands[0]) is .Some(v) { sc.render_mode = v.to_i32() }
                 }
             },
             "Tf" => {
                 if operands.len() >= 2 {
                     if operand_name(operands[0]) is .Some(n) {
-                        current_font = n.clone()
-                        let seen = false
-                        for k in 0..used_font_names.len() { if used_font_names[k] == n { seen = true; break } }
-                        if !seen { used_font_names.push(n) }
-                        a.font_change_count += 1
+                        sc.current_font = n.clone()
+                        sc.font_changes += 1
+                        let fid: Option<pdf.ObjId> = .None
+                        for k in 0..entries.len() {
+                            if entries[k].0 == n {
+                                let val = entries[k].1
+                                fid = .Some(pdf.resolve_obj(d.data, mut d.doc, val) ?? val)
+                                break
+                            }
+                        }
+                        sc.current_font_id = fid
+                        if fid is .Some(id) {
+                            let seen = false
+                            for k in 0..sc.used_font_ids.len() { if sc.used_font_ids[k] == id { seen = true; break } }
+                            if !seen {
+                                sc.used_font_ids.push(id)
+                                if pdf.arena_get(d.doc.arena, id) is .Dict { .. } {
+                                    let fi = parse_font(mut d, n, id)
+                                    sc.font_infos.push((id, fi))
+                                }
+                            }
+                        }
                     }
                 }
             },
             "Tj" | "'" | "\"" => {
-                a.text_operator_count += 1
-                a.executed_text_operator_count += 1
-                if render_mode == 3 { a.invisible_text_operator_count += 1 }
+                sc.text_ops += 1
+                sc.executed_text_ops += 1
+                if sc.render_mode == 3 || sc.render_mode == 7 { sc.hidden_text_ops += 1 }
                 let idx: i64 = if name == "Tj" { 0 } else if name == "'" { 0 } else { 2 }
                 if idx >= 0 && operands.len().to_i64() > idx {
                     if operand_bytes(operands[idx.to_u64()]) is .Some(raw) {
-                        collect_show_bytes(raw, fonts, current_font, mut unique, mut decoded_alnum, mut decoded_distinct, mut through_cid_cmap)
+                        let fi = scan_font_info(sc, sc.current_font_id)
+                        scan_show_bytes(raw, fi, mut sc)
                     }
                 }
             },
             "TJ" => {
-                a.text_operator_count += 1
-                a.executed_text_operator_count += 1
-                if render_mode == 3 { a.invisible_text_operator_count += 1 }
+                sc.text_ops += 1
+                sc.executed_text_ops += 1
+                if sc.render_mode == 3 || sc.render_mode == 7 { sc.hidden_text_ops += 1 }
                 if operands.len() >= 1 {
                     match operands[0] {
                         .Array(arr) => {
                             for k in 0..arr.len() {
                                 match arr[k] {
-                                    .Str(raw) => collect_show_bytes(raw, fonts, current_font, mut unique, mut decoded_alnum, mut decoded_distinct, mut through_cid_cmap),
+                                    .Str(raw) => {
+                                        let fi = scan_font_info(sc, sc.current_font_id)
+                                        scan_show_bytes(raw, fi, mut sc)
+                                    },
                                     _ => {},
                                 }
                             }
@@ -225,29 +397,63 @@ pub fn analyze_page(mut d: PdfDoc, page: pdf.PageInfo) -> PageAnalysis {
             "Do" => {
                 if operands.len() >= 1 {
                     if operand_name(operands[0]) is .Some(xname) {
-                        if page.inh_resources is .Some(res_id) {
-                            if dict_get_dict(mut d, res_id, "XObject") is .Some(xd) {
-                                if dict_get(mut d, xd, xname) is .Some(xid0) {
-                                    let xid = pdf.resolve_obj(d.data, mut d.doc, xid0) ?? xid0
-                                    if pdf.arena_get(d.doc.arena, xid) is .Stream { .. } {
-                                        let subtype = dict_get_name(mut d, xid, "Subtype") ?? ""
-                                        if subtype == "Image" {
-                                            a.image_count += 1
-                                            image_draws += 1
-                                            let x0 = ctm[4]
-                                            let y0 = ctm[5]
-                                            let x1 = ctm[0] + ctm[4]
-                                            let y1 = ctm[1] + ctm[5]
-                                            let x2 = ctm[2] + ctm[4]
-                                            let y2 = ctm[3] + ctm[5]
-                                            let x3 = ctm[0] + ctm[2] + ctm[4]
-                                            let y3 = ctm[1] + ctm[3] + ctm[5]
-                                            let xmin = std.f32.max(box.0, std.f32.min(std.f32.min(x0, x1), std.f32.min(x2, x3)))
-                                            let xmax = std.f32.min(box.2, std.f32.max(std.f32.max(x0, x1), std.f32.max(x2, x3)))
-                                            let ymin = std.f32.max(box.1, std.f32.min(std.f32.min(y0, y1), std.f32.min(y2, y3)))
-                                            let ymax = std.f32.min(box.3, std.f32.max(std.f32.max(y0, y1), std.f32.max(y2, y3)))
-                                            if xmax > xmin && ymax > ymin {
-                                                image_draw_area += (xmax - xmin) * (ymax - ymin)
+                        let xobj_dict: Option<pdf.ObjId> = if resources is .Some(res_id) {
+                            dict_get_dict(mut d, res_id, "XObject")
+                        } else { .None }
+                        if xobj_dict is .Some(xd) {
+                            if dict_get(mut d, xd, xname) is .Some(xid0) {
+                                let xid = pdf.resolve_obj(d.data, mut d.doc, xid0) ?? xid0
+                                if pdf.arena_get(d.doc.arena, xid) is .Stream { .. } {
+                                    let subtype = dict_get_name(mut d, xid, "Subtype") ?? ""
+                                    if subtype == "Image" {
+                                        sc.image_count += 1
+                                        scan_add_image_area(mut sc)
+                                    } else if subtype == "Form" {
+                                        let seen = false
+                                        for k in 0..sc.visited_forms.len() { if sc.visited_forms[k] == xid { seen = true; break } }
+                                        if !seen && sc.depth < 8 {
+                                            if stream_bytes(mut d, xid) is .Ok(bytes) {
+                                                sc.visited_forms.push(xid)
+                                                let form_ops = tokenize(bytes)
+                                                let form_res = dict_get_dict(mut d, xid, "Resources")
+                                                let form_resources: Option<pdf.ObjId> = if form_res is .Some(fr) { .Some(fr) } else { resources }
+                                                let form_entries: Vec<(str, pdf.ObjId)> = if form_res is .Some(fr) { font_entries_from_resources(mut d, fr) } else { entries.clone() }
+                                                let form_fonts: Vec<FontInfo> = if form_res is .Some(fr) { build_fonts_from_entries(mut d, form_entries.clone()) } else { fonts.clone() }
+                                                let saved_ctm = sc.ctm
+                                                let saved_clip = sc.clip
+                                                if dict_get_array(mut d, xid, "Matrix") is .Some(mx) && mx.len() >= 6 {
+                                                    let m: [f32; 6] = [
+                                                        obj_f32(mut d, mx[0]) ?? 1.0, obj_f32(mut d, mx[1]) ?? 0.0,
+                                                        obj_f32(mut d, mx[2]) ?? 0.0, obj_f32(mut d, mx[3]) ?? 1.0,
+                                                        obj_f32(mut d, mx[4]) ?? 0.0, obj_f32(mut d, mx[5]) ?? 0.0,
+                                                    ]
+                                                    sc.ctm = multiply_matrices(m, sc.ctm)
+                                                }
+                                                if dict_get_array(mut d, xid, "BBox") is .Some(bb) && bb.len() >= 4 {
+                                                    let bx0 = obj_f32(mut d, bb[0]) ?? 0.0
+                                                    let by0 = obj_f32(mut d, bb[1]) ?? 0.0
+                                                    let bx1 = obj_f32(mut d, bb[2]) ?? 0.0
+                                                    let by1 = obj_f32(mut d, bb[3]) ?? 0.0
+                                                    let p0 = transform_point(bx0, by0, sc.ctm)
+                                                    let p1 = transform_point(bx1, by0, sc.ctm)
+                                                    let p2 = transform_point(bx0, by1, sc.ctm)
+                                                    let p3 = transform_point(bx1, by1, sc.ctm)
+                                                    let fx0 = std.f32.min(std.f32.min(p0.0, p1.0), std.f32.min(p2.0, p3.0))
+                                                    let fx1 = std.f32.max(std.f32.max(p0.0, p1.0), std.f32.max(p2.0, p3.0))
+                                                    let fy0 = std.f32.min(std.f32.min(p0.1, p1.1), std.f32.min(p2.1, p3.1))
+                                                    let fy1 = std.f32.max(std.f32.max(p0.1, p1.1), std.f32.max(p2.1, p3.1))
+                                                    let nx0 = std.f32.max(sc.clip.0, fx0)
+                                                    let ny0 = std.f32.max(sc.clip.1, fy0)
+                                                    let nx1 = std.f32.min(sc.clip.2, fx1)
+                                                    let ny1 = std.f32.min(sc.clip.3, fy1)
+                                                    if nx1 > nx0 && ny1 > ny0 { sc.clip = (nx0, ny0, nx1, ny1) } else { sc.clip = (0.0, 0.0, 0.0, 0.0) }
+                                                }
+                                                sc.depth += 1
+                                                scan_content_ops(mut d, form_ops, form_fonts, form_entries, form_resources, box, mut sc)
+                                                sc.depth -= 1
+                                                sc.ctm = saved_ctm
+                                                sc.clip = saved_clip
+                                                let _ = sc.visited_forms.pop() ?? xid
                                             }
                                         }
                                     }
@@ -257,54 +463,159 @@ pub fn analyze_page(mut d: PdfDoc, page: pdf.PageInfo) -> PageAnalysis {
                     }
                 }
             },
+            "BI" => {
+                sc.image_count += 1
+                sc.has_inline_image = true
+                scan_add_image_area(mut sc)
+            },
             "m" | "l" | "c" | "v" | "y" | "re" | "h" | "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n" => {
-                a.path_op_count += 1
+                sc.path_ops += 1
             },
             _ => {},
         }
     }
+}
+
+priv fn cid_values_look_like_unicode(mut d: PdfDoc, cid_id: pdf.ObjId) -> bool {
+    let .Some(w) = dict_get_array(mut d, cid_id, "W") else { return false }
+    let seen: Vec<u16> = []
+    let i: u64 = 0
+    while i < w.len() && seen.len() < 65536u64 {
+        if obj_int(mut d, w[i]) is .Some(cid) {
+            let start = cid.to_u16()
+            if i + 1 < w.len() {
+                if obj_array_items(mut d, w[i + 1]) is .Some(widths) {
+                    for j in 0..widths.len() {
+                        if seen.len() >= 65536u64 { break }
+                        let c = start.wrapping_add(j.to_u16())
+                        let dup = false
+                        for k in 0..seen.len() { if seen[k] == c { dup = true; break } }
+                        if !dup { seen.push(c) }
+                    }
+                    i += 2
+                } else if i + 2 < w.len() {
+                    if obj_int(mut d, w[i + 1]) is .Some(cid_end) {
+                        let end = cid_end.to_u16()
+                        if end >= start {
+                            let c = start
+                            while c <= end && seen.len() < 65536u64 {
+                                let dup = false
+                                for k in 0..seen.len() { if seen[k] == c { dup = true; break } }
+                                if !dup { seen.push(c) }
+                                if c == 65535u16 { break }
+                                c += 1
+                            }
+                        }
+                    }
+                    i += 3
+                } else { i += 1 }
+            } else {
+                let dup = false
+                for k in 0..seen.len() { if seen[k] == start { dup = true; break } }
+                if !dup { seen.push(start) }
+                i += 1
+            }
+        } else { i += 1 }
+    }
+    if seen.len() == 0 { return false }
+    seen.sort()
+    let median = seen[seen.len() / 2]
+    median >= 0x41u16
+}
+
+priv fn font_program_has_cmap(program: [u8]) -> bool {
+    let subs = ttf_cmap_subtables(program)
+    for i in 0..subs.len() {
+        let sub = subs[i]
+        let unicode = sub.platform_id == 0u16
+            || (sub.platform_id == 3u16 && (sub.encoding_id == 1u16 || sub.encoding_id == 10u16 || sub.encoding_id == 0u16))
+        if !unicode { continue }
+        if sub.format == 4u16 || sub.format == 12u16 || sub.format == 6u16 || sub.format == 0u16 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn identity_h_font_has_fallback(mut d: PdfDoc, font_id: pdf.ObjId) -> bool {
+    let .Some(desc) = dict_get_array(mut d, font_id, "DescendantFonts") else { return false }
+    if desc.len() == 0 { return false }
+    let cid_id = pdf.resolve_obj(d.data, mut d.doc, desc[0]) ?? desc[0]
+    if !(pdf.arena_get(d.doc.arena, cid_id) is .Dict { .. }) { return false }
+    if cid_values_look_like_unicode(mut d, cid_id) { return true }
+    if dict_get_dict(mut d, cid_id, "FontDescriptor") is .Some(fd) {
+        let ff: Option<pdf.ObjId> = if dict_get(mut d, fd, "FontFile2") is .Some(id) {
+            .Some(pdf.resolve_obj(d.data, mut d.doc, id) ?? id)
+        } else if dict_get(mut d, fd, "FontFile3") is .Some(id) {
+            .Some(pdf.resolve_obj(d.data, mut d.doc, id) ?? id)
+        } else { .None }
+        if ff is .Some(ffid) {
+            if stream_bytes(mut d, ffid) is .Ok(program) {
+                if font_program_has_cmap(program) { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn analyze_page(mut d: PdfDoc, page: pdf.PageInfo) -> PageAnalysis {
+    let a = PageAnalysis.default()
+    let fonts = build_page_fonts(mut d, page)
+    let entries = page_font_entries(mut d, page)
+    let content = page_content_bytes(mut d, page)
+    let ops = tokenize(content)
+    let box = page_box(mut d, page)
+    let page_area = std.f32.max(1.0, (box.2 - box.0) * (box.3 - box.1))
+    let sc = DetectScan.default(box)
+    scan_content_ops(mut d, ops, fonts, entries, page.inh_resources, box, mut sc)
     let (found_images, total_area, has_template) = analyze_page_images(mut d, page)
-    a.has_images = a.image_count > 0 || found_images
+    a.text_operator_count = sc.text_ops
+    a.executed_text_operator_count = sc.executed_text_ops
+    a.invisible_text_operator_count = sc.hidden_text_ops
+    a.image_count = sc.image_count
+    a.has_images = sc.image_count > 0 || found_images
     a.total_image_area = total_area
     a.has_template_image = has_template
-    a.has_covering_image = image_draw_area >= page_area * 0.5
-    a.has_invisible_text_layer = a.text_operator_count > 0
-        && a.invisible_text_operator_count == a.text_operator_count
+    a.has_covering_image = sc.image_draw_area >= page_area * 0.5
+    a.has_invisible_text_layer = sc.executed_text_ops > 0
+        && sc.hidden_text_ops == sc.executed_text_ops
         && a.has_covering_image
-    a.unique_text_chars = unique.len().to_u32()
+    a.unique_text_chars = sc.unique.len().to_u32()
     let alnum: u32 = 0
-    for i in 0..unique.len() {
-        let b = unique[i]
+    for i in 0..sc.unique.len() {
+        let b = sc.unique[i]
         if (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') { alnum += 1 }
     }
     a.unique_alphanum_chars = alnum
+    a.path_op_count = sc.path_ops
+    a.font_change_count = sc.font_changes
     a.has_vector_text = a.path_op_count >= 1000
         && a.path_op_count.to_u64() > a.text_operator_count.to_u64() * 200u64
         && alnum < 30u32
-    if a.has_vector_text && through_cid_cmap {
-        if decoded_distinct.len() >= 30 && decoded_alnum * 100u64 >= a.path_op_count.to_u64() {
+    if a.has_vector_text && sc.through_cid_cmap {
+        if sc.decoded_distinct.len() >= 30 && sc.decoded_alnum * 100u64 >= a.path_op_count.to_u64() {
             a.has_vector_text = false
         }
     }
-    // Font-based signals.
+    // Font-based signals over the fonts actually used (page + forms).
     let has_identity_h = false
     let has_other_decodable = false
     let has_type3 = false
-    let all_type3 = used_font_names.len() > 0
+    let all_type3 = sc.used_font_ids.len() > 0
     let any_decodable = false
-    for ui in 0..used_font_names.len() {
-        let fname = used_font_names[ui]
-        let .Some(fi) = find_font(fonts, fname) else { continue }
+    for ui in 0..sc.used_font_ids.len() {
+        let fid = sc.used_font_ids[ui]
+        let .Some(fi) = scan_font_info(sc, .Some(fid)) else { continue }
         if fi.subtype == "Type0" {
-            let is_identity = false
-            if font_id_for(mut d, entries, fname) is .Some(fid) {
-                let enc = dict_get_name(mut d, fid, "Encoding") ?? ""
-                is_identity = enc == "Identity-H" || enc == "Identity-V"
-            }
+            let enc = dict_get_name(mut d, fid, "Encoding") ?? ""
+            let is_identity = enc == "Identity-H" || enc == "Identity-V"
             if !is_identity {
                 has_other_decodable = true
                 any_decodable = true
             } else if fi.to_unicode is .Some(_) {
+                has_other_decodable = true
+                any_decodable = true
+            } else if identity_h_font_has_fallback(mut d, fid) {
                 has_other_decodable = true
                 any_decodable = true
             } else {
@@ -323,43 +634,6 @@ pub fn analyze_page(mut d: PdfDoc, page: pdf.PageInfo) -> PageAnalysis {
     a.has_only_type3_fonts = a.text_operator_count > 0 && all_type3 && has_type3
     a.has_decodable_text_fonts = a.text_operator_count > 0 && any_decodable
     a
-}
-
-priv fn font_id_for(mut d: PdfDoc, entries: Vec<(str, pdf.ObjId)>, name: str) -> Option<pdf.ObjId> {
-    for i in 0..entries.len() {
-        if entries[i].0 == name {
-            let val = entries[i].1
-            return .Some(pdf.resolve_obj(d.data, mut d.doc, val) ?? val)
-        }
-    }
-    .None
-}
-
-priv fn collect_show_bytes(
-    raw: Vec<u8>,
-    fonts: Vec<FontInfo>,
-    current_font: str,
-    mut unique: Vec<u8>,
-    mut decoded_alnum: u64,
-    mut decoded_distinct: Vec<u8>,
-    mut through_cid_cmap: bool,
-) {
-    for i in 0..raw.len() { add_unique(mut unique, raw[i]) }
-    if find_font(fonts, current_font) is .Some(fi) {
-        if fi.is_cid && fi.to_unicode is .Some(cmap) {
-            through_cid_cmap = true
-            let (text, _) = cmap.decode(raw)
-            for c in text.chars() {
-                if is_alnum_cp(c) {
-                    decoded_alnum += 1
-                    let b = (c & 0xFFu32).to_u8()
-                    let seen = false
-                    for k in 0..decoded_distinct.len() { if decoded_distinct[k] == b { seen = true; break } }
-                    if !seen { decoded_distinct.push(b) }
-                }
-            }
-        }
-    }
 }
 
 pub fn page_ocr_reasons(a: PageAnalysis) -> Vec<str> {
