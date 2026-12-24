@@ -273,7 +273,9 @@ test "cli: unknown flags are ignored and -- ends option parsing" {
         std.sys.Stdio.Capture.clear_stderr()
         let rc4 = cmd_pdf2md(["--", "--json"])
         assert rc4 == 1u8
-        assert std.sys.Stdio.Capture.stdout_text()? == "{\"error\":\"IO error: failed to read file\"}\n"
+        let io_json = std.sys.Stdio.Capture.stdout_text()?
+        assert io_json.contains("\"error\":\"IO error: --json")
+        assert io_json.contains("No such file or directory (os error 2)")
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let rc5 = cmd_detect(["--bogus", "fixtures/synth/link.pdf"])
@@ -288,7 +290,9 @@ test "cli: unknown flags are ignored and -- ends option parsing" {
         std.sys.Stdio.Capture.clear_stderr()
         let rc7 = cmd_detect(["--", "--json"])
         assert rc7 == 1u8
-        assert std.sys.Stdio.Capture.stderr_text()? == "Error: IO error: failed to read file\n"
+        let io_err = std.sys.Stdio.Capture.stderr_text()?
+        assert io_err.contains("Error: IO error: --json")
+        assert io_err.contains("No such file or directory (os error 2)")
     }
 }
 

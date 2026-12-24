@@ -309,7 +309,7 @@ priv fn read_input(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
     let res: Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(path)?) } catch { e => .Err(e) }
     match res {
         .Ok(b) => .Ok(b),
-        .Err(_) => .Err("failed to read file: ${path}"),
+        .Err(e) => .Err(io_error_message(path, e)),
     }
 }
 
@@ -422,7 +422,7 @@ priv fn print_layout_info(layout: LayoutComplexity) needs { std.sys.Stdio } {
 priv fn extract_items_with_links_and_forms(path: str, page_filter: Option<Vec<u32>>, password: Option<str>) -> Result<Vec<TextItem>, PdfError> needs { std.sys.Fs } {
     let bytes = match read_input(path) {
         .Ok(b) => b,
-        .Err(_) => return .Err(.Io { message: "failed to read file" }),
+        .Err(m) => return .Err(.Io { message: m }),
     }
     let loaded: Result<PdfDoc, PdfError> = load_pdf_mem_with_password(bytes, password)
     match loaded {
@@ -892,7 +892,7 @@ priv fn cmd_dump_ops(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let search: Option<str> = if positionals.len() > 2 { .Some(positionals[2].clone()) } else { .None }
     let bytes = match read_input(path) {
         .Ok(b) => b,
-        .Err(m) => { err("${m}\n"); return 1u8 },
+        .Err(m) => { err("Error: IO error: ${m}\n"); return 1u8 },
     }
     let d = match load_pdf_mem(bytes) {
         .Ok(d) => d,
