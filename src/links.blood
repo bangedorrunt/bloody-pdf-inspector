@@ -1,0 +1,408 @@
+namespace pdf_inspector
+
+// Hyperlink extraction from page annotations.
+// Ported from reference/pdf-inspector/src/extractor/links.rs.
+
+priv fn link_resolve_dict(mut d: PdfDoc, id: pdf.ObjId) -> Option<pdf.ObjId> {
+    let rid = pdf.resolve_obj(d.data, mut d.doc, id) ?? id
+    match pdf.arena_get(d.doc.arena, rid) {
+        .Dict { .. } => .Some(rid),
+        .Stream { dict, .. } => .Some(dict),
+        _ => .None,
+    }
+}
+
+/// A dictionary entry that is itself an array (not an indirect reference),
+/// matching lopdf's `Object::as_array` on a direct value.
+priv fn link_dict_direct_array(mut d: PdfDoc, dict_id: pdf.ObjId, key: str) -> Option<Vec<pdf.ObjId>> {
+    let .Some(id) = dict_get(mut d, dict_id, key) else { return .None }
+    match pdf.arena_get(d.doc.arena, id) {
+        .Array { .. } => obj_array_items(mut d, id),
+        _ => .None,
+    }
+}
+
+/// A dictionary entry that is itself a string (not an indirect reference),
+/// matching lopdf's `Object::as_str` on a direct value.
+priv fn link_dict_direct_str(mut d: PdfDoc, dict_id: pdf.ObjId, key: str) -> Option<Vec<u8>> {
+    let .Some(id) = dict_get(mut d, dict_id, key) else { return .None }
+    match pdf.arena_get(d.doc.arena, id) {
+        .Str(_) => obj_str_bytes(mut d, id),
+        _ => .None,
+    }
+}
+
+/// A direct number object (integer or real), matching `get_number`.
+priv fn link_direct_number(mut d: PdfDoc, id: pdf.ObjId) -> Option<f32> {
+    match pdf.arena_get(d.doc.arena, id) {
+        .Int(v) => .Some(v.to_f32()),
+        .Real(sp) => {
+            let s = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+            let f = std.num.parse_f32(s) catch { std.Malformed { .. } => return .None }
+            .Some(f)
+        },
+        _ => .None,
+    }
+}
+
+/// Extract URI from a link annotation's `/A` action dictionary.
+pub fn extract_link_uri(mut d: PdfDoc, annot_id: pdf.ObjId) -> Option<str> {
+    let .Some(action_val) = dict_get(mut d, annot_id, "A") else { return .None }
+    let .Some(action_id) = link_resolve_dict(mut d, action_val) else { return .None }
+    let .Some(uri_bytes) = link_dict_direct_str(mut d, action_id, "URI") else { return .None }
+    .Some(std.text.from_utf8_lossy(uri_bytes))
+}
+
+/// Extract hyperlink annotations on one page as positioned `Link` items.
+pub fn extract_page_links(mut d: PdfDoc, page_id: pdf.ObjId, page_num: u32) -> Vec<TextItem> {
+    let links: Vec<TextItem> = []
+    let .Some(annots) = dict_get_array(mut d, page_id, "Annots") else { return links }
+    for i in 0..annots.len() {
+        let annot_ref = annots[i]
+        let .Some(annot_id) = link_resolve_dict(mut d, annot_ref) else { continue }
+        if dict_get_name(mut d, annot_id, "Subtype") is .Some(subtype) {
+            if subtype != "Link" { continue }
+        }
+        let .Some(rect_arr) = link_dict_direct_array(mut d, annot_id, "Rect") else { continue }
+        if rect_arr.len() < 4u64 { continue }
+        let x1 = link_direct_number(mut d, rect_arr[0]) ?? 0.0
+        let y1 = link_direct_number(mut d, rect_arr[1]) ?? 0.0
+        let x2 = link_direct_number(mut d, rect_arr[2]) ?? 0.0
+        let y2 = link_direct_number(mut d, rect_arr[3]) ?? 0.0
+        let .Some(url) = extract_link_uri(mut d, annot_id) else { continue }
+        links.push(TextItem {
+            text: url.clone(),
+            x: x1,
+            y: y1,
+            width: x2 - x1,
+            height: y2 - y1,
+            rotation: 0.0,
+            advance_known: true,
+            font: "",
+            font_tag: "",
+            legacy_symbol_rewrite: false,
+            font_size: 0.0,
+            page: page_num,
+            is_bold: false,
+            is_italic: false,
+            font_weight: .None,
+            bold_source: .None,
+            fixed_pitch: .None,
+            fill_color: .None,
+            stroke_color: .None,
+            render_mode: .None,
+            is_underline: false,
+            is_strikeout: false,
+            layout_strikeout: false,
+            item_type: .Link { url: url.clone() },
+            mcid: .None,
+            baseline_shift: 0.0,
+        })
+    }
+    links
+}
+
+/// Resolve a page's object id and extract its hyperlink annotations.
+pub fn extract_page_links_for_page(mut d: PdfDoc, page: pdf.PageInfo, page_num: u32) -> Vec<TextItem> {
+    let pid = pdf.get_obj(d.data, mut d.doc, page.obj_num) catch { e => { let _ = pdf.format_pdf_error(e); return [] } }
+    extract_page_links(mut d, pid, page_num)
+}
+
+/// Extract hyperlink annotations for every page (or the filtered pages).
+pub fn extract_document_links(mut d: PdfDoc, page_filter: Option<Vec<u32>>) -> Vec<TextItem> {
+    let links: Vec<TextItem> = []
+    for pi in 0..d.pages.len() {
+        let page_num = (pi + 1).to_u32()
+        if page_filter is .Some(f) {
+            let wanted = for k in 0..f.len() { if f[k] == page_num { break true } } else { false }
+            if !wanted { continue }
+        }
+        let page_links = extract_page_links_for_page(mut d, d.pages[pi], page_num)
+        for k in 0..page_links.len() { links.push(page_links[k].clone()) }
+    }
+    links
+}
+
+/// Merge link items into extracted items in reference order: each page's
+/// items followed by that page's links, pages ascending.
+pub fn merge_page_links(items: Vec<TextItem>, links: Vec<TextItem>) -> Vec<TextItem> {
+    let pages: Vec<u32> = []
+    for i in 0..items.len() {
+        let p = items[i].page
+        let seen = for k in 0..pages.len() { if pages[k] == p { break true } } else { false }
+        if !seen { pages.push(p) }
+    }
+    for i in 0..links.len() {
+        let p = links[i].page
+        let seen = for k in 0..pages.len() { if pages[k] == p { break true } } else { false }
+        if !seen { pages.push(p) }
+    }
+    pages.sort()
+    let out: Vec<TextItem> = []
+    for pi in 0..pages.len() {
+        let page = pages[pi]
+        for i in 0..items.len() {
+            if items[i].page == page { out.push(items[i].clone()) }
+        }
+        for i in 0..links.len() {
+            if links[i].page == page { out.push(links[i].clone()) }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// AcroForm field extraction
+// ---------------------------------------------------------------------------
+
+const MAX_FORM_FIELD_NODES: u64 = 100_000
+const MAX_FORM_FIELD_DEPTH: u64 = 100
+
+struct FieldWalkBudget {
+    visited: Set<pdf.ObjId>
+    examined: u64
+    limit: u64
+}
+
+priv fn field_budget_exhausted(b: FieldWalkBudget) -> bool {
+    b.visited.len() >= b.limit || b.examined >= b.limit
+}
+
+priv fn link_resolve_array(mut d: PdfDoc, id: pdf.ObjId) -> Option<Vec<pdf.ObjId>> {
+    let rid = pdf.resolve_obj(d.data, mut d.doc, id) ?? id
+    match pdf.arena_get(d.doc.arena, rid) {
+        .Array { .. } => obj_array_items(mut d, rid),
+        _ => .None,
+    }
+}
+
+priv fn link_dict_direct_name(mut d: PdfDoc, dict_id: pdf.ObjId, key: str) -> Option<str> {
+    let .Some(id) = dict_get(mut d, dict_id, key) else { return .None }
+    match pdf.arena_get(d.doc.arena, id) {
+        .Name(sp) => .Some(pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)),
+        _ => .None,
+    }
+}
+
+priv fn annotation_page_map(mut d: PdfDoc, page_map: Map<pdf.ObjId, u32>) -> Map<pdf.ObjId, u32> {
+    let out: Map<pdf.ObjId, u32> = Map.new()
+    let keys = page_map.keys_view()
+    for i in 0..keys.len() {
+        let page_id = keys[i]
+        let page_num = page_map.lookup(page_id) ?? 1u32
+        if dict_get_array(mut d, page_id, "Annots") is .Some(annots) {
+            for k in 0..annots.len() {
+                let a = annots[k]
+                if pdf.arena_get(d.doc.arena, a) is .Ref { .. } {
+                    let aid = pdf.resolve_obj(d.data, mut d.doc, a) ?? a
+                    out.insert(aid, page_num)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn walk_form_fields(
+    mut d: PdfDoc,
+    field_id: pdf.ObjId,
+    parent_ft: Option<str>,
+    parent_name: str,
+    page_map: Map<pdf.ObjId, u32>,
+    annotation_pages: Map<pdf.ObjId, u32>,
+    mut items: Vec<TextItem>,
+    mut budget: FieldWalkBudget,
+    depth: u64,
+) {
+    if depth > MAX_FORM_FIELD_DEPTH || field_budget_exhausted(budget) { return }
+    if !budget.visited.insert(field_id) { return }
+    let .Some(field_dict) = link_resolve_dict(mut d, field_id) else { return }
+    let local_name = match link_dict_direct_str(mut d, field_dict, "T") {
+        .Some(bytes) => decode_pdf_text_string(bytes),
+        .None => "",
+    }
+    let full_name = if parent_name.len() == 0u64 {
+        local_name.clone()
+    } else if local_name.len() == 0u64 {
+        parent_name.clone()
+    } else {
+        let s = parent_name.clone()
+        s.push(".")
+        s.push(local_name)
+        s
+    }
+    let ft: Option<str> = match link_dict_direct_name(mut d, field_dict, "FT") {
+        .Some(v) => .Some(v),
+        .None => parent_ft.clone(),
+    }
+    if dict_get(mut d, field_dict, "Kids") is .Some(kids_val) {
+        if link_resolve_array(mut d, kids_val) is .Some(kids) {
+            for ki in 0..kids.len() {
+                if field_budget_exhausted(budget) { break }
+                budget.examined += 1u64
+                let kid = kids[ki]
+                if pdf.arena_get(d.doc.arena, kid) is .Ref { .. } {
+                    let kid_id = pdf.resolve_obj(d.data, mut d.doc, kid) ?? kid
+                    walk_form_fields(mut d, kid_id, ft, full_name, page_map, annotation_pages, mut items, mut budget, depth + 1u64)
+                }
+            }
+            return
+        }
+    }
+    let .Some(ftv) = ft else { return }
+    if ftv == "Sig" { return }
+    let .Some(vid) = dict_get(mut d, field_dict, "V") else { return }
+    let value_str = if ftv == "Tx" || ftv == "Ch" {
+        match pdf.arena_get(d.doc.arena, vid) {
+            .Str(_) => {
+                let bytes: Vec<u8> = obj_str_bytes(mut d, vid) ?? []
+                let s = decode_pdf_text_string(bytes)
+                if s.len() == 0u64 { return }
+                s
+            },
+            .Array { .. } => {
+                let parts: Vec<str> = []
+                if obj_array_items(mut d, vid) is .Some(arr) {
+                    for ai in 0..arr.len() {
+                        let item = arr[ai]
+                        if pdf.arena_get(d.doc.arena, item) is .Str(_) {
+                            if obj_str_bytes(mut d, item) is .Some(b) {
+                                parts.push(decode_pdf_text_string(b))
+                            }
+                        }
+                    }
+                }
+                if parts.len() == 0u64 { return }
+                let joined = ""
+                for pi in 0..parts.len() {
+                    if pi > 0u64 { joined.push(", ") }
+                    joined.push(parts[pi])
+                }
+                joined
+            },
+            _ => return,
+        }
+    } else if ftv == "Btn" {
+        match pdf.arena_get(d.doc.arena, vid) {
+            .Name(sp) => {
+                let name_str = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+                if name_str == "Off" { return }
+                if name_str == "Yes" || name_str == "1" { "Yes" } else { name_str }
+            },
+            _ => return,
+        }
+    } else {
+        return
+    }
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let width: f32 = 0.0
+    let height: f32 = 0.0
+    if link_dict_direct_array(mut d, field_dict, "Rect") is .Some(rect_arr) {
+        if rect_arr.len() >= 4u64 {
+            let x1 = link_direct_number(mut d, rect_arr[0]) ?? 0.0
+            let y1 = link_direct_number(mut d, rect_arr[1]) ?? 0.0
+            let x2 = link_direct_number(mut d, rect_arr[2]) ?? 0.0
+            let y2 = link_direct_number(mut d, rect_arr[3]) ?? 0.0
+            x = x1
+            y = std.f32.min(y1, y2)
+            width = std.f32.abs(x2 - x1)
+            height = std.f32.abs(y2 - y1)
+        }
+    }
+    let page_num: u32 = 1u32
+    let found_page = false
+    if dict_get(mut d, field_dict, "P") is .Some(pval) {
+        if pdf.arena_get(d.doc.arena, pval) is .Ref { .. } {
+            let pid = pdf.resolve_obj(d.data, mut d.doc, pval) ?? pval
+            if page_map.lookup(pid) is .Some(pn) {
+                page_num = pn
+                found_page = true
+            }
+        }
+    }
+    if !found_page {
+        if annotation_pages.lookup(field_id) is .Some(pn2) { page_num = pn2 }
+    }
+    let text = if full_name.len() == 0u64 {
+        value_str.clone()
+    } else {
+        let s = full_name.clone()
+        s.push(": ")
+        s.push(value_str)
+        s
+    }
+    items.push(TextItem {
+        text,
+        x,
+        y,
+        width,
+        height,
+        rotation: 0.0,
+        advance_known: true,
+        font: "",
+        font_tag: "",
+        legacy_symbol_rewrite: false,
+        font_size: 0.0,
+        page: page_num,
+        is_bold: false,
+        is_italic: false,
+        font_weight: .None,
+        bold_source: .None,
+        fixed_pitch: .None,
+        fill_color: .None,
+        stroke_color: .None,
+        render_mode: .None,
+        is_underline: false,
+        is_strikeout: false,
+        layout_strikeout: false,
+        item_type: .FormField,
+        mcid: .None,
+        baseline_shift: 0.0,
+    })
+}
+
+/// Extract AcroForm field values as positioned `FormField` items.
+pub fn extract_form_fields(mut d: PdfDoc, page_map: Map<pdf.ObjId, u32>) -> Vec<TextItem> {
+    extract_form_fields_with_limit(mut d, page_map, MAX_FORM_FIELD_NODES)
+}
+
+priv fn extract_form_fields_with_limit(mut d: PdfDoc, page_map: Map<pdf.ObjId, u32>, limit: u64) -> Vec<TextItem> {
+    let items: Vec<TextItem> = []
+    let .Some((root_num, _root_gen)) = d.doc.root_ref else { return items }
+    let root_id = pdf.get_obj(d.data, mut d.doc, root_num) catch { e => { let _ = pdf.format_pdf_error(e); return items } }
+    let .Some(acroform_id) = dict_get_dict(mut d, root_id, "AcroForm") else { return items }
+    let .Some(fields) = dict_get_array(mut d, acroform_id, "Fields") else { return items }
+    if fields.len() == 0u64 { return items }
+    let annotation_pages = annotation_page_map(mut d, page_map)
+    let budget = FieldWalkBudget { visited: Set.new(), examined: 0u64, limit }
+    for fi in 0..fields.len() {
+        if field_budget_exhausted(budget) { break }
+        budget.examined += 1u64
+        let field_obj = fields[fi]
+        if pdf.arena_get(d.doc.arena, field_obj) is .Ref { .. } {
+            let fid = pdf.resolve_obj(d.data, mut d.doc, field_obj) ?? field_obj
+            walk_form_fields(mut d, fid, .None, "", page_map, annotation_pages, mut items, mut budget, 0u64)
+        }
+    }
+    items
+}
+
+/// Extract AcroForm field items for all pages (or the filtered pages).
+pub fn extract_document_form_fields(mut d: PdfDoc, page_filter: Option<Vec<u32>>) -> Vec<TextItem> {
+    let page_map: Map<pdf.ObjId, u32> = Map.new()
+    for pi in 0..d.pages.len() {
+        let pid = pdf.get_obj(d.data, mut d.doc, d.pages[pi].obj_num) catch { e => { let _ = pdf.format_pdf_error(e); continue } }
+        page_map.insert(pid, (pi + 1).to_u32())
+    }
+    let all = extract_form_fields(mut d, page_map)
+    if page_filter is .Some(f) {
+        let out: Vec<TextItem> = []
+        for i in 0..all.len() {
+            let wanted = for k in 0..f.len() { if f[k] == all[i].page { break true } } else { false }
+            if wanted { out.push(all[i].clone()) }
+        }
+        return out
+    }
+    all
+}

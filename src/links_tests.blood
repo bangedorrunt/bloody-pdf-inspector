@@ -1,0 +1,444 @@
+namespace pdf_inspector
+
+// Tests for src/links.blood (hyperlink annotation extraction).
+
+priv fn lt_pad10(n: u64) -> str {
+    let s = ""
+    std.text.push_u64_pad_start(mut s, n, 10, std.text.Char(48))
+    s
+}
+
+priv fn lt_assemble(objects: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let offsets: Vec<u64> = []
+    for i in 0..objects.len() {
+        offsets.push(out.len())
+        out.push_u64(i + 1)
+        out.push_str(" 0 obj\n")
+        out.push_str(objects[i])
+        out.push_str("\nendobj\n")
+    }
+    let xref = out.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(objects.len() + 1)
+    out.push_str("\n0000000000 65535 f \n")
+    for i in 0..offsets.len() {
+        out.push_str(lt_pad10(offsets[i]))
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(objects.len() + 1)
+    out.push_str(" /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
+}
+
+priv fn lt_page(annots: str) -> str {
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 4 0 R $annots >>"
+}
+
+priv fn lt_single_page(annots: str, extra: Vec<str>) -> Vec<u8> {
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        lt_page(annots),
+        "<< /Length 0 >>\nstream\n\nendstream",
+    ]
+    for i in 0..extra.len() { objects.push(extra[i].clone()) }
+    lt_assemble(objects)
+}
+
+priv fn lt_two_pages(annots1: str, annots2: str, extra: Vec<str>) -> Vec<u8> {
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 4 0 R $annots1 >>",
+        "<< /Length 0 >>\nstream\n\nendstream",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 6 0 R $annots2 >>",
+        "<< /Length 0 >>\nstream\n\nendstream",
+    ]
+    for i in 0..extra.len() { objects.push(extra[i].clone()) }
+    lt_assemble(objects)
+}
+
+priv fn lt_link_annot(rect: str, uri: str) -> str {
+    "<< /Type /Annot /Subtype /Link /Rect $rect /A << /S /URI /URI ($uri) >> >>"
+}
+
+test "links: direct annots extract a Link item with reference geometry" {
+    let pdf_bytes = lt_single_page("/Annots [5 0 R]", [lt_link_annot("[72 700 200 720]", "https://example.com")])
+    let d = load_pdf_mem(pdf_bytes)?
+    let pid = pdf.get_obj(d.data, mut d.doc, d.pages[0].obj_num)?
+    let links = extract_page_links(mut d, pid, 1u32)
+    assert links.len() == 1u64
+    let it = links[0]
+    assert it.text == "https://example.com"
+    assert it.page == 1u32
+    assert it.x == 72.0
+    assert it.y == 700.0
+    assert it.width == 128.0
+    assert it.height == 20.0
+    assert it.rotation == 0.0
+    assert it.advance_known
+    assert it.font == ""
+    assert it.font_tag == ""
+    assert it.font_size == 0.0
+    assert !it.is_bold
+    assert !it.is_italic
+    assert it.font_weight is .None
+    assert it.bold_source is .None
+    assert it.fixed_pitch is .None
+    assert it.fill_color is .None
+    assert it.stroke_color is .None
+    assert it.render_mode is .None
+    assert !it.is_underline
+    assert !it.is_strikeout
+    assert !it.layout_strikeout
+    assert it.mcid is .None
+    assert it.baseline_shift == 0.0
+    let .Link { url } = it.item_type else { assert false; return }
+    assert url == "https://example.com"
+}
+
+test "links: indirect annots array and indirect action dictionary resolve" {
+    let extra: Vec<str> = [
+        "[6 0 R]",
+        "<< /Type /Annot /Subtype /Link /Rect [10 20 110 40] /A 7 0 R >>",
+        "<< /S /URI /URI (https://indirect.example/path) >>",
+    ]
+    let pdf_bytes = lt_single_page("/Annots 5 0 R", extra)
+    let d = load_pdf_mem(pdf_bytes)?
+    let pid = pdf.get_obj(d.data, mut d.doc, d.pages[0].obj_num)?
+    let links = extract_page_links(mut d, pid, 1u32)
+    assert links.len() == 1u64
+    assert links[0].text == "https://indirect.example/path"
+    assert links[0].x == 10.0
+    assert links[0].y == 20.0
+    assert links[0].width == 100.0
+    assert links[0].height == 20.0
+}
+
+test "links: non-Link subtypes are skipped and missing subtype is accepted" {
+    let extra: Vec<str> = [
+        "<< /Type /Annot /Subtype /Text /Rect [0 0 10 10] /A << /URI (https://skip.example) >> >>",
+        "<< /Type /Annot /Subtype /Widget /Rect [0 0 10 10] /A << /URI (https://skip2.example) >> >>",
+        "<< /Type /Annot /Rect [1 2 11 22] /A << /URI (https://nosubtype.example) >> >>",
+        lt_link_annot("[5 6 25 36]", "https://kept.example"),
+    ]
+    let pdf_bytes = lt_single_page("/Annots [5 0 R 6 0 R 7 0 R 8 0 R]", extra)
+    let d = load_pdf_mem(pdf_bytes)?
+    let pid = pdf.get_obj(d.data, mut d.doc, d.pages[0].obj_num)?
+    let links = extract_page_links(mut d, pid, 1u32)
+    assert links.len() == 2u64
+    assert links[0].text == "https://nosubtype.example"
+    assert links[1].text == "https://kept.example"
+}
+
+test "links: annotations without Rect or URI are skipped" {
+    let extra: Vec<str> = [
+        "<< /Type /Annot /Subtype /Link /A << /URI (https://norect.example) >> >>",
+        "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] >>",
+        "<< /Type /Annot /Subtype /Link /Rect [0 0 10] /A << /URI (https://shortrect.example) >> >>",
+        "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /A << /S /GoTo /D [1 0 R] >> >>",
+        lt_link_annot("[1 1 21 21]", "https://ok.example"),
+    ]
+    let pdf_bytes = lt_single_page("/Annots [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R]", extra)
+    let d = load_pdf_mem(pdf_bytes)?
+    let pid = pdf.get_obj(d.data, mut d.doc, d.pages[0].obj_num)?
+    let links = extract_page_links(mut d, pid, 1u32)
+    assert links.len() == 1u64
+    assert links[0].text == "https://ok.example"
+}
+
+test "links: indirect Rect is ignored like lopdf Object::as_array" {
+    let extra: Vec<str> = [
+        "[10 20 110 40]",
+        "<< /Type /Annot /Subtype /Link /Rect 5 0 R /A << /URI (https://indirectrect.example) >> >>",
+    ]
+    let pdf_bytes = lt_single_page("/Annots [6 0 R]", extra)
+    let d = load_pdf_mem(pdf_bytes)?
+    let pid = pdf.get_obj(d.data, mut d.doc, d.pages[0].obj_num)?
+    let links = extract_page_links(mut d, pid, 1u32)
+    assert links.len() == 0u64
+}
+
+test "links: URI escapes decode and invalid UTF-8 is replaced lossily" {
+    let extra: Vec<str> = [
+        "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /A << /URI (https\\072\\057\\057example\\056com) >> >>",
+        "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /A << /URI (abc\\377def) >> >>",
+    ]
+    let pdf_bytes = lt_single_page("/Annots [5 0 R 6 0 R]", extra)
+    let d = load_pdf_mem(pdf_bytes)?
+    let pid = pdf.get_obj(d.data, mut d.doc, d.pages[0].obj_num)?
+    let links = extract_page_links(mut d, pid, 1u32)
+    assert links.len() == 2u64
+    assert links[0].text == "https://example.com"
+    assert links[1].text == "abc\u{FFFD}def"
+}
+
+test "links: extract_document_links respects page filter and page numbers" {
+    let extra: Vec<str> = [
+        lt_link_annot("[0 0 10 10]", "https://page1.example"),
+        lt_link_annot("[0 0 10 10]", "https://page2.example"),
+    ]
+    let pdf_bytes = lt_two_pages("/Annots [7 0 R]", "/Annots [8 0 R]", extra)
+    let d = load_pdf_mem(pdf_bytes)?
+    let all = extract_document_links(mut d, .None)
+    assert all.len() == 2u64
+    assert all[0].page == 1u32
+    assert all[0].text == "https://page1.example"
+    assert all[1].page == 2u32
+    assert all[1].text == "https://page2.example"
+    let filter: Vec<u32> = [2u32]
+    let only2 = extract_document_links(mut d, .Some(filter))
+    assert only2.len() == 1u64
+    assert only2[0].page == 2u32
+    assert only2[0].text == "https://page2.example"
+}
+
+test "links: merge_page_links places each page's links after its items" {
+    let items: Vec<TextItem> = [
+        TextItem {
+            text: "A", x: 0.0, y: 0.0, width: 1.0, height: 1.0, rotation: 0.0,
+            advance_known: true, font: "", font_tag: "", legacy_symbol_rewrite: false,
+            font_size: 1.0, page: 1u32, is_bold: false, is_italic: false,
+            font_weight: .None, bold_source: .None, fixed_pitch: .None,
+            fill_color: .None, stroke_color: .None, render_mode: .None,
+            is_underline: false, is_strikeout: false, layout_strikeout: false,
+            item_type: .Text, mcid: .None, baseline_shift: 0.0,
+        },
+        TextItem {
+            text: "B", x: 0.0, y: 0.0, width: 1.0, height: 1.0, rotation: 0.0,
+            advance_known: true, font: "", font_tag: "", legacy_symbol_rewrite: false,
+            font_size: 1.0, page: 2u32, is_bold: false, is_italic: false,
+            font_weight: .None, bold_source: .None, fixed_pitch: .None,
+            fill_color: .None, stroke_color: .None, render_mode: .None,
+            is_underline: false, is_strikeout: false, layout_strikeout: false,
+            item_type: .Text, mcid: .None, baseline_shift: 0.0,
+        },
+    ]
+    let links: Vec<TextItem> = [
+        TextItem {
+            text: "L1", x: 0.0, y: 0.0, width: 1.0, height: 1.0, rotation: 0.0,
+            advance_known: true, font: "", font_tag: "", legacy_symbol_rewrite: false,
+            font_size: 0.0, page: 1u32, is_bold: false, is_italic: false,
+            font_weight: .None, bold_source: .None, fixed_pitch: .None,
+            fill_color: .None, stroke_color: .None, render_mode: .None,
+            is_underline: false, is_strikeout: false, layout_strikeout: false,
+            item_type: .Link { url: "L1" }, mcid: .None, baseline_shift: 0.0,
+        },
+        TextItem {
+            text: "L2", x: 0.0, y: 0.0, width: 1.0, height: 1.0, rotation: 0.0,
+            advance_known: true, font: "", font_tag: "", legacy_symbol_rewrite: false,
+            font_size: 0.0, page: 2u32, is_bold: false, is_italic: false,
+            font_weight: .None, bold_source: .None, fixed_pitch: .None,
+            fill_color: .None, stroke_color: .None, render_mode: .None,
+            is_underline: false, is_strikeout: false, layout_strikeout: false,
+            item_type: .Link { url: "L2" }, mcid: .None, baseline_shift: 0.0,
+        },
+        TextItem {
+            text: "L3", x: 0.0, y: 0.0, width: 1.0, height: 1.0, rotation: 0.0,
+            advance_known: true, font: "", font_tag: "", legacy_symbol_rewrite: false,
+            font_size: 0.0, page: 3u32, is_bold: false, is_italic: false,
+            font_weight: .None, bold_source: .None, fixed_pitch: .None,
+            fill_color: .None, stroke_color: .None, render_mode: .None,
+            is_underline: false, is_strikeout: false, layout_strikeout: false,
+            item_type: .Link { url: "L3" }, mcid: .None, baseline_shift: 0.0,
+        },
+    ]
+    let merged = merge_page_links(items, links)
+    assert merged.len() == 5u64
+    assert merged[0].text == "A"
+    assert merged[1].text == "L1"
+    assert merged[2].text == "B"
+    assert merged[3].text == "L2"
+    assert merged[4].text == "L3"
+}
+
+test "links: fixture link.pdf yields the link item and markdown stays unchanged" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/synth/link.pdf")?
+        let d = load_pdf_mem(data)?
+        let ex = extract_document(mut d, .None)
+        let links = extract_document_links(mut d, .None)
+        assert ex.items.len() == 2u64
+        assert links.len() == 1u64
+        assert links[0].text == "https://example.com"
+        assert links[0].x == 72.0
+        assert links[0].y == 700.0
+        assert links[0].width == 128.0
+        assert links[0].height == 20.0
+        assert ex.items[0].text == "Link text"
+        assert ex.items[1].text == "https://example.com"
+        let md = to_markdown_from_items(ex.items, MarkdownOptions.default())
+        assert md == "## Link text\n"
+    }
+}
+
+test "links: page without annotations yields no links" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/thermo-freon12.pdf")?
+        let d = load_pdf_mem(data)?
+        let links = extract_document_links(mut d, .None)
+        assert links.len() == 0u64
+    }
+}
+
+priv fn lt_form_single_page(fields_refs: str, extra: Vec<str>) -> Vec<u8> {
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [$fields_refs] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 4 0 R >>",
+        "<< /Length 0 >>\nstream\n\nendstream",
+    ]
+    for i in 0..extra.len() { objects.push(extra[i].clone()) }
+    lt_assemble(objects)
+}
+
+test "links: widget without page reference uses owning page annotation" {
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [7 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 4 0 R >>",
+        "<< /Length 0 >>\nstream\n\nendstream",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 6 0 R /Annots [7 0 R] >>",
+        "<< /Length 0 >>\nstream\n\nendstream",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (customer) /V (Alice) /Rect [10 20 110 40] >>",
+    ]
+    let d = load_pdf_mem(lt_assemble(objects))?
+    let items = extract_document_form_fields(mut d, .None)
+    assert items.len() == 1u64
+    assert items[0].page == 2u32
+    assert items[0].text == "customer: Alice"
+    assert items[0].x == 10.0
+    assert items[0].y == 20.0
+    assert items[0].width == 100.0
+    assert items[0].height == 20.0
+    assert items[0].item_type is .FormField
+    let filter1: Vec<u32> = [1u32]
+    let only1 = extract_document_form_fields(mut d, .Some(filter1))
+    assert only1.len() == 0u64
+    let filter2: Vec<u32> = [2u32]
+    let only2 = extract_document_form_fields(mut d, .Some(filter2))
+    assert only2.len() == 1u64
+    assert only2[0].page == 2u32
+}
+
+test "links: utf16be form field name and value are decoded" {
+    let extra: Vec<str> = [
+        "<< /FT /Tx /T <FEFF007300740072006100DF0065> /V <FEFF005200610069006600660065006900730065006E007300740072006100DF006500200031> >>",
+    ]
+    let d = load_pdf_mem(lt_form_single_page("5 0 R", extra))?
+    let items = extract_document_form_fields(mut d, .None)
+    assert items.len() == 1u64
+    assert items[0].text == "straße: Raiffeisenstraße 1"
+    assert items[0].page == 1u32
+}
+
+test "links: form field kids self cycle terminates" {
+    let extra: Vec<str> = [
+        "<< /FT /Tx /T (loop) /Kids [5 0 R] >>",
+    ]
+    let d = load_pdf_mem(lt_form_single_page("5 0 R", extra))?
+    let items = extract_document_form_fields(mut d, .None)
+    assert items.len() == 0u64
+}
+
+test "links: form field kids mutual cycle terminates" {
+    let extra: Vec<str> = [
+        "<< /T (a) /Kids [6 0 R] >>",
+        "<< /T (b) /Kids [5 0 R] >>",
+    ]
+    let d = load_pdf_mem(lt_form_single_page("5 0 R", extra))?
+    let items = extract_document_form_fields(mut d, .None)
+    assert items.len() == 0u64
+}
+
+test "links: deep acyclic form field kids chain stops at depth cap" {
+    let n: u64 = 150u64
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 4 0 R >>",
+        "<< /Length 0 >>\nstream\n\nendstream",
+    ]
+    for i in 0..n {
+        let obj_num = 5u64 + i
+        let next_num = obj_num + 1u64
+        objects.push("<< /FT /Tx /Kids [${next_num} 0 R] >>")
+    }
+    objects.push("<< /FT /Tx /T (leaf) /V (x) /Rect [10 20 110 40] >>")
+    let d = load_pdf_mem(lt_assemble(objects))?
+    let items = extract_document_form_fields(mut d, .None)
+    assert items.len() == 0u64
+}
+
+test "links: duplicate and invalid kids extract the leaf once" {
+    let kids = ""
+    for i in 0..20u64 {
+        if i > 0u64 { kids.push(" ") }
+        if i % 2u64 == 0u64 { kids.push("6 0 R") } else { kids.push("null") }
+    }
+    let extra: Vec<str> = [
+        "<< /T (root) /Kids [$kids] >>",
+        "<< /FT /Tx /V (v) /Rect [10 20 110 40] >>",
+    ]
+    let d = load_pdf_mem(lt_form_single_page("5 0 R", extra))?
+    let items = extract_document_form_fields(mut d, .None)
+    assert items.len() == 1u64
+    assert items[0].text == "root: v"
+}
+
+test "links: form field parent name and value types" {
+    let extra: Vec<str> = [
+        "<< /T (parent) /Kids [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R] >>",
+        "<< /FT /Tx /T (child) /V (text) /Rect [0 0 10 10] >>",
+        "<< /FT /Btn /T (check) /V /Yes /Rect [0 0 10 10] >>",
+        "<< /FT /Ch /T (choice) /V [(A) (B)] /Rect [0 0 10 10] >>",
+        "<< /FT /Btn /T (off) /V /Off /Rect [0 0 10 10] >>",
+        "<< /FT /Sig /T (sig) /V (x) /Rect [0 0 10 10] >>",
+        "<< /FT /Tx /T (empty) /V () /Rect [0 0 10 10] >>",
+    ]
+    let d = load_pdf_mem(lt_form_single_page("5 0 R", extra))?
+    let items = extract_document_form_fields(mut d, .None)
+    assert items.len() == 3u64
+    assert items[0].text == "parent.child: text"
+    assert items[1].text == "parent.check: Yes"
+    assert items[2].text == "parent.choice: A, B"
+}
+
+test "links: wide form field tree stops at node budget" {
+    let extra: Vec<str> = [
+        "<< /T (root) /Kids [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R 13 0 R] >>",
+        "<< /FT /Tx /V (v) /Rect [0 0 10 10] >>",
+        "<< /FT /Tx /V (v) /Rect [0 0 10 10] >>",
+        "<< /FT /Tx /V (v) /Rect [0 0 10 10] >>",
+        "<< /FT /Tx /V (v) /Rect [0 0 10 10] >>",
+        "<< /FT /Tx /V (v) /Rect [0 0 10 10] >>",
+        "<< /FT /Tx /V (v) /Rect [0 0 10 10] >>",
+        "<< /FT /Tx /V (v) /Rect [0 0 10 10] >>",
+        "<< /FT /Tx /V (v) /Rect [0 0 10 10] >>",
+    ]
+    let d = load_pdf_mem(lt_form_single_page("5 0 R", extra))?
+    let page_map: Map<pdf.ObjId, u32> = Map.new()
+    let items = extract_form_fields_with_limit(mut d, page_map, 5u64)
+    assert items.len() == 3u64
+}
+
+test "links: wide top-level fields stop at node budget" {
+    let fields = ""
+    for i in 0..8u64 {
+        if i > 0u64 { fields.push(" ") }
+        fields.push("${5u64 + i} 0 R")
+    }
+    let extra: Vec<str> = []
+    for i in 0..8u64 {
+        extra.push("<< /FT /Tx /V (v) /Rect [0 0 10 10] >>")
+    }
+    let d = load_pdf_mem(lt_form_single_page(fields, extra))?
+    let page_map: Map<pdf.ObjId, u32> = Map.new()
+    let items = extract_form_fields_with_limit(mut d, page_map, 5u64)
+    assert items.len() == 4u64
+}

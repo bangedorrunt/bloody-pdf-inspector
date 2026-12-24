@@ -724,6 +724,7 @@ pub fn extract_document_with_invisible(mut d: PdfDoc, page_filter: Option<Vec<u3
     let rects: Vec<PdfRect> = []
     let lines: Vec<PdfLine> = []
     let cmap_stats: Vec<(str, CidDecodeStats)> = []
+    let page_rotations: Vec<(u32, PageRotation)> = []
     for pi in 0..d.pages.len() {
         let page_num = (pi + 1).to_u32()
         if page_filter is .Some(f) {
@@ -739,6 +740,18 @@ pub fn extract_document_with_invisible(mut d: PdfDoc, page_filter: Option<Vec<u3
         for k in 0..merged_page.len() { items.push(merged_page[k].clone()) }
         for k in 0..ex.rects.len() { rects.push(ex.rects[k]) }
         for k in 0..ex.lines.len() { lines.push(ex.lines[k]) }
+        page_rotations.push((page_num, ex.rotation))
+        let page_links = extract_page_links_for_page(mut d, d.pages[pi], page_num)
+        for k in 0..page_links.len() {
+            let link = page_links[k]
+            let (nx, ny, nw, nh) = ex.rotation.rotate_box(link.x, link.y, link.width, link.height)
+            let rotated = link.clone()
+            rotated.x = nx
+            rotated.y = ny
+            rotated.width = nw
+            rotated.height = nh
+            items.push(rotated)
+        }
         for k in 0..ex.cmap_stats.len() {
             let font = ex.cmap_stats[k].0.clone()
             let st = ex.cmap_stats[k].1
@@ -757,6 +770,20 @@ pub fn extract_document_with_invisible(mut d: PdfDoc, page_filter: Option<Vec<u3
             }
             if !merged { cmap_stats.push((font, st)) }
         }
+    }
+    let form_items = extract_document_form_fields(mut d, page_filter)
+    for k in 0..form_items.len() {
+        let fi = form_items[k]
+        let rot = for j in 0..page_rotations.len() {
+            if page_rotations[j].0 == fi.page { break page_rotations[j].1 }
+        } else { .Upright }
+        let (nx, ny, nw, nh) = rot.rotate_box(fi.x, fi.y, fi.width, fi.height)
+        let rotated = fi.clone()
+        rotated.x = nx
+        rotated.y = ny
+        rotated.width = nw
+        rotated.height = nh
+        items.push(rotated)
     }
     DocExtraction { items, rects, lines, cmap_stats }
 }
