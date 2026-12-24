@@ -1,0 +1,147 @@
+namespace pdf_inspector
+
+// ---------------------------------------------------------------------------
+// Synthetic PDF helpers for detector regression tests
+// ---------------------------------------------------------------------------
+
+priv fn rd_pad10(n: u64) -> str {
+    let s = ""
+    std.text.push_u64_pad_start(mut s, n, 10, std.text.Char(48))
+    s
+}
+
+priv fn rd_assemble(objects: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let offsets: Vec<u64> = []
+    for i in 0..objects.len() {
+        offsets.push(out.len())
+        out.push_u64(i + 1)
+        out.push_str(" 0 obj\n")
+        out.push_str(objects[i])
+        out.push_str("\nendobj\n")
+    }
+    let xref = out.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(objects.len() + 1)
+    out.push_str("\n0000000000 65535 f \n")
+    for i in 0..offsets.len() {
+        out.push_str(rd_pad10(offsets[i]))
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(objects.len() + 1)
+    out.push_str(" /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
+}
+
+priv fn rd_build_chain_pdf(chain_len: u64, invoke_chain: bool) -> Vec<u8> {
+    let objects: Vec<str> = []
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objects.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents ${6u64 + chain_len} 0 R /Resources << /XObject << /Fm0 6 0 R >> >> >>")
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    objects.push("<< /Type /XObject /Subtype /Image /Width 100 /Height 200 /Length 16 >>\nstream\nxxxxxxxxxxxxxxxx\nendstream")
+    for i in 0..chain_len {
+        let id = 6u64 + i
+        if i + 1u64 == chain_len {
+            let leaf = if invoke_chain { "BT /F1 12 Tf (Leaf text) Tj ET /Im0 Do" } else { "BT /F1 12 Tf (Leaf text) Tj ET" }
+            objects.push("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /Font << /F1 4 0 R >> /XObject << /Im0 5 0 R >> >> /Length ${leaf.len()} >>\nstream\n${leaf}\nendstream")
+        } else {
+            let next_id = id + 1u64
+            let body = if invoke_chain { "/FmNext Do" } else { "" }
+            objects.push("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /FmNext ${next_id} 0 R >> >> /Length ${body.len()} >>\nstream\n${body}\nendstream")
+        }
+    }
+    let page_content = if invoke_chain { "/Fm0 Do" } else { "" }
+    objects.push("<< /Length ${page_content.len()} >>\nstream\n${page_content}\nendstream")
+    rd_assemble(objects)
+}
+
+priv fn rd_build_shared_pdf() -> Vec<u8> {
+    let objects: Vec<str> = []
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objects.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 17 0 R /Resources << /XObject << /ADeep 16 0 R /ZShallow 6 0 R >> >> >>")
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    objects.push("<< /Type /XObject /Subtype /Image /Width 50 /Height 40 /Length 8 >>\nstream\nxxxxxxxx\nendstream")
+    let shared = "BT /F1 12 Tf (Shared form) Tj ET"
+    objects.push("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /Font << /F1 4 0 R >> /XObject << /Im0 5 0 R >> >> /Length ${shared.len()} >>\nstream\n${shared}\nendstream")
+    let next: u64 = 6u64
+    for k in 0..10u64 {
+        let id = 7u64 + k
+        objects.push("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /FmNext ${next} 0 R >> >> /Length 0 >>\nstream\n\nendstream")
+        next = id
+    }
+    let shared_content = "/ZShallow Do"
+    objects.push("<< /Length ${shared_content.len()} >>\nstream\n${shared_content}\nendstream")
+    rd_assemble(objects)
+}
+
+priv fn rd_build_cyclic_pdf() -> Vec<u8> {
+    let objects: Vec<str> = []
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objects.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 7 0 R /Resources << /XObject << /F0 5 0 R >> >> >>")
+    objects.push("<< /Type /XObject /Subtype /Image /Width 30 /Height 20 /Length 8 >>\nstream\nxxxxxxxx\nendstream")
+    let one = "BT (one) Tj ET /F1 Do"
+    objects.push("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F1 6 0 R >> >> /Length ${one.len()} >>\nstream\n${one}\nendstream")
+    let two = "BT (two) Tj ET /F0 Do /Im0 Do"
+    objects.push("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F0 5 0 R /Im0 4 0 R >> >> /Length ${two.len()} >>\nstream\n${two}\nendstream")
+    let cyc_content = "/F0 Do"
+    objects.push("<< /Length ${cyc_content.len()} >>\nstream\n${cyc_content}\nendstream")
+    rd_assemble(objects)
+}
+
+// ---------------------------------------------------------------------------
+// Form XObject recursion (reference detector.rs)
+// ---------------------------------------------------------------------------
+
+test "regression form recursion: deep nested chain terminates at depth cap" {
+    let pdf = rd_build_chain_pdf(5000u64, true)
+    let loaded = load_pdf_mem(pdf)
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    let doc = d
+    let analysis = analyze_page(mut doc, doc.pages[0])
+    assert analysis.text_operator_count == 0u32
+    assert !analysis.has_images
+    let (has_images, total_area, has_template) = analyze_page_images(mut doc, doc.pages[0])
+    assert !has_images
+    assert total_area == 0u64
+    assert !has_template
+    let result = detect_from_document(mut doc, DetectionConfig.default())
+    assert result.page_count == 1u32
+    assert result.pages_sampled == 1u32
+}
+
+test "regression form recursion: cyclic forms terminate cleanly when invoked" {
+    let pdf = rd_build_cyclic_pdf()
+    let loaded = load_pdf_mem(pdf)
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    let doc = d
+    let analysis = analyze_page(mut doc, doc.pages[0])
+    assert analysis.text_operator_count == 2u32
+    assert analysis.image_count == 1u32
+    assert analysis.has_images
+    let (has_images, total_area, _) = analyze_page_images(mut doc, doc.pages[0])
+    assert has_images
+    assert total_area == 30u64 * 20u64
+}
+
+test "regression form recursion: shared form across deep and shallow paths is scanned when invoked" {
+    let pdf = rd_build_shared_pdf()
+    let loaded = load_pdf_mem(pdf)
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    let doc = d
+    let analysis = analyze_page(mut doc, doc.pages[0])
+    assert analysis.text_operator_count == 1u32
+    assert analysis.has_images
+    let (has_images, total_area, _) = analyze_page_images(mut doc, doc.pages[0])
+    assert has_images
+    assert total_area == 50u64 * 40u64
+}
