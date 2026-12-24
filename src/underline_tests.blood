@@ -1,0 +1,593 @@
+namespace pdf_inspector
+
+// Tests for underline.blood, ported from the reference
+// src/extractor/underline.rs unit tests.
+
+priv fn ut_item(text: str, x: f32, y: f32, width: f32, font_size: f32) -> TextItem {
+    TextItem {
+        text: text.clone(), x, y, width, height: font_size, rotation: 0.0,
+        advance_known: true, font: "F1", font_tag: "", legacy_symbol_rewrite: false,
+        font_size, page: 1u32, is_bold: false, is_italic: false, font_weight: .None,
+        bold_source: .None, fixed_pitch: .None, fill_color: .None, stroke_color: .None,
+        render_mode: .None, is_underline: false, is_strikeout: false,
+        layout_strikeout: false, item_type: .Text, mcid: .None, baseline_shift: 0.0,
+    }
+}
+
+priv fn ut_hline(x1: f32, x2: f32, y: f32) -> PdfLine {
+    PdfLine { x1, y1: y, x2, y2: y, stroke_width: 1.0, page: 1u32 }
+}
+
+priv fn ut_cell_rect(x: f32, y: f32, width: f32, height: f32) -> PdfRect {
+    PdfRect { x, y, width, height, page: 1u32 }
+}
+
+priv fn ut_thin_rect(x: f32, y: f32, width: f32) -> PdfRect {
+    PdfRect { x, y, width, height: 0.8, page: 1u32 }
+}
+
+priv fn ut_all_underlined(items: [TextItem]) -> bool {
+    for i in 0..items.len() {
+        if !items[i].is_underline { return false }
+    }
+    true
+}
+
+priv fn ut_all_struck(items: [TextItem]) -> bool {
+    for i in 0..items.len() {
+        if !items[i].is_strikeout { return false }
+    }
+    true
+}
+
+priv fn ut_none_underlined(items: [TextItem]) -> bool {
+    for i in 0..items.len() {
+        if items[i].is_underline { return false }
+    }
+    true
+}
+
+priv fn ut_none_struck(items: [TextItem]) -> bool {
+    for i in 0..items.len() {
+        if items[i].is_strikeout { return false }
+    }
+    true
+}
+
+priv fn ut_none_decorated(items: [TextItem]) -> bool {
+    for i in 0..items.len() {
+        if items[i].is_strikeout || items[i].is_underline { return false }
+    }
+    true
+}
+
+test "underline: stroked_line_under_baseline_marks_underline" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("underlined", 100.0, 500.0, 60.0, 10.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(99.0, 161.0, 498.5))
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert items[0].is_underline
+}
+
+test "underline: thin_filled_rect_under_baseline_marks_underline" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("underlined", 100.0, 500.0, 60.0, 10.0))
+    let rects: Vec<PdfRect> = []
+    rects.push(ut_thin_rect(100.0, 497.8, 60.0))
+    mark_underlined_items(mut items, rects, [], 1u32)
+    assert items[0].is_underline
+}
+
+test "underline: thin_rects_far_from_text_leave_the_verdict_unchanged" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("underlined", 100.0, 500.0, 60.0, 10.0))
+    let rects: Vec<PdfRect> = []
+    rects.push(ut_thin_rect(100.0, 497.8, 60.0))
+    for i in 0u64..5000u64 {
+        let col = (i % 50u64).to_f32()
+        let row = (i / 50u64).to_f32()
+        rects.push(ut_thin_rect(300.0 + col * 3.0, 100.0 + row * 1.5, 2.5))
+    }
+    mark_underlined_items(mut items, rects, [], 1u32)
+    assert items[0].is_underline
+    assert !items[0].is_strikeout
+}
+
+test "underline: long_rule_under_multiple_items_marks_each" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("first", 100.0, 500.0, 40.0, 10.0))
+    items.push(ut_item("second", 145.0, 500.0, 50.0, 10.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(98.0, 200.0, 498.0))
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert items[0].is_underline
+    assert items[1].is_underline
+}
+
+test "underline: line_far_below_baseline_is_not_an_underline" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("text", 100.0, 500.0, 60.0, 10.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(90.0, 300.0, 470.0))
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert !items[0].is_underline
+}
+
+test "underline: thick_stroked_line_is_not_an_underline" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("text", 100.0, 500.0, 60.0, 10.0))
+    let lines: Vec<PdfLine> = []
+    let line = ut_hline(99.0, 161.0, 498.5)
+    line.stroke_width = 4.0
+    lines.push(line)
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert !items[0].is_underline
+}
+
+test "underline: mid_glyph_rule_marks_strikeout_not_underline" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("struck out", 100.0, 500.0, 60.0, 10.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(99.0, 161.0, 503.0))
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert items[0].is_strikeout
+    assert !items[0].is_underline
+}
+
+test "underline: long_connector_crossing_text_is_not_a_strikeout" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("diagram label", 160.0, 500.0, 60.0, 10.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(100.0, 280.0, 503.0))
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert !items[0].is_strikeout
+}
+
+test "underline: chart_rule_ending_inside_short_label_is_not_a_strikeout" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("T 18", 300.0, 500.0, 20.0, 10.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(100.0, 315.0, 503.0))
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert !items[0].is_strikeout
+}
+
+test "underline: connected_diagram_segment_is_not_a_strikeout" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("V8", 100.0, 500.0, 12.0, 10.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(99.0, 113.0, 503.0))
+    lines.push(PdfLine { x1: 106.0, y1: 496.0, x2: 109.0, y2: 510.0, stroke_width: 1.0, page: 1u32 })
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert !items[0].is_strikeout
+}
+
+test "underline: connected_filled_rect_is_not_a_strikeout" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("V8", 100.0, 500.0, 12.0, 10.0))
+    let rects: Vec<PdfRect> = []
+    rects.push(ut_thin_rect(99.0, 502.6, 14.0))
+    rects.push(PdfRect { x: 106.0, y: 496.0, width: 2.0, height: 14.0, page: 1u32 })
+    mark_underlined_items(mut items, rects, [], 1u32)
+    assert !items[0].is_strikeout
+}
+
+test "underline: broad_fill_behind_text_does_not_block_strikeout" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("deleted", 100.0, 500.0, 40.0, 10.0))
+    let rects: Vec<PdfRect> = []
+    rects.push(ut_thin_rect(99.0, 502.6, 42.0))
+    rects.push(PdfRect { x: 90.0, y: 490.0, width: 100.0, height: 20.0, page: 1u32 })
+    mark_underlined_items(mut items, rects, [], 1u32)
+    assert items[0].is_strikeout
+}
+
+test "underline: list_bullet_is_not_a_strikeout" {
+    for marker in ["•", "-", "*"] {
+        let items: Vec<TextItem> = []
+        items.push(ut_item(marker, 100.0, 500.0, 6.0, 10.0))
+        let lines: Vec<PdfLine> = []
+        lines.push(ut_hline(99.0, 107.0, 503.0))
+        mark_underlined_items(mut items, [], lines, 1u32)
+        assert !items[0].is_strikeout
+    }
+}
+
+test "underline: snug_rule_marks_adjacent_split_runs_as_strikeout" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("deleted", 100.0, 500.0, 40.0, 10.0))
+    items.push(ut_item("text", 142.0, 500.0, 25.0, 10.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(99.0, 168.0, 503.0))
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert ut_all_struck(items)
+}
+
+test "underline: snug_rule_groups_split_runs_with_baseline_drift" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("deleted", 100.0, 500.0, 40.0, 10.0))
+    items.push(ut_item("text", 142.0, 498.0, 25.0, 10.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(99.0, 168.0, 503.0))
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert ut_all_struck(items)
+}
+
+test "underline: snug_rule_keeps_inline_superscript_in_strike_owner" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("deleted", 100.0, 500.0, 40.0, 10.0))
+    items.push(ut_item("2", 140.5, 503.0, 4.0, 6.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(99.0, 145.0, 503.0))
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert ut_all_struck(items)
+}
+
+test "underline: snug_rule_keeps_inline_subscript_in_strike_owner" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("deleted", 100.0, 500.0, 40.0, 10.0))
+    items.push(ut_item("2", 140.5, 497.0, 4.0, 6.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(99.0, 145.0, 503.0))
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert ut_all_struck(items)
+}
+
+test "underline: baseline_rule_marks_underline_not_strikeout" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("underlined", 100.0, 500.0, 60.0, 10.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(99.0, 161.0, 498.5))
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert items[0].is_underline
+    assert !items[0].is_strikeout
+}
+
+test "underline: overline_is_neither_underline_nor_strikeout" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("text", 100.0, 500.0, 60.0, 10.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(99.0, 161.0, 507.0))
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert !items[0].is_underline
+    assert !items[0].is_strikeout
+}
+
+test "underline: thin_filled_rect_at_mid_glyph_marks_strikeout" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("struck out", 100.0, 500.0, 60.0, 10.0))
+    let rects: Vec<PdfRect> = []
+    rects.push(ut_thin_rect(100.0, 502.6, 60.0))
+    mark_underlined_items(mut items, rects, [], 1u32)
+    assert items[0].is_strikeout
+    assert !items[0].is_underline
+}
+
+test "underline: line_above_baseline_is_not_an_underline" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("text", 100.0, 500.0, 60.0, 10.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(90.0, 300.0, 505.0))
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert !items[0].is_underline
+}
+
+test "underline: insufficient_horizontal_overlap_is_not_an_underline" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("wide text item", 100.0, 500.0, 100.0, 10.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(100.0, 125.0, 498.5))
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert !items[0].is_underline
+}
+
+test "underline: negative_width_rect_is_normalized_and_marks_underline" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("underlined", 100.0, 500.0, 60.0, 10.0))
+    let rects: Vec<PdfRect> = []
+    rects.push(PdfRect { x: 160.0, y: 497.8, width: -60.0, height: 0.8, page: 1u32 })
+    mark_underlined_items(mut items, rects, [], 1u32)
+    assert items[0].is_underline
+}
+
+test "underline: negative_height_band_is_not_an_underline" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("text", 100.0, 500.0, 60.0, 10.0))
+    let rects: Vec<PdfRect> = []
+    rects.push(PdfRect { x: 95.0, y: 509.0, width: 80.0, height: -14.0, page: 1u32 })
+    mark_underlined_items(mut items, rects, [], 1u32)
+    assert !items[0].is_underline
+}
+
+test "underline: thick_band_is_not_an_underline" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("text", 100.0, 500.0, 60.0, 10.0))
+    let rects: Vec<PdfRect> = []
+    rects.push(PdfRect { x: 95.0, y: 495.0, width: 80.0, height: 14.0, page: 1u32 })
+    mark_underlined_items(mut items, rects, [], 1u32)
+    assert !items[0].is_underline
+}
+
+test "underline: vertical_line_is_not_an_underline" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("text", 100.0, 500.0, 60.0, 10.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(PdfLine { x1: 120.0, y1: 498.0, x2: 120.0, y2: 400.0, stroke_width: 1.0, page: 1u32 })
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert !items[0].is_underline
+}
+
+test "underline: other_pages_graphics_do_not_mark" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("text", 100.0, 500.0, 60.0, 10.0))
+    let lines: Vec<PdfLine> = []
+    let line = ut_hline(99.0, 161.0, 498.5)
+    line.page = 2u32
+    lines.push(line)
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert !items[0].is_underline
+}
+
+test "underline: repeated_table_row_rules_do_not_mark_cell_text" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("A", 110.0, 500.0, 20.0, 10.0))
+    items.push(ut_item("B", 110.0, 480.0, 20.0, 10.0))
+    items.push(ut_item("C", 110.0, 460.0, 20.0, 10.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(100.0, 150.0, 498.0))
+    lines.push(ut_hline(100.0, 150.0, 478.0))
+    lines.push(ut_hline(100.0, 150.0, 458.0))
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert ut_none_underlined(items)
+}
+
+test "underline: row_separator_under_spaced_column_labels_is_not_an_underline" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("Date", 100.0, 500.0, 25.0, 10.0))
+    items.push(ut_item("Rate", 200.0, 500.0, 25.0, 10.0))
+    items.push(ut_item("Yield", 300.0, 500.0, 30.0, 10.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(90.0, 340.0, 498.0))
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert ut_none_underlined(items)
+}
+
+test "underline: repeated_snug_underlines_survive_ruling_filter" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("first underlined line of text", 50.0, 700.0, 300.0, 11.0))
+    items.push(ut_item("second underlined line here", 50.0, 650.0, 300.0, 11.0))
+    items.push(ut_item("third underlined line as well", 50.0, 600.0, 300.0, 11.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(50.0, 350.0, 697.0))
+    lines.push(ut_hline(50.0, 350.0, 647.0))
+    lines.push(ut_hline(50.0, 350.0, 597.0))
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert ut_all_underlined(items)
+}
+
+test "underline: repeated_snug_strikethroughs_survive_ruling_filter" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("first struck line of text", 50.0, 700.0, 300.0, 11.0))
+    items.push(ut_item("second struck line here", 50.0, 650.0, 300.0, 11.0))
+    items.push(ut_item("third struck line as well", 50.0, 600.0, 300.0, 11.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(50.0, 350.0, 703.0))
+    lines.push(ut_hline(50.0, 350.0, 653.0))
+    lines.push(ut_hline(50.0, 350.0, 603.0))
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert ut_all_struck(items)
+    assert ut_none_underlined(items)
+    for i in 0..items.len() {
+        assert !items[i].layout_strikeout
+    }
+}
+
+test "underline: lone_strikethrough_is_layout_evidence" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("struck out", 100.0, 500.0, 60.0, 10.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(99.0, 161.0, 503.0))
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert items[0].is_strikeout && items[0].layout_strikeout
+}
+
+test "underline: repeated_rules_through_spaced_cells_are_not_strikethroughs" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("cell a", 50.0, 700.0, 60.0, 11.0))
+    items.push(ut_item("cell b", 190.0, 700.0, 60.0, 11.0))
+    items.push(ut_item("cell c", 330.0, 700.0, 70.0, 11.0))
+    items.push(ut_item("cell d", 50.0, 650.0, 60.0, 11.0))
+    items.push(ut_item("cell e", 190.0, 650.0, 60.0, 11.0))
+    items.push(ut_item("cell f", 330.0, 650.0, 70.0, 11.0))
+    items.push(ut_item("cell g", 50.0, 600.0, 60.0, 11.0))
+    items.push(ut_item("cell h", 190.0, 600.0, 60.0, 11.0))
+    items.push(ut_item("cell i", 330.0, 600.0, 70.0, 11.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(50.0, 400.0, 703.0))
+    lines.push(ut_hline(50.0, 400.0, 653.0))
+    lines.push(ut_hline(50.0, 400.0, 603.0))
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert ut_none_struck(items)
+}
+
+test "underline: rows_above_and_below_a_rule_do_not_pool_into_one_owner" {
+    let items: Vec<TextItem> = []
+    let lines: Vec<PdfLine> = []
+    for row in 0u64..4u64 {
+        let base = 700.0 - row.to_f32() * 20.0
+        items.push(ut_item("aaaa", 50.0, base, 40.0, 10.0))
+        items.push(ut_item("bbbb", 104.0, base - 10.0, 40.0, 10.0))
+        lines.push(ut_hline(50.0, 144.0, base - 7.0))
+    }
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert ut_none_decorated(items)
+}
+
+test "underline: snug_rescue_spans_split_runs_on_one_line" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("run one", 50.0, 700.0, 100.0, 11.0))
+    items.push(ut_item("run two", 150.5, 700.0, 100.0, 11.0))
+    items.push(ut_item("run three", 251.0, 700.0, 99.0, 11.0))
+    items.push(ut_item("other a", 50.0, 650.0, 300.0, 11.0))
+    items.push(ut_item("other b", 50.0, 600.0, 300.0, 11.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(50.0, 350.0, 697.0))
+    lines.push(ut_hline(50.0, 350.0, 647.0))
+    lines.push(ut_hline(50.0, 350.0, 597.0))
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert items[0].is_underline && items[1].is_underline && items[2].is_underline
+}
+
+test "underline: snug_rescue_denied_for_row_with_cell_gaps" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("cell a", 50.0, 700.0, 60.0, 11.0))
+    items.push(ut_item("cell b", 190.0, 700.0, 60.0, 11.0))
+    items.push(ut_item("cell c", 330.0, 700.0, 70.0, 11.0))
+    items.push(ut_item("cell d", 50.0, 650.0, 60.0, 11.0))
+    items.push(ut_item("cell e", 190.0, 650.0, 60.0, 11.0))
+    items.push(ut_item("cell f", 330.0, 650.0, 70.0, 11.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(50.0, 400.0, 697.0))
+    lines.push(ut_hline(50.0, 400.0, 647.0))
+    lines.push(ut_hline(50.0, 400.0, 597.0))
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert ut_none_underlined(items)
+}
+
+test "underline: snug_rescue_denied_inside_cell_box" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("one wide cell row", 50.0, 700.0, 300.0, 11.0))
+    items.push(ut_item("second wide cell", 50.0, 650.0, 300.0, 11.0))
+    items.push(ut_item("third wide cell", 50.0, 600.0, 300.0, 11.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(50.0, 350.0, 697.0))
+    lines.push(ut_hline(50.0, 350.0, 647.0))
+    lines.push(ut_hline(50.0, 350.0, 597.0))
+    let boxes: Vec<PdfRect> = []
+    boxes.push(ut_cell_rect(45.0, 690.0, 320.0, 50.0))
+    boxes.push(ut_cell_rect(45.0, 640.0, 320.0, 50.0))
+    boxes.push(ut_cell_rect(45.0, 590.0, 320.0, 50.0))
+    mark_underlined_items(mut items, boxes, lines, 1u32)
+    assert ut_none_underlined(items)
+}
+
+test "underline: same_row_spaced_rule_segments_do_not_mark_column_labels" {
+    let items: Vec<TextItem> = []
+    items.push(ut_item("Date", 100.0, 500.0, 25.0, 10.0))
+    items.push(ut_item("Rate", 200.0, 500.0, 25.0, 10.0))
+    items.push(ut_item("Yield", 300.0, 500.0, 30.0, 10.0))
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(98.0, 128.0, 498.0))
+    lines.push(ut_hline(198.0, 228.0, 498.0))
+    lines.push(ut_hline(298.0, 333.0, 498.0))
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert ut_none_underlined(items)
+}
+
+test "underline: vertical_run_is_never_underlined_by_a_rule_under_its_box" {
+    let vertical = ut_item("Header", 100.0, 500.0, 10.0, 10.0)
+    vertical.height = 60.0
+    vertical.rotation = 90.0
+    let horizontal = ut_item("Header", 100.0, 500.0, 10.0, 10.0)
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(98.0, 112.0, 498.5))
+
+    let items: Vec<TextItem> = []
+    items.push(vertical)
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert !items[0].is_underline
+
+    let items: Vec<TextItem> = []
+    items.push(horizontal)
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert items[0].is_underline
+
+    let flipped = ut_item("Header", 100.0, 500.0, 10.0, 10.0)
+    flipped.rotation = 180.0
+    let items: Vec<TextItem> = []
+    items.push(flipped)
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert !items[0].is_underline
+    assert !items[0].is_strikeout
+}
+
+test "underline: upside_down_run_is_underlined_by_a_rule_over_its_box" {
+    let flipped = ut_item("Header", 100.0, 500.0, 10.0, 10.0)
+    flipped.rotation = 180.0
+    let upright = ut_item("Header", 100.0, 500.0, 10.0, 10.0)
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(98.0, 112.0, 511.5))
+
+    let items: Vec<TextItem> = []
+    items.push(flipped)
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert items[0].is_underline
+    assert !items[0].is_strikeout
+
+    let items: Vec<TextItem> = []
+    items.push(upright)
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert !items[0].is_underline
+    assert !items[0].is_strikeout
+}
+
+test "underline: oblique_run_is_never_decorated_by_a_horizontal_rule" {
+    let oblique = ut_item("Callout", 100.0, 500.0, 40.0, 10.0)
+    oblique.rotation = 30.0
+    oblique.height = 30.0
+    let under: Vec<PdfLine> = []
+    under.push(ut_hline(99.0, 141.0, 498.5))
+    let items: Vec<TextItem> = []
+    items.push(oblique.clone())
+    mark_underlined_items(mut items, [], under, 1u32)
+    assert !items[0].is_underline && !items[0].is_strikeout
+    let through: Vec<PdfLine> = []
+    through.push(ut_hline(100.0, 140.0, 503.0))
+    let items: Vec<TextItem> = []
+    items.push(oblique)
+    mark_underlined_items(mut items, [], through, 1u32)
+    assert !items[0].is_underline && !items[0].is_strikeout
+
+    let skewed = ut_item("Header", 100.0, 500.0, 40.0, 10.0)
+    skewed.rotation = 2.0
+    let items: Vec<TextItem> = []
+    items.push(skewed)
+    mark_underlined_items(mut items, [], under, 1u32)
+    assert items[0].is_underline
+}
+
+test "underline: upside_down_fragments_of_different_sizes_share_a_strike_row" {
+    let small = ut_item("Deleted", 100.0, 500.0, 40.0, 10.0)
+    small.rotation = 180.0
+    let large = ut_item("text", 145.0, 492.0, 40.0, 18.0)
+    large.rotation = 180.0
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(100.0, 185.0, 507.0))
+    let items: Vec<TextItem> = []
+    items.push(small)
+    items.push(large)
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert items[0].is_strikeout
+    assert items[1].is_strikeout
+}
+
+test "underline: upside_down_run_is_struck_by_a_rule_through_its_glyphs" {
+    let flipped = ut_item("Deleted", 100.0, 500.0, 40.0, 10.0)
+    flipped.rotation = 180.0
+    let upright = ut_item("Deleted", 100.0, 500.0, 40.0, 10.0)
+    let lines: Vec<PdfLine> = []
+    lines.push(ut_hline(100.0, 140.0, 507.0))
+
+    let items: Vec<TextItem> = []
+    items.push(flipped)
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert items[0].is_strikeout
+    assert !items[0].is_underline
+
+    let items: Vec<TextItem> = []
+    items.push(upright)
+    mark_underlined_items(mut items, [], lines, 1u32)
+    assert !items[0].is_strikeout
+    assert !items[0].is_underline
+}
