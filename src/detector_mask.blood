@@ -1,0 +1,785 @@
+namespace pdf_inspector
+
+// ---------------------------------------------------------------------------
+// What the executed-content scan reads operators through: a copy of the
+// stream with its strings, comments and inline image data blanked, and the
+// operand lookbacks — numbers, a name, how much text a show operator has to
+// show — that the scan runs on it. Whitespace throughout is the file
+// format's: NUL, TAB, LF, FF, CR and SPACE.
+// Port of reference detector/content_mask.rs.
+// ---------------------------------------------------------------------------
+
+/// A set of bytes: insertion-ordered items plus a 256-slot membership mask.
+pub struct ByteSet {
+    pub items: Vec<u8>
+    pub mask: Vec<u8>
+}
+
+pub fn ByteSet.new() -> ByteSet {
+    ByteSet { items: [], mask: Vec.filled(256u64, 0u8) }
+}
+
+pub fn ByteSet.insert(mut s: ByteSet, b: u8) {
+    let idx = b.to_u64()
+    if s.mask[idx] == 0u8 {
+        s.mask[idx] = 1u8
+        s.items.push(b)
+    }
+}
+
+pub fn ByteSet.contains(s: ByteSet, b: u8) -> bool {
+    s.mask[b.to_u64()] != 0u8
+}
+
+pub fn ByteSet.len(s: ByteSet) -> u64 {
+    s.items.len()
+}
+
+pub fn det_is_ws(b: u8) -> bool {
+    b == 0u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8 || b == 32u8
+}
+
+pub fn det_is_name_delim(b: u8) -> bool {
+    det_is_ws(b) || b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']'
+        || b == '{' || b == '}' || b == '/' || b == '%'
+}
+
+pub fn det_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn det_slice_starts_with(data: [u8], pos: u64, token: [u8]) -> bool {
+    if pos + token.len() > data.len() { return false }
+    for i in 0..token.len() {
+        if data[pos + i] != token[i] { return false }
+    }
+    true
+}
+
+/// Whether `byte` ends the operator token before it: whitespace, or an
+/// opening delimiter, since a stream may run one token into the next
+/// (`Tf[`, `Tj(`, `BI/W`).
+pub fn ends_token(byte: u8) -> bool {
+    det_is_ws(byte) || byte == '/' || byte == '[' || byte == '(' || byte == '<' || byte == '%'
+}
+
+/// The bytes a name written in a content stream stands for: each `#xx` — a
+/// `#` and two hex digits — decoded to the byte it spells, as the parser
+/// decodes the names that key a resource dictionary, so that `/Im#30 Do`
+/// finds the `Im0` the resources bind. A `#` not followed by two hex digits
+/// is kept as it is.
+pub fn decode_name_escapes(name: [u8]) -> Vec<u8> {
+    let decoded: Vec<u8> = Vec.with_capacity(name.len())
+    let i: u64 = 0
+    while i < name.len() {
+        if name[i] == '#' && i + 2 < name.len() {
+            let hi = det_hex_val(name[i + 1])
+            let lo = det_hex_val(name[i + 2])
+            if hi is .Some(h) && lo is .Some(l) {
+                decoded.push(h * 16u8 + l)
+                i += 3
+                continue
+            }
+        }
+        decoded.push(name[i])
+        i += 1
+    }
+    decoded
+}
+
+priv fn det_hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+/// How many components a device or CIE-based colour space has, by its name
+/// as an inline image's header abbreviates it or a resource dictionary
+/// spells it; `None` for any other.
+pub fn device_colour_space_components(name: [u8]) -> Option<u32> {
+    if det_bytes_eq(name, b"G") || det_bytes_eq(name, b"DeviceGray") || det_bytes_eq(name, b"CalGray")
+        || det_bytes_eq(name, b"I") || det_bytes_eq(name, b"Indexed")
+    {
+        return .Some(1)
+    }
+    if det_bytes_eq(name, b"RGB") || det_bytes_eq(name, b"DeviceRGB") || det_bytes_eq(name, b"CalRGB")
+        || det_bytes_eq(name, b"Lab")
+    {
+        return .Some(3)
+    }
+    if det_bytes_eq(name, b"CMYK") || det_bytes_eq(name, b"DeviceCMYK") { return .Some(4) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Inline image header tokens
+// ---------------------------------------------------------------------------
+
+priv const HT_NAME: u8 = 0u8
+priv const HT_NUMBER: u8 = 1u8
+priv const HT_WORD: u8 = 2u8
+priv const HT_ARRAY_OPEN: u8 = 3u8
+priv const HT_ARRAY_CLOSE: u8 = 4u8
+priv const HT_DICT_OPEN: u8 = 5u8
+priv const HT_DICT_CLOSE: u8 = 6u8
+priv const HT_OTHER: u8 = 7u8
+
+@derive(Copy)
+struct HeaderToken {
+    kind: u8
+    num: f64
+    start: u64
+    len: u64
+}
+
+struct HeaderTokens {
+    tokens: Vec<HeaderToken>
+    pool: Vec<u8>
+}
+
+/// The header's tokens, split at whitespace and at delimiters — a name runs
+/// into the next token without whitespace (`/W 1/H 1`), as names do; a
+/// comment, which runs to the end of its line, is no token.
+priv fn header_tokens(header: [u8]) -> HeaderTokens {
+    let tokens: Vec<HeaderToken> = []
+    let pool: Vec<u8> = []
+    let i: u64 = 0
+    while i < header.len() {
+        let byte = header[i]
+        if det_is_ws(byte) {
+            i += 1
+            continue
+        }
+        if byte == '/' {
+            let start = i + 1
+            let end = start
+            while end < header.len() && !det_is_name_delim(header[end]) { end += 1 }
+            let decoded = decode_name_escapes(header[start..end])
+            let pstart = pool.len()
+            pool.push_bytes(decoded)
+            tokens.push(HeaderToken { kind: HT_NAME, num: 0.0, start: pstart, len: decoded.len() })
+            i = end
+        } else if byte == '[' {
+            tokens.push(HeaderToken { kind: HT_ARRAY_OPEN, num: 0.0, start: 0, len: 0 })
+            i += 1
+        } else if byte == ']' {
+            tokens.push(HeaderToken { kind: HT_ARRAY_CLOSE, num: 0.0, start: 0, len: 0 })
+            i += 1
+        } else if byte == '<' && i + 1 < header.len() && header[i + 1] == '<' {
+            tokens.push(HeaderToken { kind: HT_DICT_OPEN, num: 0.0, start: 0, len: 0 })
+            i += 2
+        } else if byte == '>' && i + 1 < header.len() && header[i + 1] == '>' {
+            tokens.push(HeaderToken { kind: HT_DICT_CLOSE, num: 0.0, start: 0, len: 0 })
+            i += 2
+        } else if byte == '<' {
+            while i < header.len() && header[i] != '>' { i += 1 }
+            tokens.push(HeaderToken { kind: HT_OTHER, num: 0.0, start: 0, len: 0 })
+            i += 1
+        } else if byte == '(' {
+            let depth: i64 = 0
+            while i < header.len() {
+                let c = header[i]
+                if c == '\\' {
+                    i += 1
+                } else if c == '(' {
+                    depth += 1
+                } else if c == ')' {
+                    depth -= 1
+                    if depth == 0 { break }
+                }
+                i += 1
+            }
+            tokens.push(HeaderToken { kind: HT_OTHER, num: 0.0, start: 0, len: 0 })
+            i += 1
+        } else if byte == '%' {
+            while i < header.len() && header[i] != '\n' && header[i] != '\r' { i += 1 }
+        } else if byte == ')' || byte == '>' || byte == '{' || byte == '}' {
+            tokens.push(HeaderToken { kind: HT_OTHER, num: 0.0, start: 0, len: 0 })
+            i += 1
+        } else {
+            let start = i
+            while i < header.len() && !det_is_name_delim(header[i]) { i += 1 }
+            let word = header[start..i]
+            let parsed: Option<f64> = try { .Some(std.num.parse_f64_bytes(word)?) } catch { std.Malformed { .. } => .None }
+            if parsed is .Some(number) {
+                tokens.push(HeaderToken { kind: HT_NUMBER, num: number, start: 0, len: 0 })
+            } else {
+                let pstart = pool.len()
+                pool.push_bytes(word)
+                tokens.push(HeaderToken { kind: HT_WORD, num: 0.0, start: pstart, len: word.len() })
+            }
+        }
+    }
+    HeaderTokens { tokens, pool }
+}
+
+/// The index after the header's own entry named by one of `keys`: a name
+/// inside a nested dictionary or array is a value, not an entry.
+priv fn header_value_at(ht: HeaderTokens, k1: [u8], k2: [u8]) -> Option<u64> {
+    let depth: u64 = 0
+    for at in 0..ht.tokens.len() {
+        let t = ht.tokens[at]
+        if t.kind == HT_ARRAY_OPEN || t.kind == HT_DICT_OPEN {
+            depth += 1
+        } else if t.kind == HT_ARRAY_CLOSE || t.kind == HT_DICT_CLOSE {
+            depth = std.u64.saturating_sub(depth, 1)
+        } else if t.kind == HT_NAME && depth == 0 {
+            let name = ht.pool[t.start..(t.start + t.len)]
+            if det_bytes_eq(name, k1) || (k2.len() > 0 && det_bytes_eq(name, k2)) {
+                return .Some(at + 1)
+            }
+        }
+    }
+    .None
+}
+
+priv fn header_integer_after(ht: HeaderTokens, k1: [u8], k2: [u8]) -> Option<u64> {
+    let .Some(at) = header_value_at(ht, k1, k2) else { return .None }
+    if at >= ht.tokens.len() { return .None }
+    let t = ht.tokens[at]
+    if t.kind == HT_NUMBER && std.f64.fract(t.num) == 0.0 && t.num >= 0.0 {
+        if t.num >= 1.0e18 { return .Some(std.u64.MAX) }
+        return .Some(t.num.to_u64())
+    }
+    .None
+}
+
+/// How many bytes of inline image data of unknown length to take when no
+/// `EI` ends it.
+pub const UNKNOWN_INLINE_IMAGE_LENGTH_BOUND: u64 = 4096
+
+/// The length in bytes of an inline image's data, from its header: the
+/// `/L` (`/Length`) it states, or — for data with no `/F` (`/Filter`) —
+/// width × components × bits per component bits per row, each row padded
+/// to whole bytes, by the height; an image mask (`/IM true`) has one bit
+/// per sample. The components come from `/CS` (`/ColorSpace`): a device
+/// space by its name, an `/Indexed` array as one, any other name as the
+/// resources in force say through `colour_space_components`. `None` when
+/// the data is filtered and its length not stated, or the header cannot
+/// be read — a width, height, bits or colour space missing or unknown —
+/// and the data's end must be looked for instead.
+///
+/// Returns `(length, asked_the_invoker)`: the flag is true when a colour
+/// space name was left to the invoker's resources.
+pub fn inline_image_data_length(
+    mut d: PdfDoc,
+    header: [u8],
+    resources: Vec<pdf.ObjId>,
+    own_first: Option<pdf.ObjId>,
+    mut asked: bool,
+) -> (Option<u64>, bool) {
+    let ht = header_tokens(header)
+    if header_integer_after(ht, b"L", b"Length") is .Some(length) {
+        return (.Some(length), asked)
+    }
+    let filtered = false
+    if header_value_at(ht, b"F", b"Filter") is .Some(at) {
+        if at < ht.tokens.len() {
+            let t = ht.tokens[at]
+            if t.kind == HT_NAME {
+                filtered = true
+            } else if t.kind == HT_ARRAY_OPEN {
+                if at + 1 >= ht.tokens.len() || ht.tokens[at + 1].kind != HT_ARRAY_CLOSE {
+                    filtered = true
+                }
+            }
+        }
+    }
+    if filtered { return (.None, asked) }
+    let .Some(width) = header_integer_after(ht, b"W", b"Width") else { return (.None, asked) }
+    let .Some(height) = header_integer_after(ht, b"H", b"Height") else { return (.None, asked) }
+    let image_mask = false
+    if header_value_at(ht, b"IM", b"ImageMask") is .Some(at) {
+        if at < ht.tokens.len() {
+            let t = ht.tokens[at]
+            if t.kind == HT_WORD && det_bytes_eq(ht.pool[t.start..(t.start + t.len)], b"true") {
+                image_mask = true
+            }
+        }
+    }
+    let bits: u64 = 1
+    let components: u64 = 1
+    if !image_mask {
+        let .Some(b) = header_integer_after(ht, b"BPC", b"BitsPerComponent") else { return (.None, asked) }
+        bits = b
+        let .Some(at) = header_value_at(ht, b"CS", b"ColorSpace") else { return (.None, asked) }
+        if at >= ht.tokens.len() { return (.None, asked) }
+        let t = ht.tokens[at]
+        if t.kind == HT_NAME {
+            let name = ht.pool[t.start..(t.start + t.len)]
+            if device_colour_space_components(name) is .Some(c) {
+                components = c.to_u64()
+            } else {
+                let resolved: Option<u32> = .None
+                if own_first is .Some(own) {
+                    if colour_space_bound(mut d, own, name) is .Some(space) {
+                        resolved = components_of_colour_space(mut d, space, 0)
+                    } else {
+                        asked = true
+                        resolved = colour_space_components(mut d, resources.clone(), name)
+                    }
+                } else {
+                    asked = true
+                    resolved = colour_space_components(mut d, resources.clone(), name)
+                }
+                let .Some(c) = resolved else { return (.None, asked) }
+                components = c.to_u64()
+            }
+        } else if t.kind == HT_ARRAY_OPEN && at + 1 < ht.tokens.len() && ht.tokens[at + 1].kind == HT_NAME {
+            let fam = ht.tokens[at + 1]
+            let fname = ht.pool[fam.start..(fam.start + fam.len)]
+            if det_bytes_eq(fname, b"I") || det_bytes_eq(fname, b"Indexed") {
+                components = 1
+            } else {
+                return (.None, asked)
+            }
+        } else {
+            return (.None, asked)
+        }
+    }
+    let prod = std.u64.saturating_mul(std.u64.saturating_mul(width, components), bits)
+    let row_bytes = (prod / 8u64) + (if prod % 8u64 != 0u64 { 1u64 } else { 0u64 })
+    (.Some(std.u64.saturating_mul(row_bytes, height)), asked)
+}
+
+// ---------------------------------------------------------------------------
+// Masking strings, comments and inline image data
+// ---------------------------------------------------------------------------
+
+/// Whether an operator token may begin at `i`: at the start, or after
+/// whitespace or a closing delimiter.
+priv fn after_token_break(content: [u8], i: u64) -> bool {
+    i == 0 || det_is_ws(content[i - 1]) || content[i - 1] == ')' || content[i - 1] == ']'
+        || content[i - 1] == '>'
+}
+
+/// Just past the `EI` at `at`, after any whitespace; `None` when the token
+/// there is not `EI`.
+priv fn ei_at(content: [u8], at: u64) -> Option<u64> {
+    let j = at
+    while j < content.len() && det_is_ws(content[j]) { j += 1 }
+    if j + 1 < content.len() && content[j] == 'E' && content[j + 1] == 'I'
+        && (j + 2 >= content.len() || ends_token(content[j + 2]))
+    {
+        return .Some(j + 2)
+    }
+    .None
+}
+
+/// Just past the `EI` that ends inline image data starting at `from`: the
+/// first `EI` set off by whitespace on both sides, or failing that the
+/// first `EI` that ends a token, which data written flush against its `EI`
+/// leaves. `None` when there is neither.
+priv fn inline_image_end(content: [u8], from: u64) -> Option<u64> {
+    let flush: Option<u64> = .None
+    let i = from
+    while i + 1 < content.len() {
+        if content[i] == 'E' && content[i + 1] == 'I'
+            && (i + 2 >= content.len() || ends_token(content[i + 2]))
+        {
+            if i > 0 && det_is_ws(content[i - 1]) { return .Some(i + 2) }
+            if flush is .None { flush = .Some(i + 2) }
+        }
+        i += 1
+    }
+    flush
+}
+
+/// `content` with everything that is not an operator or its operands
+/// blanked to spaces, at the same offsets: the insides of literal strings
+/// (nesting and escapes honoured), of hex strings and of comments, and
+/// inline image data, from the `ID` of an inline image `BI` opened through
+/// its `EI` — unfiltered data skipped by the length its header gives, so
+/// that an `EI` among its bytes ends nothing; filtered data, whose length
+/// is not known, to the first `EI` set off by whitespace. The delimiters
+/// stay, so a string still closes an operand; the strings' bytes are read
+/// from the original when a text operator is found.
+///
+/// Returns `(masked, asked_the_invoker)`.
+pub fn mask_strings_comments_and_inline_images(
+    mut d: PdfDoc,
+    content: [u8],
+    resources: Vec<pdf.ObjId>,
+    own_first: Option<pdf.ObjId>,
+) -> (Vec<u8>, bool) {
+    let masked = content.to_vec()
+    let inline_image_header: Option<u64> = .None
+    let asked = false
+    let i: u64 = 0
+    while i < content.len() {
+        let b = content[i]
+        if b == '(' {
+            let depth: u32 = 1
+            i += 1
+            while i < content.len() {
+                let c = content[i]
+                if c == '\\' {
+                    masked[i] = ' '
+                    if i + 1 < content.len() { masked[i + 1] = ' ' }
+                    i += 2
+                    continue
+                } else if c == '(' {
+                    depth += 1
+                } else if c == ')' {
+                    depth -= 1
+                    if depth == 0 { break }
+                }
+                masked[i] = ' '
+                i += 1
+            }
+        } else if b == '<' && i + 1 < content.len() && content[i + 1] == '<' {
+            i += 1
+        } else if b == '<' {
+            i += 1
+            while i < content.len() && content[i] != '>' {
+                masked[i] = ' '
+                i += 1
+            }
+        } else if b == '%' {
+            while i < content.len() && content[i] != '\n' && content[i] != '\r' {
+                masked[i] = ' '
+                i += 1
+            }
+            continue
+        } else if b == 'B' && i + 1 < content.len() && content[i + 1] == 'I'
+            && after_token_break(content, i)
+            && (i + 2 >= content.len() || ends_token(content[i + 2]))
+        {
+            inline_image_header = .Some(i + 2)
+            i += 1
+        } else if b == 'I' && inline_image_header is .Some(hdr) && i + 1 < content.len()
+            && content[i + 1] == 'D' && after_token_break(content, i)
+            && (i + 2 >= content.len() || det_is_ws(content[i + 2]))
+        {
+            let header_start = hdr
+            inline_image_header = .None
+            let header = content[header_start..i]
+            let data = std.num.min<u64>(i + 3, content.len())
+            let (len_opt, asked2) = inline_image_data_length(mut d, header, resources.clone(), own_first, mut asked)
+            asked = asked2
+            let end: u64 = 0
+            if len_opt is .Some(length) {
+                let after = std.num.min<u64>(std.u64.saturating_add(data, length), content.len())
+                if ei_at(content, after) is .Some(e) {
+                    end = e
+                } else if inline_image_end(content, after) is .Some(e) {
+                    end = e
+                } else {
+                    end = after
+                }
+            } else {
+                if inline_image_end(content, data) is .Some(e) {
+                    end = e
+                } else {
+                    end = data + std.num.min<u64>(UNKNOWN_INLINE_IMAGE_LENGTH_BOUND, content.len() - data)
+                }
+            }
+            for k in i..end { masked[k] = ' ' }
+            i = end
+            continue
+        }
+        i += 1
+    }
+    (masked, asked)
+}
+
+// ---------------------------------------------------------------------------
+// Operand lookbacks
+// ---------------------------------------------------------------------------
+
+priv fn is_num_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '+'
+}
+
+/// One numeric token before `end_in`, skipping whitespace, not crossing
+/// `floor`: `(value, token_start)`.
+priv fn number_before(content: [u8], end_in: u64, floor: u64) -> Option<(f64, u64)> {
+    let end = end_in
+    while end > floor && det_is_ws(content[end - 1]) { end -= 1 }
+    let start = end
+    while start > floor && is_num_byte(content[start - 1]) { start -= 1 }
+    if start == end { return .None }
+    let parsed: Option<f64> = try { .Some(std.num.parse_f64_bytes(content[start..end])?) } catch { std.Malformed { .. } => .None }
+    let .Some(value) = parsed else { return .None }
+    .Some((value, start))
+}
+
+pub fn numeric_operands_before_1(content: [u8], op_pos: u64, floor: u64) -> Option<f64> {
+    let .Some(pair) = number_before(content, op_pos, floor) else { return .None }
+    .Some(pair.0)
+}
+
+pub fn numeric_operands_before_2(content: [u8], op_pos: u64, floor: u64) -> Option<(f64, f64)> {
+    let .Some(p2) = number_before(content, op_pos, floor) else { return .None }
+    let .Some(p1) = number_before(content, p2.1, floor) else { return .None }
+    .Some((p1.0, p2.0))
+}
+
+pub fn numeric_operands_before_4(content: [u8], op_pos: u64, floor: u64) -> Option<[f64; 4]> {
+    let .Some(p4) = number_before(content, op_pos, floor) else { return .None }
+    let .Some(p3) = number_before(content, p4.1, floor) else { return .None }
+    let .Some(p2) = number_before(content, p3.1, floor) else { return .None }
+    let .Some(p1) = number_before(content, p2.1, floor) else { return .None }
+    .Some([p1.0, p2.0, p3.0, p4.0])
+}
+
+pub fn numeric_operands_before_6(content: [u8], op_pos: u64, floor: u64) -> Option<[f64; 6]> {
+    let .Some(p6) = number_before(content, op_pos, floor) else { return .None }
+    let .Some(p5) = number_before(content, p6.1, floor) else { return .None }
+    let .Some(p4) = number_before(content, p5.1, floor) else { return .None }
+    let .Some(p3) = number_before(content, p4.1, floor) else { return .None }
+    let .Some(p2) = number_before(content, p3.1, floor) else { return .None }
+    let .Some(p1) = number_before(content, p2.1, floor) else { return .None }
+    .Some([p1.0, p2.0, p3.0, p4.0, p5.0, p6.0])
+}
+
+/// The name operand (`/Name`, given without its slash, its escapes
+/// decoded) before the operator at `op_pos`; `None` when the token there
+/// is not a name or the lookback would cross `floor`.
+pub fn name_operand_before(content: [u8], op_pos: u64, floor: u64) -> Option<Vec<u8>> {
+    let end = op_pos
+    while end > floor && det_is_ws(content[end - 1]) { end -= 1 }
+    let start = end
+    while start > floor && !det_is_name_delim(content[start - 1]) { start -= 1 }
+    if start > floor && start < end && content[start - 1] == '/' {
+        return .Some(decode_name_escapes(content[start..end]))
+    }
+    .None
+}
+
+/// True when the token before `op_pos` (skipping whitespace, not crossing
+/// `floor`) is a string/array closer. Used so `Tj` inside `(Hello Tj World)`
+/// is not treated as an operator.
+pub fn preceding_operand_closer(content: [u8], op_pos: u64, floor: u64) -> bool {
+    let j = op_pos
+    while j > floor {
+        j -= 1
+        if !det_is_ws(content[j]) {
+            return content[j] == ')' || content[j] == '>' || content[j] == ']'
+        }
+    }
+    false
+}
+
+/// Extract the font name operand from content stream bytes preceding a Tf
+/// operator. The Tf operator syntax is: `/FontName size Tf`.
+pub fn extract_font_name_before_tf(content: [u8], tf_pos: u64, floor: u64) -> Option<Vec<u8>> {
+    let j = tf_pos
+    while j > floor && det_is_ws(content[j - 1]) { j -= 1 }
+    while j > floor && ((content[j - 1] >= '0' && content[j - 1] <= '9') || content[j - 1] == '.'
+        || content[j - 1] == '-')
+    {
+        j -= 1
+    }
+    while j > floor && det_is_ws(content[j - 1]) { j -= 1 }
+    let name_end = j
+    while j > floor && content[j - 1] != '/' {
+        if det_is_ws(content[j - 1]) || content[j - 1] == '(' || content[j - 1] == ')' {
+            return .None
+        }
+        j -= 1
+    }
+    if j <= floor || content[j - 1] != '/' { return .None }
+    if j < name_end { .Some(decode_name_escapes(content[j..name_end])) } else { .None }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8
+}
+
+priv fn hex_byte_filter(b: u8) -> bool {
+    b != 0u8 && b != ' ' && b != '\t' && b != '\n'
+}
+
+/// Scan backward from a Tj/TJ operator to find the preceding string operand
+/// and collect unique non-whitespace bytes from it.
+pub fn collect_text_chars_before(content: [u8], op_pos: u64, mut unique_chars: ByteSet, floor: u64) {
+    let j = op_pos
+    let found = false
+    while j > floor {
+        j -= 1
+        if !det_is_ws(content[j]) {
+            found = true
+            break
+        }
+    }
+    if !found || j == floor { return }
+    let closing = content[j]
+    if closing == ')' {
+        let depth: i64 = 1
+        let k = j
+        while k > floor && depth > 0 {
+            k -= 1
+            if content[k] == ')' && (k == 0 || content[k - 1] != '\\') {
+                depth += 1
+            } else if content[k] == '(' && (k == 0 || content[k - 1] != '\\') {
+                depth -= 1
+            }
+        }
+        if depth == 0 && k + 1 < j {
+            for idx in (k + 1)..j {
+                let ch = content[idx]
+                if !is_ascii_ws(ch) { unique_chars.insert(ch) }
+            }
+        }
+    } else if closing == '>' {
+        let k = j
+        let hit = false
+        while k > floor {
+            k -= 1
+            if content[k] == '<' {
+                hit = true
+                break
+            }
+        }
+        if hit && content[k] == '<' && k + 1 < j {
+            let hex_clean: Vec<u8> = []
+            for idx in (k + 1)..j {
+                let b = content[idx]
+                if !is_ascii_ws(b) { hex_clean.push(b) }
+            }
+            let p: u64 = 0
+            while p + 1 < hex_clean.len() {
+                let hi = det_hex_val(hex_clean[p])
+                let lo = det_hex_val(hex_clean[p + 1])
+                if hi is .Some(h) && lo is .Some(l) {
+                    let byte = h * 16u8 + l
+                    if hex_byte_filter(byte) { unique_chars.insert(byte) }
+                }
+                p += 2
+            }
+        }
+    } else if closing == ']' {
+        let k = j
+        let hit = false
+        while k > floor {
+            k -= 1
+            if content[k] == '[' {
+                hit = true
+                break
+            }
+        }
+        if hit && content[k] == '[' {
+            let m = k + 1
+            while m < j {
+                if content[m] == '(' {
+                    let start = m + 1
+                    let depth: i64 = 1
+                    m += 1
+                    while m < j && depth > 0 {
+                        if content[m] == ')' && content[m - 1] != '\\' {
+                            depth -= 1
+                        } else if content[m] == '(' && content[m - 1] != '\\' {
+                            depth += 1
+                        }
+                        if depth > 0 { m += 1 }
+                    }
+                    for idx in start..m {
+                        let ch = content[idx]
+                        if !is_ascii_ws(ch) { unique_chars.insert(ch) }
+                    }
+                } else if content[m] == '<' {
+                    let hex_start = m + 1
+                    m += 1
+                    while m < j && content[m] != '>' { m += 1 }
+                    let hex_clean: Vec<u8> = []
+                    for idx in hex_start..m {
+                        let b = content[idx]
+                        if !is_ascii_ws(b) { hex_clean.push(b) }
+                    }
+                    let p: u64 = 0
+                    while p + 1 < hex_clean.len() {
+                        let hi = det_hex_val(hex_clean[p])
+                        let lo = det_hex_val(hex_clean[p + 1])
+                        if hi is .Some(h) && lo is .Some(l) {
+                            let byte = h * 16u8 + l
+                            if hex_byte_filter(byte) { unique_chars.insert(byte) }
+                        }
+                        p += 2
+                    }
+                }
+                m += 1
+            }
+        }
+    }
+}
+
+priv fn opener_before(masked: [u8], close: u64, floor: u64, opener: u8) -> Option<u64> {
+    let at = close
+    while at > floor {
+        at -= 1
+        if masked[at] == opener { return .Some(at) }
+    }
+    .None
+}
+
+priv fn closer_after(masked: [u8], open: u64, end: u64, closer: u8) -> Option<u64> {
+    let at = open + 1
+    while at < end {
+        if masked[at] == closer { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn literal_bytes(open: u64, close: u64) -> u64 {
+    close - open - 1
+}
+
+priv fn hex_bytes(content: [u8], open: u64, close: u64) -> u64 {
+    let count: u64 = 0
+    for idx in (open + 1)..close {
+        let b = content[idx]
+        if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') { count += 1 }
+    }
+    (count / 2u64) + (if count % 2u64 != 0u64 { 1u64 } else { 0u64 })
+}
+
+/// How many bytes of text the operand of the show operator at `op_pos`
+/// holds: the bytes of a literal string, the digit pairs of a hex string,
+/// or those of the strings among an array's elements — 0 when there is
+/// nothing to show.
+pub fn show_operand_text_bytes(masked: [u8], content: [u8], op_pos: u64, floor: u64) -> u64 {
+    let close = op_pos
+    while close > floor && det_is_ws(masked[close - 1]) { close -= 1 }
+    if close == floor { return 0 }
+    close -= 1
+    let b = masked[close]
+    if b == ')' {
+        if opener_before(masked, close, floor, '(') is .Some(open) {
+            return literal_bytes(open, close)
+        }
+        return 0
+    }
+    if b == '>' {
+        if opener_before(masked, close, floor, '<') is .Some(open) {
+            return hex_bytes(content, open, close)
+        }
+        return 0
+    }
+    if b == ']' {
+        let .Some(array_open) = opener_before(masked, close, floor, '[') else { return 0 }
+        let bytes: u64 = 0
+        let at = array_open + 1
+        while at < close {
+            if masked[at] == '(' {
+                let .Some(end) = closer_after(masked, at, close, ')') else { return 0 }
+                bytes += literal_bytes(at, end)
+                at = end + 1
+            } else if masked[at] == '<' {
+                let .Some(end) = closer_after(masked, at, close, '>') else { return 0 }
+                bytes += hex_bytes(content, at, end)
+                at = end + 1
+            } else {
+                at += 1
+            }
+        }
+        return bytes
+    }
+    0
+}

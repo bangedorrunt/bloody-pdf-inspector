@@ -1,0 +1,2075 @@
+namespace pdf_inspector
+
+// ---------------------------------------------------------------------------
+// Synthetic PDF helpers for detector content-scan tests
+// (ported from reference detector/content_scan_*_tests.rs and detector.rs)
+// ---------------------------------------------------------------------------
+
+priv fn dst_pad10(n: u64) -> str {
+    let s = ""
+    std.text.push_u64_pad_start(mut s, n, 10, std.text.Char(48))
+    s
+}
+
+priv fn dst_assemble(objects: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let offsets: Vec<u64> = []
+    for i in 0..objects.len() {
+        offsets.push(out.len())
+        out.push_u64(i + 1)
+        out.push_str(" 0 obj\n")
+        out.push_str(objects[i])
+        out.push_str("\nendobj\n")
+    }
+    let xref = out.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(objects.len() + 1)
+    out.push_str("\n0000000000 65535 f \n")
+    for i in 0..offsets.len() {
+        out.push_str(dst_pad10(offsets[i]))
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(objects.len() + 1)
+    out.push_str(" /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
+}
+
+/// One page: object 1 catalog, 2 pages, 3 page, 4 content stream, 5.. extra.
+priv fn dst_page(content: str, resources: str, extra: Vec<str>) -> Vec<u8> {
+    let objects: Vec<str> = []
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objects.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources ${resources} /Contents 4 0 R >>")
+    objects.push("<< /Length ${content.len()} >>\nstream\n${content}\nendstream")
+    for i in 0..extra.len() { objects.push(extra[i].clone()) }
+    dst_assemble(objects)
+}
+
+priv fn dst_simple_page(content: str) -> Vec<u8> {
+    dst_page(
+        content,
+        "<< /Font << /F1 5 0 R >> >>",
+        ["<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"],
+    )
+}
+
+priv fn dst_analyze(pdf: Vec<u8>) -> PageAnalysis {
+    let loaded = load_pdf_mem(pdf)
+    match loaded {
+        .Ok(d) => {
+            let doc = d
+            analyze_page(mut doc, doc.pages[0])
+        },
+        .Err(_) => PageAnalysis.default(),
+    }
+}
+
+priv fn dst_detect(pdf: Vec<u8>) -> PdfTypeResult {
+    let loaded = load_pdf_mem(pdf)
+    match loaded {
+        .Ok(d) => {
+            let doc = d
+            detect_from_document(mut doc, DetectionConfig.default())
+        },
+        .Err(_) => PdfTypeResult {
+            pdf_type: .Mixed, page_count: 0u32, pages_sampled: 0u32, pages_with_text: 0u32,
+            confidence: 0.0, title: .None, author: .None, subject: .None, keywords: .None,
+            creator: .None, producer: .None, creation_date: .None, mod_date: .None,
+            ocr_recommended: false, pages_needing_ocr: [], ocr_reasons_by_page: [],
+        },
+    }
+}
+
+priv fn dst_scan_alone(content: str) -> (ContentCounts, u32, u32) {
+    let loaded = load_pdf_mem(dst_simple_page(""))
+    match loaded {
+        .Ok(d) => {
+            let doc = d
+            let state = ContentScanState.new(
+                det_letter_box(), false, executed_form_bytes_budget(), page_content_bytes_budget(),
+            )
+            let chars = ByteSet.new()
+            let fonts: Vec<Vec<u8>> = []
+            let bytes = std.bytes.of_str(content)
+            let counts = scan_content_stream(
+                mut doc, bytes.view_of(), mut chars, mut fonts, mut state, [],
+            )
+            (counts, state.executed_text_ops, state.executed_hidden_text_ops)
+        },
+        .Err(_) => (ContentCounts.default(), 0u32, 0u32),
+    }
+}
+
+priv fn dst_executed_state(pdf: Vec<u8>, streams: Vec<str>) -> ContentScanState {
+    let loaded = load_pdf_mem(pdf)
+    match loaded {
+        .Ok(d) => {
+            let doc = d
+            let page = doc.pages[0]
+            let resources = page_resource_chain(mut doc, page)
+            let state = ContentScanState.new(
+                det_letter_box(), true, executed_form_bytes_budget(), page_content_bytes_budget(),
+            )
+            for i in 0..streams.len() {
+                let chars = ByteSet.new()
+                let fonts: Vec<Vec<u8>> = []
+                let bytes = std.bytes.of_str(streams[i])
+                scan_content_stream(
+                    mut doc, bytes.view_of(), mut chars, mut fonts, mut state, resources.clone(),
+                )
+            }
+            state
+        },
+        .Err(_) => ContentScanState.new(
+            det_letter_box(), true, executed_form_bytes_budget(), page_content_bytes_budget(),
+        ),
+    }
+}
+
+priv fn dst_executed(pdf: Vec<u8>, streams: Vec<str>) -> (u32, u32, f64) {
+    let state = dst_executed_state(pdf, streams)
+    (state.executed_text_ops, state.executed_hidden_text_ops, state.covered_image_area())
+}
+
+priv fn dst_close(a: f64, b: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d } else { d } < 1e-6
+}
+
+priv fn dst_about(covered: f64, expected: f64) -> bool {
+    if expected == 0.0 {
+        covered == 0.0
+    } else {
+        let d = covered - expected
+        let ad = if d < 0.0 { -d } else { d }
+        ad <= expected * 0.1
+    }
+}
+
+priv fn dst_page_area() -> f64 { 612.0 * 792.0 }
+
+priv fn dst_full_page_image() -> str { "q 612 0 0 792 0 0 cm /Im0 Do Q\n" }
+
+priv fn dst_glyph_layer(mode: u8) -> str {
+    let layer = "${mode} Tr\n"
+    let glyphs = "thepagecarriesalayernobodysees"
+    for n in 0..120u64 {
+        let gi = n % 30u64
+        let glyph = glyphs[gi..(gi + 1u64)]
+        let x = 72u64 + (n % 40u64) * 12u64
+        let y = 720u64 - (n / 40u64) * 14u64
+        layer.push("BT 1 0 0 1 ${x} ${y} Tm /F1 10 Tf (${glyph}) Tj ET\n")
+    }
+    layer
+}
+
+pub struct DstForm {
+    pub name: str
+    pub content: str
+    pub matrix: Option<[i64; 6]>
+    pub bbox: Vec<i64>
+    pub xobjects: Vec<(str, str)>
+    pub colorspaces: Vec<(str, str)>
+}
+
+pub struct DstPattern {
+    pub name: str
+    pub content: str
+    pub shading: bool
+}
+
+priv fn dst_form(name: str, content: str) -> DstForm {
+    DstForm {
+        name: name.clone(), content: content.clone(), matrix: .None, bbox: [0i64, 0, 612, 792], xobjects: [], colorspaces: [],
+    }
+}
+
+priv fn dst_pattern(name: str, content: str, shading: bool) -> DstPattern {
+    DstPattern { name: name.clone(), content: content.clone(), shading }
+}
+
+priv fn dst_ints(v: Vec<i64>) -> str {
+    let s = ""
+    for i in 0..v.len() {
+        if i > 0 { s.push(" ") }
+        std.text.push_i64(mut s, v[i])
+    }
+    s
+}
+
+priv fn dst_named_id(named: Vec<(str, u64)>, name: str) -> u64 {
+    for i in 0..named.len() {
+        if named[i].0 == name { return named[i].1 }
+    }
+    0u64
+}
+
+priv fn dst_synthetic_page_content(
+    image: bool,
+    large_image: bool,
+    forms: Vec<DstForm>,
+    patterns: Vec<DstPattern>,
+    page_colorspaces: Vec<(str, str)>,
+    page_content: str,
+) -> Vec<u8> {
+    let objects: Vec<str> = []
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objects.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    objects.push("")
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    let xobjects: Vec<(str, str)> = []
+    let named: Vec<(str, u64)> = []
+    let page_image_id: u64 = 0
+    if image {
+        let id = objects.len() + 1u64
+        objects.push("<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 4 >>\nstream\nxxxx\nendstream")
+        xobjects.push(("Im0", "${id} 0 R"))
+        named.push(("Im0", id))
+        page_image_id = id
+    }
+    if large_image {
+        let id = objects.len() + 1u64
+        objects.push("<< /Type /XObject /Subtype /Image /Width 1500 /Height 2383 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 4 >>\nstream\nxxxx\nendstream")
+        xobjects.push(("ImBig", "${id} 0 R"))
+        named.push(("ImBig", id))
+    }
+    for fi in 0..forms.len() {
+        let form = forms[fi]
+        let id = objects.len() + 1u64
+        let res = "<< /Font << /F1 4 0 R >>"
+        if form.xobjects.len() > 0 {
+            res.push(" /XObject <<")
+            for xi in 0..form.xobjects.len() {
+                let stands_for = form.xobjects[xi].1
+                let target = dst_named_id(named, stands_for)
+                res.push(" /${form.xobjects[xi].0} ${target} 0 R")
+            }
+            res.push(" >>")
+        }
+        if form.colorspaces.len() > 0 {
+            res.push(" /ColorSpace <<")
+            for ci in 0..form.colorspaces.len() {
+                res.push(" /${form.colorspaces[ci].0} ${form.colorspaces[ci].1}")
+            }
+            res.push(" >>")
+        }
+        res.push(" >>")
+        let dict = "<< /Type /XObject /Subtype /Form /BBox [${dst_ints(form.bbox)}]"
+        if form.matrix is .Some(m) {
+            dict.push(" /Matrix [${m[0]} ${m[1]} ${m[2]} ${m[3]} ${m[4]} ${m[5]}]")
+        }
+        dict.push(" /Resources ${res} /Length ${form.content.len()} >>\nstream\n${form.content}\nendstream")
+        objects.push(dict)
+        xobjects.push((form.name.clone(), "${id} 0 R"))
+        named.push((form.name, id))
+    }
+    let pattern_dict: Vec<(str, str)> = []
+    for pi in 0..patterns.len() {
+        let pat = patterns[pi]
+        let id = objects.len() + 1u64
+        if pat.shading {
+            objects.push("<< /Type /Pattern /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 612 792] >> >>")
+        } else {
+            let res = "<< /Font << /F1 4 0 R >>"
+            if page_image_id > 0 {
+                res.push(" /XObject << /Im0 ${page_image_id} 0 R >>")
+            }
+            res.push(" >>")
+            objects.push("<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 612 792] /XStep 612 /YStep 792 /Resources ${res} /Length ${pat.content.len()} >>\nstream\n${pat.content}\nendstream")
+        }
+        pattern_dict.push((pat.name, "${id} 0 R"))
+    }
+    let content_id = objects.len() + 1u64
+    objects.push("<< /Length ${page_content.len()} >>\nstream\n${page_content}\nendstream")
+    let page_res = "<< /Font << /F1 4 0 R >>"
+    if xobjects.len() > 0 {
+        page_res.push(" /XObject <<")
+        for i in 0..xobjects.len() { page_res.push(" /${xobjects[i].0} ${xobjects[i].1}") }
+        page_res.push(" >>")
+    }
+    if pattern_dict.len() > 0 {
+        page_res.push(" /Pattern <<")
+        for i in 0..pattern_dict.len() { page_res.push(" /${pattern_dict[i].0} ${pattern_dict[i].1}") }
+        page_res.push(" >>")
+    }
+    if page_colorspaces.len() > 0 {
+        page_res.push(" /ColorSpace <<")
+        for i in 0..page_colorspaces.len() {
+            page_res.push(" /${page_colorspaces[i].0} ${page_colorspaces[i].1}")
+        }
+        page_res.push(" >>")
+    }
+    page_res.push(" >>")
+    objects[2] = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources ${page_res} /Contents ${content_id} 0 R >>"
+    dst_assemble(objects)
+}
+
+priv fn dst_synthetic_page(
+    image: bool,
+    large_image: bool,
+    forms: Vec<DstForm>,
+    patterns: Vec<DstPattern>,
+) -> Vec<u8> {
+    let no_cs: Vec<(str, str)> = []
+    dst_synthetic_page_content(image, large_image, forms, patterns, no_cs, "")
+}
+
+priv fn dst_synthetic_page_with_content(
+    image: bool,
+    large_image: bool,
+    forms: Vec<DstForm>,
+    patterns: Vec<DstPattern>,
+    page_content: str,
+) -> Vec<u8> {
+    let no_cs: Vec<(str, str)> = []
+    dst_synthetic_page_content(image, large_image, forms, patterns, no_cs, page_content)
+}
+
+priv fn dst_nested(levels: u64, inside: str) -> str {
+    let content = ""
+    for _ in 0..levels { content.push("q ") }
+    content.push(inside)
+    for _ in 0..levels { content.push("Q ") }
+    content
+}
+
+priv fn dst_inline_len(header: [u8]) -> Option<u64> {
+    let loaded = load_pdf_mem(dst_simple_page(""))
+    match loaded {
+        .Ok(d) => {
+            let doc = d
+            let asked = false
+            let (len, _) = inline_image_data_length(mut doc, header, [], .None, mut asked)
+            len
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn dst_inline_len_pdf(pdf: Vec<u8>, header: [u8]) -> Option<u64> {
+    let loaded = load_pdf_mem(pdf)
+    match loaded {
+        .Ok(d) => {
+            let doc = d
+            let resources = page_resource_chain(mut doc, doc.pages[0])
+            let asked = false
+            let (len, _) = inline_image_data_length(mut doc, header, resources, .None, mut asked)
+            len
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn dst_layered_scan_page(
+    covering_image: bool,
+    layer_mode: Option<u8>,
+    layer_in_form: bool,
+    caption: Option<str>,
+) -> Vec<u8> {
+    let layer = match layer_mode {
+        .Some(m) => dst_glyph_layer(m),
+        .None => "",
+    }
+    let forms: Vec<DstForm> = if layer_in_form {
+        [dst_form("Fm0", layer.clone())]
+    } else {
+        []
+    }
+    let content = ""
+    if covering_image { content.push(dst_full_page_image()) }
+    if layer_in_form {
+        content.push("/Fm0 Do\n")
+    } else {
+        content.push(layer)
+    }
+    if caption is .Some(c) {
+        content.push("BT 0 Tr /F1 12 Tf 72 40 Td (${c}) Tj ET\n")
+    }
+    dst_synthetic_page_with_content(covering_image, false, forms, [], content)
+}
+
+priv fn dst_page_with_empties(layer: str, empties: u64) -> str {
+    let content = "${dst_full_page_image()}${layer}"
+    for _ in 0..empties { content.push("/FmEmpty Do\n") }
+    content.push("/FmText Do")
+    content
+}
+
+priv fn dst_image_at(x: u32, y: u32) -> str {
+    "q 10 0 0 10 ${x} ${y} cm /Im0 Do Q"
+}
+
+priv fn dst_paint_on(n: u64) -> str {
+    let x = 10u64 + 12u64 * (n % 40u64)
+    let y = 780u64 - 14u64 * (n / 40u64)
+    "q 1 0 0 1 ${x + 2u64} ${y + 2u64} cm /Im0 Do Q"
+}
+
+priv fn dst_analyze_budgets(pdf: Vec<u8>, form_budget: u64, page_budget: u64) -> PageAnalysis {
+    let loaded = load_pdf_mem(pdf)
+    match loaded {
+        .Ok(d) => {
+            let doc = d
+            let cache: Vec<(pdf.ObjId, FontInfo)> = []
+            analyze_page_content_with_budgets(
+                mut doc, doc.pages[0], form_budget, page_budget, mut cache,
+            )
+        },
+        .Err(_) => PageAnalysis.default(),
+    }
+}
+
+priv fn dst_executed_state_budgets(
+    pdf: Vec<u8>,
+    streams: Vec<str>,
+    form_budget: u64,
+    page_budget: u64,
+) -> ContentScanState {
+    let loaded = load_pdf_mem(pdf)
+    match loaded {
+        .Ok(d) => {
+            let doc = d
+            let page = doc.pages[0]
+            let resources = page_resource_chain(mut doc, page)
+            let state = ContentScanState.new(det_letter_box(), true, form_budget, page_budget)
+            for i in 0..streams.len() {
+                let chars = ByteSet.new()
+                let fonts: Vec<Vec<u8>> = []
+                let bytes = std.bytes.of_str(streams[i])
+                scan_content_stream(
+                    mut doc, bytes.view_of(), mut chars, mut fonts, mut state, resources.clone(),
+                )
+            }
+            state
+        },
+        .Err(_) => ContentScanState.new(det_letter_box(), true, form_budget, page_budget),
+    }
+}
+
+priv fn dst_multi_stream_page(streams: Vec<str>, resources: str, extra: Vec<str>) -> Vec<u8> {
+    let objects: Vec<str> = []
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objects.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    let contents = ""
+    for i in 0..streams.len() {
+        if i > 0 { contents.push(" ") }
+        contents.push("${4u64 + i} 0 R")
+    }
+    objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources ${resources} /Contents [${contents}] >>")
+    for i in 0..streams.len() {
+        objects.push("<< /Length ${streams[i].len()} >>\nstream\n${streams[i]}\nendstream")
+    }
+    for i in 0..extra.len() { objects.push(extra[i].clone()) }
+    dst_assemble(objects)
+}
+
+priv fn dst_font_page(content: str, font_obj: str, extra_after: Vec<str>) -> Vec<u8> {
+    let extra: Vec<str> = [font_obj.clone()]
+    for i in 0..extra_after.len() { extra.push(extra_after[i].clone()) }
+    dst_page(content, "<< /Font << /F1 5 0 R >> >>", extra)
+}
+
+priv fn dst_two_font_page(
+    content: str,
+    f1_obj: str,
+    f2_obj: str,
+    extra_after: Vec<str>,
+) -> Vec<u8> {
+    let extra: Vec<str> = [f1_obj.clone(), f2_obj.clone()]
+    for i in 0..extra_after.len() { extra.push(extra_after[i].clone()) }
+    dst_page(content, "<< /Font << /F1 5 0 R /F2 6 0 R >> >>", extra)
+}
+
+priv fn dst_cid_text_over_vector_art(
+    lines: Vec<str>,
+    paths: u64,
+    broken_cmap: bool,
+) -> Vec<u8> {
+    let alphabet: Vec<u32> = []
+    for li in 0..lines.len() {
+        for ch in lines[li].chars() {
+            let cp: u32 = ch
+            let seen = false
+            for k in 0..alphabet.len() {
+                if alphabet[k] == cp { seen = true; break }
+            }
+            if !seen { alphabet.push(cp) }
+        }
+    }
+    alphabet.sort()
+    let cmap = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n${alphabet.len()} beginbfchar\n"
+    for i in 0..alphabet.len() {
+        let code = i + 1u64
+        let unicode = if broken_cmap { 120u32 } else { alphabet[i] }
+        let code_hex = std.text.repeat("0", 4u64 - dst_hex_len(code))
+        let uni_hex = std.text.repeat("0", 4u64 - dst_hex_len(unicode.to_u64()))
+        cmap.push("<${code_hex}${dst_hex(code)}> <${uni_hex}${dst_hex(unicode.to_u64())}>\n")
+    }
+    cmap.push("endbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+
+    let art = ""
+    for i in 0..paths {
+        let x = 50u64 + (i % 40u64) * 12u64
+        let y = 100u64 + (i / 40u64) * 20u64
+        art.push("${x} ${y} m ${x + 5u64} ${y + 8u64} l ${x + 10u64} ${y} l h f\n")
+    }
+    let text = ""
+    for li in 0..lines.len() {
+        let hex = ""
+        for ch in lines[li].chars() {
+            let cp: u32 = ch
+            let code = dst_alphabet_index(alphabet, cp) + 1u64
+            let code_hex = std.text.repeat("0", 4u64 - dst_hex_len(code))
+            hex.push("${code_hex}${dst_hex(code)}")
+        }
+        let y = 700u64 - 20u64 * li
+        text.push("BT /F1 12 Tf 72 ${y} Td <${hex}> Tj ET\n")
+    }
+    let cid_font = "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /AAAAAA+Subset /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 600 >>"
+    let cmap_stream = "<< /Length ${cmap.len()} >>\nstream\n${cmap}\nendstream"
+    let font = "<< /Type /Font /Subtype /Type0 /BaseFont /AAAAAA+Subset /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>"
+    let resources = "<< /Font << /F1 5 0 R >> >>"
+    let objects: Vec<str> = []
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objects.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources ${resources} /Contents 4 0 R >>")
+    objects.push("<< /Length ${art.len() + text.len()} >>\nstream\n${art}${text}\nendstream")
+    objects.push(font)
+    objects.push(cid_font)
+    objects.push(cmap_stream)
+    dst_assemble(objects)
+}
+
+priv fn dst_hex_len(n: u64) -> u64 {
+    if n >= 65536u64 { 5u64 }
+    else if n >= 4096u64 { 4u64 }
+    else if n >= 256u64 { 3u64 }
+    else if n >= 16u64 { 2u64 }
+    else { 1u64 }
+}
+
+priv fn dst_hex(n: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    let v = n
+    if v == 0u64 {
+        out.push("0")
+        return out
+    }
+    let buf = ""
+    while v > 0u64 {
+        let d = v % 16u64
+        buf.push(digits[d..(d + 1u64)])
+        v = v / 16u64
+    }
+    let k = buf.len()
+    while k > 0u64 {
+        k -= 1u64
+        out.push(buf[k..(k + 1u64)])
+    }
+    out
+}
+
+priv fn dst_alphabet_index(alphabet: Vec<u32>, cp: u32) -> u64 {
+    for i in 0..alphabet.len() {
+        if alphabet[i] == cp { return i }
+    }
+    0u64
+}
+
+priv fn dst_decoded_counts(pdf: Vec<u8>) -> DecodedTextCounts {
+    let loaded = load_pdf_mem(pdf)
+    match loaded {
+        .Ok(d) => {
+            let doc = d
+            let (counts, _) = decoded_text_counts_with_budget(
+                mut doc, doc.pages[0], .None, page_content_bytes_budget(), DET_MAX_PAGE_OPERATIONS,
+            )
+            counts
+        },
+        .Err(_) => DecodedTextCounts.default(),
+    }
+}
+
+priv fn dst_nested_form_chain(chain_len: u64, invoke_chain: bool) -> Vec<u8> {
+    let objects: Vec<str> = []
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objects.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    objects.push("")
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    objects.push("<< /Type /XObject /Subtype /Image /Width 100 /Height 200 /Length 16 >>\nstream\nxxxxxxxxxxxxxxxx\nendstream")
+    for i in 0..chain_len {
+        let id = 6u64 + i
+        if i + 1u64 == chain_len {
+            let leaf = if invoke_chain {
+                "BT /F1 12 Tf (Leaf text) Tj ET /Im0 Do"
+            } else {
+                "BT /F1 12 Tf (Leaf text) Tj ET"
+            }
+            objects.push("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /Font << /F1 4 0 R >> /XObject << /Im0 5 0 R >> >> /Length ${leaf.len()} >>\nstream\n${leaf}\nendstream")
+        } else {
+            let next_id = id + 1u64
+            let body = if invoke_chain { "/FmNext Do" } else { "" }
+            objects.push("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /FmNext ${next_id} 0 R >> >> /Length ${body.len()} >>\nstream\n${body}\nendstream")
+        }
+    }
+    let content_id = 6u64 + chain_len
+    let page_content = if invoke_chain { "/Fm0 Do" } else { "" }
+    objects.push("<< /Length ${page_content.len()} >>\nstream\n${page_content}\nendstream")
+    objects[2] = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents ${content_id} 0 R /Resources << /XObject << /Fm0 6 0 R >> >> >>"
+    dst_assemble(objects)
+}
+
+priv fn dst_shared_form_pdf() -> Vec<u8> {
+    let objects: Vec<str> = []
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objects.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    objects.push("")
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    objects.push("<< /Type /XObject /Subtype /Image /Width 50 /Height 40 /Length 8 >>\nstream\nxxxxxxxx\nendstream")
+    let shared = "BT /F1 12 Tf (Shared form) Tj ET"
+    objects.push("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /Font << /F1 4 0 R >> /XObject << /Im0 5 0 R >> >> /Length ${shared.len()} >>\nstream\n${shared}\nendstream")
+    let mut_next = 6u64
+    let deep_len = MAX_FORM_XOBJECT_DEPTH.to_u64() + 2u64
+    for _ in 0..deep_len {
+        let id = objects.len() + 1u64
+        objects.push("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /FmNext ${mut_next} 0 R >> >> /Length 0 >>\nstream\n\nendstream")
+        mut_next = id
+    }
+    let content_id = objects.len() + 1u64
+    objects.push("<< /Length 0 >>\nstream\n\nendstream")
+    objects[2] = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents ${content_id} 0 R /Resources << /XObject << /ADeep ${mut_next} 0 R /ZShallow 6 0 R >> >> >>"
+    dst_assemble(objects)
+}
+
+priv fn dst_cyclic_form_pdf() -> Vec<u8> {
+    let objects: Vec<str> = []
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objects.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    objects.push("")
+    objects.push("<< /Type /XObject /Subtype /Image /Width 30 /Height 20 /Length 8 >>\nstream\nxxxxxxxx\nendstream")
+    let one = "BT (one) Tj ET"
+    objects.push("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F1 6 0 R >> >> /Length ${one.len()} >>\nstream\n${one}\nendstream")
+    let two = "BT (two) Tj ET"
+    objects.push("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F0 5 0 R /Im0 4 0 R >> >> /Length ${two.len()} >>\nstream\n${two}\nendstream")
+    objects.push("<< /Length 0 >>\nstream\n\nendstream")
+    objects[2] = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 7 0 R /Resources << /XObject << /F0 5 0 R >> >> >>"
+    dst_assemble(objects)
+}
+
+priv fn dst_reexpand_pdf() -> Vec<u8> {
+    let objects: Vec<str> = []
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objects.push("")
+    objects.push("")
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    objects.push("<< /Type /XObject /Subtype /Image /Width 10 /Height 10 /Length 8 >>\nstream\nxxxxxxxx\nendstream")
+    objects.push("<< /Type /XObject /Subtype /Image /Width 20 /Height 30 /Length 8 >>\nstream\nxxxxxxxx\nendstream")
+    let child_text = "BT /F1 12 Tf (Child) Tj ET"
+    objects.push("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /Font << /F1 4 0 R >> /XObject << /ImChild 6 0 R >> >> /Length ${child_text.len()} >>\nstream\n${child_text}\nendstream")
+    let shared_text = "BT /F1 12 Tf (Shared) Tj ET"
+    objects.push("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /Font << /F1 4 0 R >> /XObject << /ImOwn 5 0 R /Child 7 0 R >> >> /Length ${shared_text.len()} >>\nstream\n${shared_text}\nendstream")
+    let mut_deep = 8u64
+    for _ in 0..MAX_FORM_XOBJECT_DEPTH {
+        let id = objects.len() + 1u64
+        objects.push("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /Next ${mut_deep} 0 R >> >> /Length 0 >>\nstream\n\nendstream")
+        mut_deep = id
+    }
+    let pattern_id = objects.len() + 1u64
+    objects.push("<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 100] /XStep 100 /YStep 100 /Resources << /XObject << /Direct 8 0 R >> >> /Length 0 >>\nstream\n\nendstream")
+    let inherited_id = objects.len() + 1u64
+    objects.push("<< /XObject << /Direct 8 0 R >> >>")
+    let content_id = objects.len() + 1u64
+    objects.push("<< /Length 0 >>\nstream\n\nendstream")
+    objects[1] = "<< /Type /Pages /Kids [3 0 R] /Count 1 /Resources ${inherited_id} 0 R >>"
+    objects[2] = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents ${content_id} 0 R /Resources << /XObject << /Deep ${mut_deep} 0 R >> /Pattern << /P1 ${pattern_id} 0 R >> >> >>"
+    dst_assemble(objects)
+}
+
+// ---------------------------------------------------------------------------
+// Content scan and mask (reference content_scan_tests.rs)
+// ---------------------------------------------------------------------------
+
+test "detector scan: render mode splits hidden text ops" {
+    let (counts, executed, hidden) =
+        dst_scan_alone("BT /F1 12 Tf 3 Tr (a) Tj 0 Tr (b) Tj 7 Tr [(c)] TJ 1 Tr (d) Tj ET")
+    assert counts.text_ops == 4u32
+    assert executed == 4u32
+    assert hidden == 2u32
+}
+
+test "detector scan: render mode follows q and capital Q" {
+    let loaded = load_pdf_mem(dst_simple_page(""))
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    let doc = d
+    let state = ContentScanState.new(
+        det_letter_box(), false, executed_form_bytes_budget(), page_content_bytes_budget(),
+    )
+    let chars = ByteSet.new()
+    let fonts: Vec<Vec<u8>> = []
+    let bytes = std.bytes.of_str("Q q 3 Tr (a) Tj Q (b) Tj q q 3 Tr Q (c) Tj Q (d) Tj")
+    scan_content_stream(mut doc, bytes.view_of(), mut chars, mut fonts, mut state, [])
+    assert state.executed_text_ops == 4u32
+    assert state.executed_hidden_text_ops == 1u32
+    assert state.render_mode == 0u8
+}
+
+test "detector scan: render mode carries across a page's content streams" {
+    let loaded = load_pdf_mem(dst_simple_page(""))
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    let doc = d
+    let state = ContentScanState.new(
+        det_letter_box(), false, executed_form_bytes_budget(), page_content_bytes_budget(),
+    )
+    let chars = ByteSet.new()
+    let fonts: Vec<Vec<u8>> = []
+    let b1 = std.bytes.of_str("q 3 Tr")
+    let c1 = scan_content_stream(mut doc, b1.view_of(), mut chars, mut fonts, mut state, [])
+    assert c1.text_ops == 0u32
+    let b2 = std.bytes.of_str("BT (a) Tj ET Q BT (b) Tj ET")
+    let c2 = scan_content_stream(mut doc, b2.view_of(), mut chars, mut fonts, mut state, [])
+    assert c2.text_ops == 2u32
+    assert state.executed_hidden_text_ops == 1u32
+}
+
+test "detector scan: strings comments and inline image data hold no operators" {
+    let content = "BT /F1 12 Tf (3 Tr) Tj % 3 Tr\n(a m b c d f) Tj (/F2 9 Tf) Tj [(x] TJ)] TJ <3320547220> Tj ET % q\nBI /W 1 /H 1 /BPC 8 /CS /G ID q 3 Tr Q EI BT (e) Tj ET"
+    let loaded = load_pdf_mem(dst_simple_page(""))
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    let doc = d
+    let state = ContentScanState.new(
+        det_letter_box(), false, executed_form_bytes_budget(), page_content_bytes_budget(),
+    )
+    let chars = ByteSet.new()
+    let fonts: Vec<Vec<u8>> = []
+    let bytes = std.bytes.of_str(content)
+    let counts = scan_content_stream(mut doc, bytes.view_of(), mut chars, mut fonts, mut state, [])
+    assert counts.text_ops == 6u32
+    assert state.executed_text_ops == 6u32
+    assert state.executed_hidden_text_ops == 0u32
+    assert counts.path_ops == 0u32
+    assert counts.font_changes == 1u32
+    assert fonts.len() == 1u64
+    for ch in "3Tramdxe".chars() {
+        let cp: u32 = ch
+        assert chars.contains(cp.to_u8())
+    }
+}
+
+test "detector scan: quote show operators follow the render mode" {
+    let hidden = "BT /F1 10 Tf 3 Tr 12 TL 72 720 Td (a) ' (b) ' 1 0 (c) \" (don't) Tj ET"
+    let (counts, executed, hidden_ops) = dst_scan_alone(hidden)
+    assert counts.text_ops == 4u32 && executed == 4u32 && hidden_ops == 4u32
+    let visible = "BT /F1 10 Tf 12 TL 72 720 Td (a) ' (b) ' 1 0 (c) \" ET"
+    let (counts, executed, hidden_ops) = dst_scan_alone(visible)
+    assert counts.text_ops == 3u32 && executed == 3u32 && hidden_ops == 0u32
+}
+
+test "detector scan: ID begins image data only inside an inline image" {
+    let content = "/Span <</ID 7 /MCID 0>> BDC BT /F1 12 Tf (a) Tj ET EMC ID BT (b) Tj ET BI /W 1 /H 1 /BPC 8 /CS /G ID q 3 Tr Q EI BT (c) Tj ET"
+    let (counts, executed, hidden) = dst_scan_alone(content)
+    assert counts.text_ops == 3u32 && executed == 3u32 && hidden == 0u32
+}
+
+test "detector scan: render mode out of range is not set" {
+    let (counts, _, hidden) = dst_scan_alone("9 Tr (a) Tj 3.5 Tr (b) Tj")
+    assert counts.text_ops == 2u32
+    assert hidden == 0u32
+}
+
+test "detector scan: saved states past the depth cap leave evidence incomplete" {
+    let loaded = load_pdf_mem(dst_simple_page(""))
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    let doc = d
+    let state = ContentScanState.new(
+        det_letter_box(), false, executed_form_bytes_budget(), page_content_bytes_budget(),
+    )
+    let chars = ByteSet.new()
+    let fonts: Vec<Vec<u8>> = []
+    let content = "${dst_nested(SCAN_STATE_MAX_DEPTH + 1u64, "3 Tr ")}(a) Tj"
+    let bytes = std.bytes.of_str(content)
+    let counts = scan_content_stream(mut doc, bytes.view_of(), mut chars, mut fonts, mut state, [])
+    assert counts.text_ops == 1u32
+    assert state.executed_hidden_text_ops == 0u32
+    assert state.incomplete
+
+    let state2 = ContentScanState.new(
+        det_letter_box(), false, executed_form_bytes_budget(), page_content_bytes_budget(),
+    )
+    let chars2 = ByteSet.new()
+    let fonts2: Vec<Vec<u8>> = []
+    let content2 = "${dst_nested(SCAN_STATE_MAX_DEPTH, "3 Tr ")}(a) Tj"
+    let bytes2 = std.bytes.of_str(content2)
+    scan_content_stream(mut doc, bytes2.view_of(), mut chars2, mut fonts2, mut state2, [])
+    assert state2.executed_hidden_text_ops == 0u32
+    assert !state2.incomplete
+
+    let layer = dst_glyph_layer(3u8)
+    let pdf_over = dst_synthetic_page_with_content(
+        true, false, [], [], "${dst_full_page_image()}${dst_nested(SCAN_STATE_MAX_DEPTH + 1u64, layer)}",
+    )
+    let a_over = dst_analyze(pdf_over)
+    assert !a_over.has_invisible_text_layer
+    assert a_over.invisible_text_operator_count == 120u32
+    let pdf_at = dst_synthetic_page_with_content(
+        true, false, [], [], "${dst_full_page_image()}${dst_nested(SCAN_STATE_MAX_DEPTH, layer)}",
+    )
+    let a_at = dst_analyze(pdf_at)
+    assert a_at.has_invisible_text_layer
+    assert a_at.invisible_text_operator_count == 120u32
+}
+
+test "detector scan: inline image data without delimited EI is bounded" {
+    let (counts, executed, _) =
+        dst_scan_alone("BI /W 1 /H 1 /BPC 8 /CS /G ID xEI BT /F1 10 Tf (a) Tj ET")
+    assert counts.text_ops == 1u32 && executed == 1u32
+    let (counts, _, _) =
+        dst_scan_alone("BI /W 2 /H 1 /BPC 8 /CS /G ID abEIBT /F1 10 Tf (a) Tj ET")
+    assert counts.text_ops == 1u32
+
+    assert dst_inline_len(b"/W 3 /H 2 /BPC 1 /CS /G") == .Some(2u64)
+    assert dst_inline_len(b"/W 2 /H 2 /BPC 8 /CS /RGB") == .Some(12u64)
+    assert dst_inline_len(b"/W 2/H 2/BPC 8/CS/CMYK") == .Some(16u64)
+    assert dst_inline_len(b"/Width 2 /Height 2 /BitsPerComponent 8 /ColorSpace /DeviceGray") == .Some(4u64)
+    assert dst_inline_len(b"/W 8 /H 1 /IM true") == .Some(1u64)
+    assert dst_inline_len(b"/W 8 /H 1 /IM true /BPC 8") == .Some(1u64)
+    assert dst_inline_len(b"/W 2 /H 2 /BPC 8 /CS [/I /RGB 1 <000000ffffff>]") == .Some(4u64)
+    assert dst_inline_len(b"/W 2 /H 2 /BPC 8 /CS /G /D [1 0] /DP << /Predictor 1 >>") == .Some(4u64)
+    assert dst_inline_len(b"/W 2 /H 2 /BPC 8 /CS /G /F /Fl /L 7") == .Some(7u64)
+    assert dst_inline_len(b"/W 2 /H 2 /F /AHx") is .None
+    assert dst_inline_len(b"/W 2 /H 2 /BPC 8 /CS /G /F [/AHx /Fl]") is .None
+    assert dst_inline_len(b"/W 2 /H 2 /BPC 8 /CS /G /F []") == .Some(4u64)
+    assert dst_inline_len(b"/W 2 /H 2 /CS /G") is .None
+    assert dst_inline_len(b"/W 2 /H 2 /BPC 8") is .None
+    assert dst_inline_len(b"/W 2 /H 2 /BPC 8 /CS /CS0") is .None
+    let cs_pdf = dst_page("", "<< /ColorSpace << /CS0 [/ICCBased 5 0 R] >> >>", ["<< /N 3 /Length 0 >>\nstream\n\nendstream"])
+    assert dst_inline_len_pdf(cs_pdf, b"/W 2 /H 2 /BPC 8 /CS /CS0") == .Some(12u64)
+}
+
+test "detector scan: unfiltered inline image data is skipped by its length" {
+    let (counts, executed, hidden) = dst_scan_alone(
+        "BI /W 8 /H 1 /BPC 8 /CS /G ID  EI 3 Tr EI BT /F1 12 Tf (a) Tj ET 3 Tr BT (b) Tj ET",
+    )
+    assert counts.text_ops == 2u32 && executed == 2u32 && hidden == 1u32
+    let (counts, executed, hidden) =
+        dst_scan_alone("BI /W 64 /H 1 /IM true ID  EI 3 Tr EI BT /F1 12 Tf (a) Tj ET")
+    assert counts.text_ops == 1u32 && executed == 1u32 && hidden == 0u32
+    let (counts, executed, hidden) = dst_scan_alone(
+        "BI /W 100 /H 100 /BPC 8 /CS /G /F /Fl ID xxxxxxxxxx EI BT /F1 12 Tf (a) Tj ET",
+    )
+    assert counts.text_ops == 1u32 && executed == 1u32 && hidden == 0u32
+    let (counts, _, hidden) = dst_scan_alone(
+        "BI /W 8 /H 1 /BPC 8 /CS /G /F /AHx ID  EI 3 Tr EI BT /F1 12 Tf (a) Tj ET",
+    )
+    assert counts.text_ops == 1u32 && hidden == 1u32
+    let (counts, _, hidden) = dst_scan_alone(
+        "BI /W 8 /H 1 /BPC 8 /CS /G /F /AHx /L 8 ID  EI 3 Tr EI BT /F1 12 Tf (a) Tj ET",
+    )
+    assert counts.text_ops == 1u32 && hidden == 0u32
+    let (counts, _, _) =
+        dst_scan_alone("BI /W 6 /H 1 /BPC 8 /CS /G ID abcd EI BT /F1 12 Tf (a) Tj ET")
+    assert counts.text_ops == 1u32
+}
+
+test "detector scan: NUL is whitespace between operands" {
+    let content = "BT\0/F1\x0012\0Tf\x003\0Tr\0(a)\0Tj\0[(b)]\0TJ\0ET"
+    let loaded = load_pdf_mem(dst_simple_page(""))
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    let doc = d
+    let state = ContentScanState.new(
+        det_letter_box(), false, executed_form_bytes_budget(), page_content_bytes_budget(),
+    )
+    let chars = ByteSet.new()
+    let fonts: Vec<Vec<u8>> = []
+    let bytes = std.bytes.of_str(content)
+    let counts = scan_content_stream(mut doc, bytes.view_of(), mut chars, mut fonts, mut state, [])
+    assert counts.text_ops == 2u32
+    assert counts.font_changes == 1u32
+    assert fonts.len() == 1u64
+    assert state.executed_hidden_text_ops == 2u32
+    if state.font_size is .Some(fs) { assert fs == 12.0 } else { assert false }
+
+    let pdf = dst_synthetic_page(true, false, [], [])
+    let (executed_ops, hidden, covered) = dst_executed(
+        pdf,
+        ["q\x00612\x000\x000\x00792\x000\x000\x00cm\x00/Im0\x00Do\x00Q\x00BT\x007\x00Tr\x00/F1\x0010\x00Tf\x0072\x00700\x00Td\x00(a)\x00Tj\x00ET"],
+    )
+    assert dst_close(covered, dst_page_area())
+    assert executed_ops == 1u32 && hidden == 1u32
+}
+
+test "detector scan: names written with escapes find their resources" {
+    assert decode_name_escapes(b"Im#30") == b"Im0"
+    assert decode_name_escapes(b"#46#6d#30") == b"Fm0"
+    assert decode_name_escapes(b"A#2") == b"A#2"
+    assert decode_name_escapes(b"A#zz") == b"A#zz"
+    assert decode_name_escapes(b"plain") == b"plain"
+}
+
+test "detector scan: operators need no whitespace after them" {
+    let (counts, executed, hidden) = dst_scan_alone("3 Tr (a)Tj(b)Tj")
+    assert counts.text_ops == 2u32 && executed == 2u32 && hidden == 2u32
+    let (counts, executed, hidden) = dst_scan_alone("(a)Tj[<41>]TJ")
+    assert counts.text_ops == 2u32 && executed == 2u32 && hidden == 0u32
+    let (counts, _, _) = dst_scan_alone("/F1 12 Tf(a)Tj 0 0 m 1 1 l S/Im0 Do 0 0 1 1 re f(b)Tj")
+    assert counts.font_changes == 1u32
+    assert counts.path_ops == 5u32
+    assert counts.text_ops == 2u32
+}
+
+test "detector scan: empty show operands show no text" {
+    let (counts, executed, hidden) =
+        dst_scan_alone("BT /F1 10 Tf 3 Tr () Tj <> Tj [] TJ [5 -8] TJ ( ) Tj ET")
+    assert counts.text_ops == 1u32 && executed == 1u32 && hidden == 1u32
+    let pdf = dst_synthetic_page_with_content(
+        true, false, [], [],
+        "q 612 0 0 792 0 0 cm /Im0 Do Q\n3 Tr BT /F1 10 Tf () Tj <> Tj [] TJ [5 -8] TJ ET",
+    )
+    let analysis = dst_analyze(pdf)
+    assert analysis.executed_text_operator_count == 0u32
+    assert analysis.has_covering_image
+    assert !analysis.has_invisible_text_layer
+}
+
+test "detector scan: text state is saved and restored with graphics state" {
+    let pdf = dst_synthetic_page(false, false, [], [])
+    let page = "q 3 Tr BT /F1 12 Tf 72 700 Td (hidden) Tj ET Q BT /F1 12 Tf 72 680 Td (shown) Tj ET"
+    let (executed_ops, hidden, _) = dst_executed(pdf.clone(), [page])
+    assert executed_ops == 2u32
+    assert hidden == 1u32
+    let state = dst_executed_state(pdf, ["/F1 12 Tf 14 TL q /F1 36 Tf 40 TL 7 Tr Q"])
+    assert state.render_mode == 0u8
+    if state.font_size is .Some(fs) { assert fs == 12.0 } else { assert false }
+    assert state.leading == 14.0
+}
+
+// ---------------------------------------------------------------------------
+// Geometry, images, forms, patterns (reference content_scan_tests.rs)
+// ---------------------------------------------------------------------------
+
+test "detector scan: covered image area follows the matrix and the page" {
+    let pdf = dst_synthetic_page(true, false, [], [])
+    let area = dst_page_area()
+    let (_, _, c) = dst_executed(pdf.clone(), ["q 612 0 0 792 0 0 cm /Im0 Do Q"])
+    assert dst_close(c, area)
+    let (_, _, c) = dst_executed(pdf.clone(), ["q 0 612 -792 0 792 0 cm /Im0 Do Q"])
+    assert dst_about(c, 612.0 * 612.0)
+    let (_, _, c) = dst_executed(pdf.clone(), ["q 2 0 0 2 0 0 cm q 100 0 0 50 0 0 cm /Im0 Do Q Q"])
+    assert dst_about(c, 20_000.0)
+    let (_, _, c) = dst_executed(pdf.clone(), ["q 612 0 0 792 500 0 cm /Im0 Do Q"])
+    assert dst_about(c, 112.0 * 792.0)
+    let (_, _, c) = dst_executed(pdf.clone(), ["q 612 0 0 792 -100 0 cm /Im0 Do Q"])
+    assert dst_about(c, 512.0 * 792.0)
+    let (_, _, c) = dst_executed(pdf.clone(), ["q 612 0 0 792 0 0 cm /Im0 Do Q q 612 0 0 792 0 0 cm /Im0 Do Q"])
+    assert dst_close(c, area)
+    let (_, _, c) = dst_executed(pdf.clone(), ["q 612 0 0 396 0 0 cm /Im0 Do Q q 612 0 0 396 0 396 cm /Im0 Do Q"])
+    assert dst_close(c, area)
+    let strips = ""
+    for k in 0..2000u64 {
+        let y = k.to_f64() * 0.396
+        strips.push("q 612 0 0 0.396 0 ${y} cm /Im0 Do Q\n")
+    }
+    let (_, _, c) = dst_executed(pdf.clone(), [strips])
+    assert dst_about(c, area)
+    let (_, _, c) = dst_executed(pdf, ["q 612 0 0 792 0 0 cm /Im9 Do Q"])
+    assert dst_close(c, 0.0)
+}
+
+test "detector scan: forms are run in place under the state in force" {
+    let forms: Vec<DstForm> = [
+        dst_form("FmEmpty", ""),
+        dst_form("FmHidden", "3 Tr BT /F1 10 Tf 72 700 Td (b) Tj ET"),
+        dst_form("FmImage", "q 612 0 0 792 0 0 cm /Im0 Do Q"),
+        dst_form("FmText", "BT /F1 10 Tf 0 Tr 72 700 Td (c) Tj ET"),
+        dst_form("FmPlain", "BT /F1 10 Tf 72 700 Td (c) Tj ET"),
+        DstForm { matrix: .Some([2i64, 0, 0, 2, 0, 0]), ..dst_form("FmScaled", "306 0 0 396 0 0 cm /Im0 Do") },
+        dst_form("FmUnbalanced", "Q Q 3 Tr BT /F1 10 Tf (a) Tj ET q q"),
+        dst_form("FmLoop", "/FmLoop Do BT /F1 10 Tf 0 Tr (z) Tj ET"),
+    ]
+    let pdf = dst_synthetic_page(true, false, forms, [])
+    let area = dst_page_area()
+    let (e, h, _) = dst_executed(pdf.clone(), ["q BT /F1 10 Tf 7 Tr (a) Tj ET /FmEmpty Do Q"])
+    assert e == 1u32 && h == 1u32
+    let (e, h, _) = dst_executed(pdf.clone(), ["q BT /F1 10 Tf 7 Tr (a) Tj ET /FmHidden Do Q"])
+    assert e == 2u32 && h == 2u32
+    let (e, h, c) = dst_executed(pdf.clone(), ["q BT /F1 10 Tf 7 Tr (a) Tj ET /FmImage Do Q"])
+    assert e == 1u32 && h == 0u32 && dst_close(c, area)
+    let (e, h, _) = dst_executed(pdf.clone(), ["q BT /F1 10 Tf 7 Tr (a) Tj ET /FmText Do Q"])
+    assert e == 2u32 && h == 0u32
+    let (e, h, _) = dst_executed(pdf.clone(), ["3 Tr /FmPlain Do"])
+    assert e == 1u32 && h == 1u32
+    let (e, h, _) = dst_executed(pdf.clone(), ["3 Tr /FmText Do"])
+    assert e == 1u32 && h == 0u32
+    let (_, _, c) = dst_executed(pdf.clone(), ["/FmScaled Do"])
+    assert dst_close(c, area)
+    let (e, h, _) = dst_executed(pdf.clone(), ["q 3 Tr /FmUnbalanced Do Q BT /F1 10 Tf (d) Tj ET"])
+    assert e == 2u32 && h == 1u32
+    let (e, h, _) = dst_executed(pdf.clone(), ["/FmText Do /FmText Do"])
+    assert e == 2u32 && h == 0u32
+    let (_, _, c) = dst_executed(pdf.clone(), ["q 1 0 0 1 700 0 cm /FmImage Do Q /FmImage Do"])
+    assert dst_close(c, area)
+    let (e, h, _) = dst_executed(pdf, ["/FmLoop Do"])
+    assert e == 1u32 && h == 0u32
+}
+
+test "detector scan: a form's bbox clips what it draws" {
+    let forms: Vec<DstForm> = [
+        DstForm {
+            bbox: [0i64, 0, 50, 50],
+            ..dst_form("FmCorner", "q 612 0 0 792 0 0 cm /Im0 Do Q BT /F1 10 Tf 0 Tr 10 10 Td (t) Tj ET")
+        },
+    ]
+    let pdf = dst_synthetic_page(true, false, forms, [])
+    let area = dst_page_area()
+    let (e, _, c) = dst_executed(pdf.clone(), ["/FmCorner Do"])
+    assert e == 1u32
+    assert c > 0.0 && c < area / 20.0
+    let (e, _, c) = dst_executed(pdf.clone(), ["q 1 0 0 1 700 0 cm /FmCorner Do Q"])
+    assert e == 0u32 && c == 0.0
+    let (_, _, c) = dst_executed(pdf, ["q 12.24 0 0 15.84 0 0 cm /FmCorner Do Q"])
+    assert dst_close(c, area)
+}
+
+test "detector scan: an exhausted form budget leaves the page unflagged" {
+    let forms: Vec<DstForm> = [
+        dst_form("FmEmpty", ""),
+        dst_form("FmText", "BT /F1 10 Tf 0 Tr 72 700 Td (c) Tj ET"),
+    ]
+    let layer = dst_glyph_layer(3u8)
+    let pdf_within = dst_synthetic_page_with_content(
+        true, false, forms.clone(), [], dst_page_with_empties(layer.clone(), FORM_INVOCATIONS_MAX - 1u64),
+    )
+    let a = dst_analyze(pdf_within)
+    assert a.executed_text_operator_count == 121u32
+    assert !a.has_invisible_text_layer
+    let pdf_over = dst_synthetic_page_with_content(
+        true, false, forms, [], dst_page_with_empties(layer, FORM_INVOCATIONS_MAX),
+    )
+    let a = dst_analyze(pdf_over)
+    assert a.executed_text_operator_count == 120u32
+    assert a.has_covering_image
+    assert !a.has_invisible_text_layer
+}
+
+test "detector scan: resources merely bound are not content" {
+    let hidden_layer = "3 Tr BT /F1 10 Tf 72 700 Td (a) Tj (b) Tj ET"
+    let forms: Vec<DstForm> = [dst_form("FmHidden", hidden_layer)]
+    let visible = "BT /F1 12 Tf 72 720 Td (Plain visible text) Tj 0 -14 Td (on an ordinary page) Tj ET"
+    let pdf = dst_synthetic_page_with_content(false, true, forms.clone(), [], visible)
+    let a = dst_analyze(pdf)
+    assert a.text_operator_count == 4u32
+    assert a.has_template_image
+    assert a.executed_text_operator_count == 2u32
+    assert a.invisible_text_operator_count == 0u32
+    assert !a.has_covering_image
+    assert !a.has_invisible_text_layer
+
+    let pdf2 = dst_synthetic_page_with_content(
+        false, true, forms, [], "q 612 0 0 792 0 0 cm /ImBig Do Q /FmHidden Do",
+    )
+    let a = dst_analyze(pdf2)
+    assert a.executed_text_operator_count == 2u32
+    assert a.invisible_text_operator_count == 2u32
+    assert a.has_covering_image
+    assert a.has_invisible_text_layer
+}
+
+test "detector scan: an image drawn off the page does not cover it" {
+    let layer = dst_glyph_layer(3u8)
+    let pdf = dst_synthetic_page_with_content(
+        true, false, [], [], "q 612 0 0 792 500 0 cm /Im0 Do Q\n${layer}",
+    )
+    let a = dst_analyze(pdf)
+    assert a.invisible_text_operator_count == 120u32
+    assert !a.has_covering_image
+    assert !a.has_invisible_text_layer
+
+    let pdf2 = dst_synthetic_page_with_content(
+        true, false, [], [], "q 612 0 0 792 -100 0 cm /Im0 Do Q\n${layer}",
+    )
+    let a = dst_analyze(pdf2)
+    assert a.has_covering_image
+    assert a.has_invisible_text_layer
+}
+
+test "detector scan: invisible layer under a covering image is flagged" {
+    let pdf = dst_layered_scan_page(true, .Some(3u8), false, .None)
+    let a = dst_analyze(pdf)
+    assert a.text_operator_count == 120u32
+    assert a.executed_text_operator_count == 120u32
+    assert a.invisible_text_operator_count == 120u32
+    assert a.has_covering_image
+    assert !a.has_template_image
+    assert a.has_invisible_text_layer
+    let reasons = page_ocr_reasons(a)
+    assert reasons.len() == 1u64 && reasons[0] == OCR_REASON_INVISIBLE_TEXT_LAYER
+    let pdf7 = dst_layered_scan_page(true, .Some(7u8), false, .None)
+    assert dst_analyze(pdf7).has_invisible_text_layer
+}
+
+test "detector scan: invisible layer inside a form xobject is followed" {
+    let pdf = dst_layered_scan_page(true, .Some(3u8), true, .None)
+    let a = dst_analyze(pdf)
+    assert a.text_operator_count == 120u32
+    assert a.executed_text_operator_count == 120u32
+    assert a.invisible_text_operator_count == 120u32
+    assert a.has_invisible_text_layer
+
+    let pdf2 = dst_layered_scan_page(true, .Some(3u8), true, .Some("Figure 1"))
+    let a = dst_analyze(pdf2)
+    assert a.executed_text_operator_count == 121u32
+    assert a.invisible_text_operator_count == 120u32
+    assert !a.has_invisible_text_layer
+}
+
+test "detector scan: painted layer caption no image or image alone is not invisible" {
+    let a = dst_analyze(dst_layered_scan_page(true, .Some(0u8), false, .None))
+    assert a.has_covering_image
+    assert a.invisible_text_operator_count == 0u32
+    assert !a.has_invisible_text_layer
+
+    let a = dst_analyze(dst_layered_scan_page(true, .Some(3u8), false, .Some("Figure 1")))
+    assert a.executed_text_operator_count == 121u32
+    assert a.invisible_text_operator_count == 120u32
+    assert !a.has_invisible_text_layer
+
+    let a = dst_analyze(dst_layered_scan_page(false, .Some(3u8), false, .None))
+    assert a.invisible_text_operator_count == 120u32
+    assert !a.has_covering_image
+    assert !a.has_invisible_text_layer
+
+    let a = dst_analyze(dst_layered_scan_page(true, .None, false, .None))
+    assert a.has_covering_image
+    assert a.executed_text_operator_count == 0u32
+    assert !a.has_invisible_text_layer
+    let reasons = page_ocr_reasons(a)
+    assert reasons.len() == 1u64 && reasons[0] == OCR_REASON_SCANNED
+}
+
+test "detector scan: an inline image paints the unit square as an image xobject does" {
+    let pdf = dst_synthetic_page(true, false, [], [])
+    let area = dst_page_area()
+    let inline = "BI /W 1 /H 1 /BPC 8 /CS /G ID x EI"
+    let (_, _, c) = dst_executed(pdf.clone(), ["q 612 0 0 792 0 0 cm ${inline} Q"])
+    assert dst_close(c, area)
+    let (_, _, c) = dst_executed(pdf.clone(), ["q 612 0 0 792 500 0 cm ${inline} Q"])
+    assert dst_about(c, 112.0 * 792.0)
+    let (e, h, _) = dst_executed(pdf, ["q BT /F1 10 Tf 7 Tr (a) Tj ET ${inline} Q"])
+    assert e == 1u32 && h == 0u32
+}
+
+test "detector scan: a clipping path narrows what an image covers" {
+    let forms: Vec<DstForm> = [dst_form("FmImage", "q 612 0 0 792 0 0 cm /Im0 Do Q")]
+    let pdf = dst_synthetic_page(true, false, forms, [])
+    let area = dst_page_area()
+    let full = "q 612 0 0 792 0 0 cm /Im0 Do Q"
+    let (_, _, c) = dst_executed(pdf.clone(), ["0 0 100 100 re W n ${full}"])
+    assert dst_about(c, 100.0 * 100.0)
+    let (_, _, c) = dst_executed(pdf.clone(), ["q 0 0 100 100 re W n ${full} Q ${full}"])
+    assert dst_close(c, area)
+    let (_, _, c) = dst_executed(pdf.clone(), ["0 0 100 100 re W* n ${full}"])
+    assert dst_about(c, 100.0 * 100.0)
+    let (_, _, c) = dst_executed(pdf.clone(), ["q 2 0 0 2 0 0 cm 0 0 50 50 re W n ${full} Q"])
+    assert dst_about(c, 100.0 * 100.0)
+    let (_, _, c) = dst_executed(pdf.clone(), ["0 0 100 100 re W n /FmImage Do"])
+    assert dst_about(c, 100.0 * 100.0)
+    let (_, _, c) = dst_executed(pdf.clone(), ["0 0 m 100 0 l 0 100 l h W n ${full}"])
+    assert dst_about(c, 100.0 * 100.0)
+    let (_, _, c) = dst_executed(pdf.clone(), ["W n ${full}"])
+    assert dst_close(c, 0.0)
+    let (_, _, c) = dst_executed(pdf, ["0 0 100 100 re f ${full}"])
+    assert dst_close(c, area)
+}
+
+test "detector scan: a form box with trailing numbers is read by its first four" {
+    let forms: Vec<DstForm> = [
+        DstForm { bbox: [0i64, 0, 50, 50, 612, 792], ..dst_form("FmSix", "q 612 0 0 792 0 0 cm /Im0 Do Q") },
+        DstForm { bbox: [0i64, 0, 50], ..dst_form("FmThree", "q 612 0 0 792 0 0 cm /Im0 Do Q") },
+    ]
+    let pdf = dst_synthetic_page(true, false, forms, [])
+    let area = dst_page_area()
+    let (_, _, c) = dst_executed(pdf.clone(), ["/FmSix Do"])
+    assert dst_about(c, 50.0 * 50.0)
+    let (_, _, c) = dst_executed(pdf, ["/FmThree Do"])
+    assert dst_close(c, area)
+}
+
+test "detector scan: a tiling pattern that draws an image paints coverage" {
+    let patterns: Vec<DstPattern> = [
+        dst_pattern("PImage", "q 612 0 0 792 0 0 cm /Im0 Do Q", false),
+        dst_pattern("PInline", "q 10 0 0 10 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /G ID x EI Q", false),
+        dst_pattern("PPaths", "0 0 10 10 re f", false),
+        dst_pattern("PShade", "", true),
+    ]
+    let pdf = dst_synthetic_page(true, false, [], patterns.clone())
+    let area = dst_page_area()
+    let fill = "0 0 612 792 re f"
+    let (_, _, c) = dst_executed(pdf.clone(), ["/Pattern cs /PImage scn ${fill}"])
+    assert dst_close(c, area)
+    let (_, _, c) = dst_executed(pdf.clone(), ["/Pattern cs /PInline scn ${fill}"])
+    assert dst_close(c, area)
+    let (_, _, c) = dst_executed(pdf.clone(), ["/Pattern cs /PPaths scn ${fill}"])
+    assert dst_close(c, 0.0)
+    let (_, _, c) = dst_executed(pdf.clone(), ["/Pattern cs /PShade scn ${fill}"])
+    assert dst_close(c, 0.0)
+    let (_, _, c) = dst_executed(pdf.clone(), [fill.clone()])
+    assert dst_close(c, 0.0)
+    let (_, _, c) = dst_executed(pdf.clone(), ["/Pattern CS /PImage SCN 0 0 m 612 792 l S"])
+    assert dst_close(c, area)
+    let (_, _, c) = dst_executed(pdf.clone(), ["/Pattern CS /PImage SCN 0 0 612 792 re f"])
+    assert dst_close(c, 0.0)
+    let (_, _, c) = dst_executed(pdf.clone(), ["q /Pattern cs /PImage scn Q ${fill}"])
+    assert dst_close(c, 0.0)
+    let (_, _, c) = dst_executed(pdf.clone(), ["/Pattern cs /PImage scn 0.5 g ${fill}"])
+    assert dst_close(c, 0.0)
+    let (_, _, c) = dst_executed(pdf.clone(), ["/Pattern cs /PImage scn /DeviceGray cs ${fill}"])
+    assert dst_close(c, 0.0)
+    let (_, _, c) = dst_executed(pdf.clone(), ["/Pattern cs /PImage scn 0.2 0.4 scn ${fill}"])
+    assert dst_close(c, 0.0)
+    let (_, _, c) = dst_executed(pdf.clone(), ["0 0 100 100 re W n /Pattern cs /PImage scn ${fill}"])
+    assert dst_about(c, 100.0 * 100.0)
+
+    let layer = dst_glyph_layer(3u8)
+    let pdf2 = dst_synthetic_page_with_content(
+        true, false, [], [patterns[0].clone()], "/Pattern cs /PImage scn ${fill}\n${layer}",
+    )
+    let a = dst_analyze(pdf2)
+    assert a.has_covering_image
+    assert a.has_invisible_text_layer
+}
+
+test "detector scan: a pattern is judged in the resources in force where it is used" {
+    let forms: Vec<DstForm> = [
+        dst_form("FmPaths", "0 0 10 10 re f"),
+        DstForm { xobjects: [("X", "Im0")], ..dst_form("FmLeft", "/Pattern cs /PX scn 0 0 306 792 re f") },
+        DstForm { xobjects: [("X", "FmPaths")], ..dst_form("FmRight", "/Pattern cs /PX scn 306 0 306 792 re f") },
+    ]
+    let patterns: Vec<DstPattern> = [dst_pattern("PX", "q 612 0 0 792 0 0 cm /X Do Q", false)]
+    let pdf = dst_synthetic_page(true, false, forms, patterns)
+    let half = dst_page_area() / 2.0
+    let (_, _, c) = dst_executed(pdf.clone(), ["/FmLeft Do /FmRight Do"])
+    assert dst_close(c, half)
+    let (_, _, c) = dst_executed(pdf.clone(), ["/FmRight Do /FmLeft Do"])
+    assert dst_close(c, half)
+    let page_fill = "/Pattern cs /PX scn 0 0 612 792 re f"
+    let (_, _, c) = dst_executed(pdf.clone(), [page_fill.clone()])
+    assert dst_close(c, 0.0)
+    let (_, _, c) = dst_executed(pdf, ["${page_fill} /FmLeft Do"])
+    assert dst_close(c, half)
+}
+
+test "detector scan: a form's masked content is kept with it" {
+    let content = "BT /F1 12 Tf (a % not a comment) Tj ET"
+    let forms: Vec<DstForm> = [dst_form("FmTwice", content)]
+    let pdf = dst_synthetic_page(false, false, forms, [])
+    let state = dst_executed_state(pdf, ["/FmTwice Do /FmTwice Do"])
+    assert state.executed_text_ops == 2u32
+    assert state.form_content.len() == 1u64
+    let kept_content = state.form_content[0].1
+    let kept_masked = state.form_content[0].2
+    assert kept_content.len() == content.len()
+    let loaded = load_pdf_mem(dst_simple_page(""))
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    let doc = d
+    let bytes = std.bytes.of_str(content)
+    let (expected_masked, _) = mask_strings_comments_and_inline_images(mut doc, bytes.view_of(), [], .None)
+    assert kept_masked.len() == expected_masked.len()
+    assert state.form_content_bytes == 2u64 * content.len()
+
+    let too_large = std.text.repeat("(a) Tj ", FORM_CONTENT_CACHE_MAX_BYTES / 14u64 + 1u64)
+    let forms2: Vec<DstForm> = [dst_form("FmLarge", too_large)]
+    let pdf2 = dst_synthetic_page(false, false, forms2, [])
+    let state2 = dst_executed_state(pdf2, ["/FmLarge Do /FmLarge Do"])
+    assert state2.executed_text_ops == 2u32 * (FORM_CONTENT_CACHE_MAX_BYTES / 14u64 + 1u64).to_u32()
+    assert state2.form_content.len() == 0u64
+    assert state2.form_content_bytes == 0u64
+}
+
+test "detector scan: an invoked form counts once as bound and once per invocation as executed" {
+    let forms: Vec<DstForm> = [dst_form("FmText", "BT /F1 12 Tf 72 600 Td (a) Tj (b) Tj (c) Tj ET")]
+    let own = "BT /F1 12 Tf 72 700 Td (x) Tj (y) Tj ET\n"
+    let pdf0 = dst_synthetic_page_with_content(false, false, forms.clone(), [], own)
+    let a0 = dst_analyze(pdf0)
+    assert a0.text_operator_count == 5u32 && a0.executed_text_operator_count == 2u32
+    let pdf1 = dst_synthetic_page_with_content(false, false, forms.clone(), [], "${own}/FmText Do\n")
+    let a1 = dst_analyze(pdf1)
+    assert a1.text_operator_count == 5u32 && a1.executed_text_operator_count == 5u32
+    let pdf2 = dst_synthetic_page_with_content(false, false, forms, [], "${own}/FmText Do\n/FmText Do\n")
+    let a2 = dst_analyze(pdf2)
+    assert a2.text_operator_count == 5u32 && a2.executed_text_operator_count == 8u32
+}
+
+// ---------------------------------------------------------------------------
+// Clip-only text (reference content_scan_clip_tests.rs)
+// ---------------------------------------------------------------------------
+
+test "detector clip: clip-only text painted through is visible" {
+    let pdf = dst_synthetic_page(true, false, [], [])
+    let area = dst_page_area()
+    let (e, h, c) = dst_executed(
+        pdf.clone(),
+        ["q 612 0 0 792 0 0 cm /Im0 Do Q q BT 7 Tr (L) Tj (O) Tj ET q 612 0 0 792 0 0 cm /Im0 Do Q Q"],
+    )
+    assert e == 2u32 && h == 0u32 && dst_close(c, area)
+
+    let paintings: Vec<str> = [
+        "sh",
+        "BI /W 1 /H 1 ID x EI",
+        "0 0 1 1 re f",
+        "0 0 m 1 1 l S",
+        "0 0 m 1 1 l 2 0 l b",
+        "BT 0 Tr (v) Tj ET",
+    ]
+    for i in 0..paintings.len() {
+        let painting = paintings[i]
+        let content = "q BT 7 Tr (a) Tj ET ${painting} Q BT 3 Tr (b) Tj ET ${painting}"
+        let (e, h, _) = dst_executed(pdf.clone(), [content])
+        let visible_text = if painting.contains("Tj") { 2u32 } else { 0u32 }
+        assert e == 2u32 + visible_text
+        assert h == 1u32
+    }
+
+    let (e, h, _) = dst_executed(
+        pdf,
+        [
+            "q BT 7 Tr (a) Tj ET Q BT 7 Tr (b) Tj ET",
+            "q 612 0 0 792 0 0 cm /Im0 Do Q",
+        ],
+    )
+    assert e == 2u32 && h == 1u32
+}
+
+test "detector clip: a draw off the page or clipped away reveals nothing" {
+    let pdf = dst_synthetic_page(true, false, [], [])
+    let clip_text = "BT /F1 10 Tf 7 Tr (a) Tj ET"
+    let off: Vec<str> = [
+        "q 612 0 0 792 700 0 cm /Im0 Do Q",
+        "q 612 0 0 792 700 0 cm BI /W 1 /H 1 /BPC 8 /CS /G ID x EI Q",
+        "q 0 0 10 10 re W n 500 500 50 50 re f Q",
+        "q W n sh Q",
+        "q W n 0 0 612 792 re f Q",
+    ]
+    for i in 0..off.len() {
+        let (e, h, _) = dst_executed(pdf.clone(), ["${clip_text} ${off[i]}"])
+        assert e == 1u32 && h == 1u32
+    }
+    let on: Vec<str> = [
+        "q 612 0 0 792 0 0 cm /Im0 Do Q",
+        "q 612 0 0 792 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /G ID x EI Q",
+        "q 0 0 10 10 re W n 5 5 50 50 re f Q",
+        "q 0 0 10 10 re W n 0 0 m 100 100 l S Q",
+        "sh",
+    ]
+    for i in 0..on.len() {
+        let (e, h, _) = dst_executed(pdf.clone(), ["${clip_text} ${on[i]}"])
+        assert e == 1u32 && h == 0u32
+    }
+
+    let layer = dst_glyph_layer(7u8)
+    let pdf2 = dst_synthetic_page_with_content(
+        true, false, [], [],
+        "${dst_full_page_image()}${layer}q 612 0 0 792 700 0 cm /Im0 Do Q",
+    )
+    assert dst_analyze(pdf2).has_invisible_text_layer
+}
+
+test "detector clip: clip-only text shows only where paint lands on it" {
+    let pdf = dst_synthetic_page(true, false, [], [])
+    let area = dst_page_area()
+    let title = "BT /F1 36 Tf 1 0 0 1 72 700 Tm 7 Tr (Title) Tj ET"
+    let (e, h, c) = dst_executed(pdf.clone(), ["${title} ${dst_full_page_image()}"])
+    assert e == 1u32 && h == 0u32 && dst_close(c, area)
+    let corner = "q 20 0 0 20 580 20 cm /Im0 Do Q"
+    let over = "q 20 0 0 20 60 700 cm /Im0 Do Q"
+    let (_, h, _) = dst_executed(pdf.clone(), ["${title} ${corner}"])
+    assert h == 1u32
+    let (_, h, _) = dst_executed(pdf.clone(), ["${title} ${over}"])
+    assert h == 0u32
+    let (_, h, _) = dst_executed(pdf.clone(), ["${title} 72 600 m 300 600 l S"])
+    assert h == 1u32
+    let (_, h, _) = dst_executed(pdf.clone(), ["${title} 72 700 m 300 700 l S"])
+    assert h == 0u32
+    let (e, h, _) = dst_executed(pdf.clone(), ["${title} BT 0 Tr /F1 12 Tf 1 0 0 1 400 100 Tm (x) Tj ET"])
+    assert e == 2u32 && h == 1u32
+    let (e, h, _) = dst_executed(pdf, ["${title} BT 0 Tr /F1 12 Tf 1 0 0 1 80 705 Tm (x) Tj ET"])
+    assert e == 2u32 && h == 0u32
+
+    let layer = dst_glyph_layer(7u8)
+    let pdf2 = dst_synthetic_page_with_content(
+        true, false, [], [], "${dst_full_page_image()}${layer}${corner}",
+    )
+    let a = dst_analyze(pdf2)
+    assert a.has_invisible_text_layer
+    assert a.invisible_text_operator_count == 120u32
+
+    let pdf3 = dst_synthetic_page_with_content(
+        true, false, [], [],
+        "${dst_full_page_image()}${layer}q 100 0 0 100 60 650 cm /Im0 Do Q",
+    )
+    let a = dst_analyze(pdf3)
+    assert !a.has_invisible_text_layer
+    assert a.executed_text_operator_count == 120u32
+    assert a.invisible_text_operator_count == 96u32
+}
+
+test "detector clip: clip-only text is placed by the text operators" {
+    let pdf = dst_synthetic_page(true, false, [], [])
+    let td = "BT /F1 10 Tf 7 Tr 72 700 Td (abc) Tj 0 -14 Td (def) Tj ET"
+    let (_, h, _) = dst_executed(pdf.clone(), ["${td} ${dst_image_at(75u32, 686u32)}"])
+    assert h == 0u32
+    let (_, h, _) = dst_executed(pdf.clone(), ["${td} ${dst_image_at(75u32, 650u32)}"])
+    assert h == 2u32
+
+    let td_star = "BT /F1 10 Tf 7 Tr 72 700 Td 0 -14 TD (a) Tj T* (b) Tj ET"
+    let (_, h, _) = dst_executed(pdf.clone(), ["${td_star} ${dst_image_at(75u32, 672u32)}"])
+    assert h == 0u32
+    let (_, h, _) = dst_executed(pdf.clone(), ["${td_star} ${dst_image_at(75u32, 700u32)}"])
+    assert h == 2u32
+
+    let quotes = "BT /F1 10 Tf 7 Tr 14 TL 72 700 Td (a) ' 0 0 (b) \" ET"
+    let (_, h, _) = dst_executed(pdf.clone(), ["${quotes} ${dst_image_at(75u32, 672u32)}"])
+    assert h == 0u32
+    let (_, h, _) = dst_executed(pdf.clone(), ["${quotes} ${dst_image_at(75u32, 700u32)}"])
+    assert h == 2u32
+
+    let tm = "BT /F1 1 Tf 7 Tr 12 0 0 12 72 700 Tm (abc) Tj ET"
+    let (_, h, _) = dst_executed(pdf.clone(), ["${tm} ${dst_image_at(80u32, 705u32)}"])
+    assert h == 0u32
+    let (_, h, _) = dst_executed(pdf.clone(), ["${tm} ${dst_image_at(80u32, 720u32)}"])
+    assert h == 1u32
+
+    let run_on = "BT /F1 10 Tf 7 Tr 72 700 Td (abcd) Tj (efgh) Tj ET"
+    let (_, h, _) = dst_executed(pdf.clone(), ["${run_on} ${dst_image_at(100u32, 700u32)}"])
+    assert h == 0u32
+    let (_, h, _) = dst_executed(pdf, ["${run_on} ${dst_image_at(200u32, 700u32)}"])
+    assert h == 2u32
+}
+
+test "detector clip: unplaced clip-only text is shown by any paint in the clip" {
+    let pdf = dst_synthetic_page(true, false, [], [])
+    let corner = "q 20 0 0 20 580 20 cm /Im0 Do Q"
+    let off_page = "q 20 0 0 20 700 20 cm /Im0 Do Q"
+    let texts: Vec<str> = ["BT /F1 10 Tf 7 Tr (a) Tj ET", "BT 7 Tr 72 700 Td (a) Tj ET"]
+    for i in 0..texts.len() {
+        let (e, h, _) = dst_executed(pdf.clone(), ["${texts[i]} ${corner}"])
+        assert e == 1u32 && h == 0u32
+        let (e, h, _) = dst_executed(pdf.clone(), ["${texts[i]} ${off_page}"])
+        assert e == 1u32 && h == 1u32
+    }
+    let clipped_away = "q 0 0 100 100 re W n BT /F1 10 Tf 7 Tr 300 300 Td (a) Tj ET 0 0 612 792 re f Q"
+    let (_, h, _) = dst_executed(pdf.clone(), [clipped_away.clone()])
+    assert h == 1u32
+    let (_, h, _) = dst_executed(pdf, ["${clipped_away} ${dst_full_page_image()}"])
+    assert h == 1u32
+}
+
+test "detector clip: clip-only text objects past the cap are judged together" {
+    let pdf = dst_synthetic_page(true, false, [], [])
+    let total = CLIP_TEXT_ENTRIES_MAX + 44u64
+    let layer = "7 Tr\n"
+    for n in 0..total {
+        let x = 10u64 + 12u64 * (n % 40u64)
+        let y = 780u64 - 14u64 * (n / 40u64)
+        layer.push("BT /F1 10 Tf ${x} ${y} Td (a) Tj ET\n")
+    }
+    let (_, h0, _) = dst_executed(pdf.clone(), ["${layer}${dst_paint_on(0u64)}"])
+    assert h0.to_u64() == total - 1u64
+    let (_, h1, _) = dst_executed(pdf, ["${layer}${dst_paint_on(total - 1u64)}"])
+    assert h1.to_u64() == CLIP_TEXT_ENTRIES_MAX - 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Budgets (reference content_scan_budget_tests.rs)
+// ---------------------------------------------------------------------------
+
+test "detector budget: form content past the byte budget leaves the page unflagged" {
+    let layer = dst_glyph_layer(3u8)
+    let forms: Vec<DstForm> = [dst_form("FmLayer", layer.clone())]
+    let pdf = dst_synthetic_page(true, false, forms, [])
+    let form_budget = 2u64 * layer.len() + layer.len() / 2u64
+    let within = "${dst_full_page_image()}/FmLayer Do /FmLayer Do"
+    let state = dst_executed_state_budgets(
+        pdf.clone(), [within.clone()], form_budget, page_content_bytes_budget(),
+    )
+    assert state.executed_form_bytes == 2u64 * layer.len()
+    assert !state.form_bytes_exceeded && !state.incomplete
+    assert state.executed_text_ops == 240u32 && state.executed_hidden_text_ops == 240u32
+    let pdf_within = dst_synthetic_page_with_content(true, false, forms.clone(), [], within)
+    let a = dst_analyze_budgets(pdf_within, form_budget, page_content_bytes_budget())
+    assert a.has_invisible_text_layer
+    assert a.executed_form_bytes == 2u64 * layer.len()
+    assert !a.form_bytes_exceeded
+
+    let past = "${dst_full_page_image()}/FmLayer Do /FmLayer Do /FmLayer Do /FmLayer Do"
+    let state = dst_executed_state_budgets(
+        pdf.clone(), [past.clone()], form_budget, page_content_bytes_budget(),
+    )
+    assert state.executed_form_bytes == 2u64 * layer.len()
+    assert state.form_bytes_exceeded && state.incomplete
+    assert state.executed_text_ops == 240u32
+    let pdf_past = dst_synthetic_page_with_content(true, false, forms, [], past)
+    let a = dst_analyze_budgets(pdf_past, form_budget, page_content_bytes_budget())
+    assert !a.has_invisible_text_layer
+    assert a.form_bytes_exceeded
+    assert a.executed_form_bytes == 2u64 * layer.len()
+    assert a.text_operator_count == 120u32
+
+    let cell = "q 612 0 0 792 0 0 cm /Im0 Do Q"
+    let patterns: Vec<DstPattern> = [dst_pattern("PImage", cell, false)]
+    let pdf_pat = dst_synthetic_page(true, false, [], patterns)
+    let fill = "/Pattern cs /PImage scn 0 0 612 792 re f"
+    let state = dst_executed_state_budgets(
+        pdf_pat.clone(), [fill.clone()], cell.len(), page_content_bytes_budget(),
+    )
+    assert dst_close(state.covered_image_area(), dst_page_area())
+    assert state.executed_form_bytes == cell.len()
+    assert !state.incomplete
+    let state = dst_executed_state_budgets(
+        pdf_pat, [fill], cell.len() - 1u64, page_content_bytes_budget(),
+    )
+    assert dst_close(state.covered_image_area(), 0.0)
+    assert state.form_bytes_exceeded && state.incomplete
+    assert state.executed_form_bytes == 0u64
+}
+
+test "detector budget: a form past the budget is refused before it is decoded" {
+    let layer = dst_glyph_layer(3u8)
+    let forms: Vec<DstForm> = [dst_form("FmLayer", layer.clone())]
+    let content = "${dst_full_page_image()}/FmLayer Do"
+    let pdf = dst_synthetic_page_with_content(true, false, forms, [], content.clone())
+    let state = dst_executed_state_budgets(
+        pdf.clone(), [content.clone()], layer.len() - 1u64, page_content_bytes_budget(),
+    )
+    assert state.form_bytes_exceeded && state.incomplete
+    assert state.executed_form_bytes == 0u64
+    assert state.form_content.len() == 0u64
+    assert state.executed_text_ops == 0u32
+    let a = dst_analyze_budgets(pdf.clone(), layer.len() - 1u64, page_content_bytes_budget())
+    assert !a.has_invisible_text_layer
+    assert a.form_bytes_exceeded
+
+    let state = dst_executed_state_budgets(
+        pdf.clone(), [content.clone()], layer.len(), page_content_bytes_budget(),
+    )
+    assert !state.form_bytes_exceeded && !state.incomplete
+    assert state.executed_form_bytes == layer.len()
+    assert state.executed_text_ops == 120u32 && state.executed_hidden_text_ops == 120u32
+    let a = dst_analyze_budgets(pdf, layer.len(), page_content_bytes_budget())
+    assert a.has_invisible_text_layer
+
+    let cell = "${std.text.repeat("% a comment line\n", 200u64)}q 612 0 0 792 0 0 cm /Im0 Do Q"
+    let patterns: Vec<DstPattern> = [dst_pattern("PImage", cell.clone(), false)]
+    let pdf_pat = dst_synthetic_page(true, false, [], patterns)
+    let fill = "/Pattern cs /PImage scn 0 0 612 792 re f"
+    let state = dst_executed_state_budgets(
+        pdf_pat.clone(), [fill.clone()], cell.len() - 1u64, page_content_bytes_budget(),
+    )
+    assert dst_close(state.covered_image_area(), 0.0)
+    assert state.form_bytes_exceeded && state.incomplete
+    assert state.executed_form_bytes == 0u64
+    let state = dst_executed_state_budgets(
+        pdf_pat, [fill], cell.len(), page_content_bytes_budget(),
+    )
+    assert dst_close(state.covered_image_area(), dst_page_area())
+    assert !state.incomplete
+    assert state.executed_form_bytes == cell.len()
+}
+
+test "detector budget: page content stream past budget marks scan incomplete" {
+    let first = "${dst_full_page_image()}BT /F1 12 Tf 3 Tr (a) Tj ET"
+    let second = "${std.text.repeat("% padding comment line\n", 200u64)}BT /F1 12 Tf 3 Tr (b) Tj ET"
+    let third = "BT /F1 12 Tf 3 Tr (c) Tj ET"
+    let pdf = dst_multi_stream_page(
+        [first.clone(), second.clone(), third.clone()],
+        "<< /Font << /F1 8 0 R >> /XObject << /Im0 7 0 R >> >>",
+        [
+            "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 4 >>\nstream\nxxxx\nendstream",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        ],
+    )
+    let budget = first.len() + second.len() - 1u64
+    let loaded = load_pdf_mem(pdf.clone())
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    let doc = d
+    let chars = ByteSet.new()
+    let fonts: Vec<Vec<u8>> = []
+    let (executed, counts, scanned_forms) = scan_page_content(
+        mut doc, doc.pages[0], mut chars, mut fonts, budget, executed_form_bytes_budget(),
+    )
+    assert executed.page_bytes_exceeded
+    assert !executed.shows_only_a_hidden_text_layer
+    assert counts.text_ops == 1u32
+    assert scanned_forms.page_bytes_left == 0u64
+    let a = dst_analyze_budgets(pdf.clone(), executed_form_bytes_budget(), budget)
+    assert a.content_decode_truncated
+    assert !a.has_invisible_text_layer
+    assert a.text_operator_count == 1u32
+
+    let full_budget = first.len() + second.len() + third.len()
+    let a = dst_analyze_budgets(pdf, executed_form_bytes_budget(), full_budget)
+    assert !a.content_decode_truncated
+    assert a.has_invisible_text_layer
+    assert a.text_operator_count == 3u32
+}
+
+test "detector budget: shared budget spans page content and bound forms" {
+    let page_stream = "BT /F1 12 Tf (page) Tj ET"
+    let form_a_body = "BT /F1 12 Tf (alpha) Tj ET"
+    let form_b_body = "${std.text.repeat("% padding comment line\n", 200u64)}BT /F1 12 Tf (beta) Tj ET"
+    let form_c_body = "BT /F1 12 Tf (gamma) Tj ET"
+    let forms: Vec<DstForm> = [
+        dst_form("FmA", form_a_body),
+        dst_form("FmB", form_b_body.clone()),
+        dst_form("FmC", form_c_body),
+    ]
+    let pdf = dst_synthetic_page_with_content(false, false, forms, [], page_stream.clone())
+    let budget = page_stream.len() + form_a_body.len() + form_b_body.len() - 1u64
+    let a = dst_analyze_budgets(pdf.clone(), executed_form_bytes_budget(), budget)
+    assert a.content_decode_truncated
+    assert a.text_operator_count == 2u32
+
+    let a = dst_analyze_budgets(pdf.clone(), executed_form_bytes_budget(), page_stream.len() - 1u64)
+    assert a.content_decode_truncated
+    assert a.text_operator_count == 0u32
+    let reasons = page_ocr_reasons(a)
+    assert reasons.len() == 1u64 && reasons[0] == OCR_REASON_SCANNED
+
+    let full = page_stream.len() + form_a_body.len() + form_b_body.len() + form_c_body.len()
+    let a = dst_analyze_budgets(pdf, executed_form_bytes_budget(), full)
+    assert !a.content_decode_truncated
+    assert a.text_operator_count == 4u32
+}
+
+test "detector budget: invoked form shares page decode budget" {
+    let page_stream = "/FmInvoked Do"
+    let invoked_body = "${std.text.repeat("% padding comment line\n", 100u64)}BT /F1 12 Tf (invoked) Tj ET"
+    let extra_body = "BT /F1 12 Tf (extra) Tj ET"
+    let forms: Vec<DstForm> = [
+        dst_form("FmInvoked", invoked_body.clone()),
+        dst_form("FmExtra", extra_body),
+    ]
+    let pdf = dst_synthetic_page_with_content(false, false, forms, [], page_stream.clone())
+    let budget = page_stream.len() + invoked_body.len() - 1u64
+    let a = dst_analyze_budgets(pdf, executed_form_bytes_budget(), budget)
+    assert a.content_decode_truncated
+    assert a.form_bytes_exceeded
+    assert a.text_operator_count == 0u32
+}
+
+test "detector budget: invoked form is not double charged in bound form walk" {
+    let page_stream = "/FmInvoked Do"
+    let invoked_body = "${std.text.repeat("% padding comment line\n", 150u64)}BT /F1 12 Tf (invoked) Tj ET"
+    let bound_body = "${std.text.repeat("% padding comment line\n", 50u64)}BT /F1 12 Tf (bound) Tj ET"
+    let forms: Vec<DstForm> = [
+        dst_form("FmInvoked", invoked_body.clone()),
+        dst_form("FmBound", bound_body.clone()),
+    ]
+    let pdf = dst_synthetic_page_with_content(false, false, forms, [], page_stream.clone())
+    let budget = page_stream.len() + invoked_body.len() + bound_body.len()
+    let a = dst_analyze_budgets(pdf, executed_form_bytes_budget(), budget)
+    assert !a.content_decode_truncated
+    assert !a.form_bytes_exceeded
+    assert a.text_operator_count == 2u32
+}
+
+
+// ---------------------------------------------------------------------------
+// Font checks, OCR reasons, decoded text counts (reference detector.rs)
+// ---------------------------------------------------------------------------
+
+test "detector fonts: page OCR reasons classify" {
+    let scanned = PageAnalysis { has_template_image: true, ..PageAnalysis.default() }
+    let r = page_ocr_reasons(scanned)
+    assert r.len() == 1u64 && r[0] == OCR_REASON_SCANNED
+    let image_only = PageAnalysis { has_images: true, ..PageAnalysis.default() }
+    let r = page_ocr_reasons(image_only)
+    assert r.len() == 1u64 && r[0] == OCR_REASON_SCANNED
+    let blank = PageAnalysis.default()
+    let r = page_ocr_reasons(blank)
+    assert r.len() == 1u64 && r[0] == OCR_REASON_NO_TEXT
+    let truncated = PageAnalysis { content_decode_truncated: true, ..PageAnalysis.default() }
+    let r = page_ocr_reasons(truncated)
+    assert r.len() == 1u64 && r[0] == OCR_REASON_SCANNED
+    let vector = PageAnalysis { has_vector_text: true, ..PageAnalysis.default() }
+    let r = page_ocr_reasons(vector)
+    assert r.len() == 1u64 && r[0] == OCR_REASON_VECTOR_TEXT
+    let garbled = PageAnalysis {
+        has_identity_h_no_tounicode: true, has_images: true, ..PageAnalysis.default()
+    }
+    let r = page_ocr_reasons(garbled)
+    assert r.len() == 1u64 && r[0] == OCR_REASON_SUSPECTED_GARBLED_TEXT
+    let text_with_image = PageAnalysis {
+        text_operator_count: 40u32, unique_text_chars: 120u32, has_images: true,
+        ..PageAnalysis.default()
+    }
+    let r = page_ocr_reasons(text_with_image)
+    assert r.len() == 1u64 && r[0] == OCR_REASON_SCANNED
+    let invisible_layer = PageAnalysis {
+        text_operator_count: 300u32, executed_text_operator_count: 300u32,
+        invisible_text_operator_count: 300u32, unique_text_chars: 40u32,
+        has_images: true, has_covering_image: true, has_invisible_text_layer: true,
+        ..PageAnalysis.default()
+    }
+    let r = page_ocr_reasons(invisible_layer)
+    assert r.len() == 1u64 && r[0] == OCR_REASON_INVISIBLE_TEXT_LAYER
+    let garbled_vector_invisible = PageAnalysis {
+        has_identity_h_no_tounicode: true, has_vector_text: true, ..invisible_layer
+    }
+    let r = page_ocr_reasons(garbled_vector_invisible)
+    assert r.len() == 3u64
+    assert r[0] == OCR_REASON_INVISIBLE_TEXT_LAYER
+    assert r[1] == OCR_REASON_SUSPECTED_GARBLED_TEXT
+    assert r[2] == OCR_REASON_VECTOR_TEXT
+}
+
+test "detector fonts: identity-H without ToUnicode is flagged" {
+    let font = "<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+ArialMT /Encoding /Identity-H >>"
+    let pdf = dst_font_page("BT /F1 12 Tf <0102030405> Tj ET", font, [])
+    let a = dst_analyze(pdf)
+    assert a.has_identity_h_no_tounicode
+    assert !a.has_decodable_text_fonts
+}
+
+test "detector fonts: identity-H with ToUnicode is not flagged" {
+    let cmap = "<< /Length 9 >>\nstream\nfake cmap\nendstream"
+    let font = "<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+ArialMT /Encoding /Identity-H /ToUnicode 6 0 R >>"
+    let pdf = dst_font_page("BT /F1 12 Tf <0102030405> Tj ET", font, [cmap])
+    let a = dst_analyze(pdf)
+    assert !a.has_identity_h_no_tounicode
+    assert a.has_decodable_text_fonts
+}
+
+test "detector fonts: identity-H with unicode CIDs is not flagged" {
+    let cid = "<< /Type /Font /Subtype /CIDFontType2 /W [65 [600 600 600] 97 [500 500 500]] >>"
+    let font = "<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+ArialMT /Encoding /Identity-H /DescendantFonts [6 0 R] >>"
+    let pdf = dst_font_page("BT /F1 12 Tf <00410061> Tj ET", font, [cid])
+    let a = dst_analyze(pdf)
+    assert !a.has_identity_h_no_tounicode
+}
+
+test "detector fonts: identity-H with low GID CIDs is still flagged" {
+    let cid = "<< /Type /Font /Subtype /CIDFontType2 /W [3 [600 600 600 600 600] 10 [500 500 500]] >>"
+    let font = "<< /Type /Font /Subtype /Type0 /BaseFont /GPBCHP+TimesNewRoman /Encoding /Identity-H /DescendantFonts [6 0 R] >>"
+    let pdf = dst_font_page("BT /F1 12 Tf <0003000A> Tj ET", font, [cid])
+    let a = dst_analyze(pdf)
+    assert a.has_identity_h_no_tounicode
+}
+
+test "detector fonts: decodable text fonts type1 type0 and undecodable only" {
+    let type1 = "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>"
+    let a = dst_analyze(dst_font_page("BT /F1 12 Tf (Hello) Tj ET", type1, []))
+    assert a.has_decodable_text_fonts
+
+    let cmap = "<< /Length 9 >>\nstream\nfake cmap\nendstream"
+    let type0 = "<< /Type /Font /Subtype /Type0 /BaseFont /BentonSans-Bold /Encoding /Identity-H /ToUnicode 6 0 R >>"
+    let a = dst_analyze(dst_font_page("BT /F1 12 Tf <0102> Tj ET", type0, [cmap]))
+    assert a.has_decodable_text_fonts
+
+    let undecodable = "<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+UnknownFont /Encoding /Identity-H >>"
+    let a = dst_analyze(dst_font_page("BT /F1 12 Tf <0102> Tj ET", undecodable, []))
+    assert !a.has_decodable_text_fonts
+}
+
+test "detector fonts: unused decodable font does not save undecodable page" {
+    let bad = "<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+Cosmos-Medium /Encoding /Identity-H >>"
+    let good = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+    let pdf = dst_two_font_page("BT /F1 12 Tf <0102030405> Tj ET", bad, good, [])
+    let a = dst_analyze(pdf)
+    assert a.has_identity_h_no_tounicode
+}
+
+test "detector fonts: used decodable font still unflags page" {
+    let bad = "<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+Cosmos-Medium /Encoding /Identity-H >>"
+    let good = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+    let pdf = dst_two_font_page(
+        "BT /F1 12 Tf <0102> Tj /F2 10 Tf (Hello world) Tj ET", bad, good, [],
+    )
+    let a = dst_analyze(pdf)
+    assert !a.has_identity_h_no_tounicode
+}
+
+test "detector fonts: extract font name before Tf" {
+    assert extract_font_name_before_tf(b"/F1 12 Tf", 6u64, 0u64) == .Some(b"F1".to_vec())
+    assert extract_font_name_before_tf(b"/ArialMT-Bold 9.5 Tf", 18u64, 0u64) == .Some(b"ArialMT-Bold".to_vec())
+}
+
+test "detector fonts: scan content collects used font names" {
+    let loaded = load_pdf_mem(dst_simple_page(""))
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    let doc = d
+    let state = ContentScanState.new(
+        det_letter_box(), false, executed_form_bytes_budget(), page_content_bytes_budget(),
+    )
+    let chars = ByteSet.new()
+    let fonts: Vec<Vec<u8>> = []
+    let bytes = std.bytes.of_str("BT /F1 12 Tf (Hello) Tj /F2 10 Tf (World) Tj ET")
+    scan_content_stream(mut doc, bytes.view_of(), mut chars, mut fonts, mut state, [])
+    assert fonts.len() == 2u64
+    assert det_vec_has_bytes(fonts.clone(), b"F1".to_vec())
+    assert det_vec_has_bytes(fonts, b"F2".to_vec())
+}
+
+test "detector fonts: looks-like-scan override pure rule" {
+    let decodable = PageAnalysis {
+        image_count: 1u32, text_operator_count: 36u32, unique_alphanum_chars: 8u32,
+        has_decodable_text_fonts: true, has_template_image: true, ..PageAnalysis.default()
+    }
+    assert !page_counts_as_template(decodable)
+    assert !mixed_page_needs_ocr(decodable, DetectionConfig.default())
+    let undecodable = PageAnalysis {
+        image_count: 1u32, text_operator_count: 36u32, unique_alphanum_chars: 8u32,
+        has_decodable_text_fonts: false, has_template_image: true, ..PageAnalysis.default()
+    }
+    assert page_counts_as_template(undecodable)
+    assert mixed_page_needs_ocr(undecodable, DetectionConfig.default())
+    let few_ops = PageAnalysis {
+        image_count: 1u32, text_operator_count: 4u32, unique_alphanum_chars: 2u32,
+        has_decodable_text_fonts: true, has_template_image: true, ..PageAnalysis.default()
+    }
+    assert page_counts_as_template(few_ops)
+    assert mixed_page_needs_ocr(few_ops, DetectionConfig.default())
+}
+
+test "detector fonts: simple font cmap declared two bytes wide decodes one byte per code" {
+    let cmap = "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n3 beginbfchar\n<0A> <006E>\n<82> <0063>\n<0020> <0020>\nendbfchar\n"
+    let cmap_stream = "<< /Length ${cmap.len()} >>\nstream\n${cmap}\nendstream"
+    let simple = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R >>"
+    let pdf = dst_font_page("", simple, [cmap_stream.clone()])
+    let loaded = load_pdf_mem(pdf)
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    let doc = d
+    let page_res = page_resource_chain(mut doc, doc.pages[0])
+    let .Some((_, font_id)) = lookup_font(mut doc, page_res[0], b"F1") else { assert false; return }
+    let dec = font_decoder(mut doc, font_id)
+    assert dec is .Some(_)
+    let .Some(.CMap(cmap_obj, cid)) = dec else { assert false; return }
+    assert !cid
+    let (text, _) = cmap_obj.decode(b"\x0A\x82")
+    assert text == "nc"
+}
+
+test "detector decoded text: cid text with working ToUnicode is not vector text" {
+    let lines: Vec<str> = [
+        "The quick brown fox jumps over the lazy dog",
+        "Pack my box with five dozen liquor jugs 0123456789",
+        "Sphinx of black quartz judge my vow",
+    ]
+    let pdf = dst_cid_text_over_vector_art(lines, 400u64, false)
+    let a = dst_analyze(pdf.clone())
+    assert a.path_op_count >= 1000u32
+    assert a.unique_alphanum_chars < 30u32
+    assert !a.has_vector_text
+    let counts = dst_decoded_counts(pdf)
+    assert counts.distinct_alphanumerics == 39u64
+    assert counts.through_cid_cmap
+    assert counts.alphanumerics == 106u64
+    let at_bar = counts.alphanumerics.to_u32() * VECTOR_TEXT_MAX_PATH_OPS_PER_CHARACTER.to_u32()
+    assert counts.is_page_text(at_bar)
+    assert !counts.is_page_text(at_bar + 1u32)
+    let sparse = DecodedTextCounts {
+        distinct_alphanumerics: 29u64, alphanumerics: 1000u64, through_cid_cmap: true,
+    }
+    assert !sparse.is_page_text(1000u32)
+}
+
+test "detector decoded text: little or undecodable cid text stays vector text" {
+    let lines: Vec<str> = [
+        "The quick brown fox jumps over the lazy dog",
+        "Pack my box with five dozen liquor jugs 0123456789",
+        "Sphinx of black quartz judge my vow",
+    ]
+    let pdf = dst_cid_text_over_vector_art(["Fig 3"], 400u64, false)
+    assert dst_analyze(pdf).has_vector_text
+    let pdf = dst_cid_text_over_vector_art(lines.clone(), 400u64, true)
+    assert dst_analyze(pdf).has_vector_text
+    let pdf = dst_cid_text_over_vector_art(lines, 8000u64, false)
+    let a = dst_analyze(pdf)
+    assert a.path_op_count >= 40_000u32
+    assert a.has_vector_text
+}
+
+test "detector decoded text: counts stay within page budgets" {
+    let lines: Vec<str> = [
+        "The quick brown fox jumps over the lazy dog",
+        "Pack my box with five dozen liquor jugs 0123456789",
+        "Sphinx of black quartz judge my vow",
+    ]
+    let pdf = dst_cid_text_over_vector_art(lines, 400u64, false)
+    let loaded = load_pdf_mem(pdf)
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    let doc = d
+    let (counts, left) = decoded_text_counts_with_budget(
+        mut doc, doc.pages[0], .None, page_content_bytes_budget(), DET_MAX_PAGE_OPERATIONS,
+    )
+    assert counts.distinct_alphanumerics == 39u64
+    assert counts.alphanumerics == 106u64
+    assert counts.through_cid_cmap
+    assert left > 0u64
+    let (empty, left2) = decoded_text_counts_with_budget(
+        mut doc, doc.pages[0], .None, 0u64, DET_MAX_PAGE_OPERATIONS,
+    )
+    assert empty.distinct_alphanumerics == 0u64
+    assert left2 == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Form recursion (reference detector.rs)
+// ---------------------------------------------------------------------------
+
+test "detector forms: deep nested chain terminates at depth cap" {
+    let pdf = dst_nested_form_chain(5000u64, true)
+    let a = dst_analyze(pdf.clone())
+    assert a.text_operator_count == 0u32
+    assert !a.has_images
+    let loaded = load_pdf_mem(pdf)
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    let doc = d
+    let (has_images, total_area, has_template) = analyze_page_images(mut doc, doc.pages[0])
+    assert !has_images
+    assert total_area == 0u64
+    assert !has_template
+    let result = detect_from_document(mut doc, DetectionConfig.default())
+    assert result.page_count == 1u32
+    assert result.pages_sampled == 1u32
+}
+
+test "detector forms: nested form depth boundary" {
+    let at_cap_len = MAX_FORM_XOBJECT_DEPTH.to_u64()
+    let pdf_at = dst_nested_form_chain(at_cap_len, false)
+    let a = dst_analyze(pdf_at.clone())
+    assert a.text_operator_count == 1u32
+    assert a.has_images
+    let loaded = load_pdf_mem(pdf_at)
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    let doc = d
+    let (has_images, total_area, _) = analyze_page_images(mut doc, doc.pages[0])
+    assert has_images
+    assert total_area == 100u64 * 200u64
+
+    let pdf_over = dst_nested_form_chain(at_cap_len + 1u64, false)
+    let a = dst_analyze(pdf_over.clone())
+    assert a.text_operator_count == 0u32
+    assert !a.has_images
+    let loaded = load_pdf_mem(pdf_over)
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    let doc = d
+    let (has_images, total_area, _) = analyze_page_images(mut doc, doc.pages[0])
+    assert !has_images
+    assert total_area == 0u64
+}
+
+test "detector forms: shared form across deep and shallow paths is scanned" {
+    let pdf = dst_shared_form_pdf()
+    let a = dst_analyze(pdf.clone())
+    assert a.text_operator_count == 1u32
+    assert a.has_images
+    let loaded = load_pdf_mem(pdf)
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    let doc = d
+    let (has_images, total_area, _) = analyze_page_images(mut doc, doc.pages[0])
+    assert has_images
+    assert total_area == 50u64 * 40u64
+}
+
+test "detector forms: cyclic form xobjects terminate cleanly" {
+    let pdf = dst_cyclic_form_pdf()
+    let a = dst_analyze(pdf.clone())
+    assert a.text_operator_count == 2u32
+    assert a.has_images
+    let loaded = load_pdf_mem(pdf)
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    let doc = d
+    let (has_images, total_area, _) = analyze_page_images(mut doc, doc.pages[0])
+    assert has_images
+    assert total_area == 30u64 * 20u64
+}
+
+test "detector forms: form reached near depth cap reexpands from shallower root" {
+    let pdf = dst_reexpand_pdf()
+    let loaded = load_pdf_mem(pdf.clone())
+    assert loaded is .Ok(_)
+    let .Ok(d) = loaded else { return }
+    let doc = d
+    let (has_images, total_area, _) = analyze_page_images(mut doc, doc.pages[0])
+    assert has_images
+    assert total_area == 10u64 * 10u64 + 20u64 * 30u64
+    let a = dst_analyze(pdf)
+    assert a.text_operator_count == 2u32
+    assert a.image_count == 2u32
+    assert a.has_images
+}
+
+test "detector scan: successive Tj collects each operand" {
+    let (counts, executed, _) = dst_scan_alone("[(Hello)] TJ [(World)] TJ (More) Tj")
+    assert counts.text_ops == 3u32
+    assert executed == 3u32
+}
+
+test "detector scan: malformed TJ lookback stays linear" {
+    let content = std.text.repeat("] TJ\n", 30_000u64)
+    let (counts, _, _) = dst_scan_alone(content)
+    assert counts.text_ops == 0u32
+}
+
+test "detector scan: Tf without trailing whitespace" {
+    let (counts, _, _) = dst_scan_alone("BT /F1 25 Tf[<01>1<02>-1] TJ ET")
+    assert counts.text_ops == 1u32
+    assert counts.font_changes == 1u32
+    let (counts, _, _) = dst_scan_alone("BT /F1 25 Tf(<text>) Tj ET")
+    assert counts.text_ops == 1u32
+    assert counts.font_changes == 1u32
+}
+
+test "detector scan: form colour space from invoker is masked at each invocation" {
+    let forms: Vec<DstForm> = [
+        dst_form("FmCs", "BI /W 2 /H 1 /BPC 8 /CS /Cs1 ID AB EI BT /F1 12 Tf (a) Tj ET EI\n"),
+        DstForm {
+            xobjects: [("FmCs", "FmCs")],
+            colorspaces: [("Cs1", "/DeviceRGB")],
+            ..dst_form("FmRgb", "/FmCs Do")
+        },
+    ]
+    let page_cs: Vec<(str, str)> = [("Cs1", "/DeviceGray")]
+    let pdf = dst_synthetic_page_content(false, false, forms.clone(), [], page_cs, "")
+    let state = dst_executed_state(pdf.clone(), ["/FmCs Do /FmRgb Do"])
+    assert state.executed_text_ops == 1u32 && state.executed_hidden_text_ops == 0u32
+    assert state.form_content.len() == 1u64
+    let state = dst_executed_state(pdf, ["/FmRgb Do /FmCs Do"])
+    assert state.executed_text_ops == 1u32 && state.executed_hidden_text_ops == 0u32
+    assert state.form_content.len() == 1u64
+
+    let forms2: Vec<DstForm> = [
+        DstForm {
+            colorspaces: [("Cs1", "/DeviceGray")],
+            ..dst_form("FmCs", "BI /W 2 /H 1 /BPC 8 /CS /Cs1 ID AB EI BT /F1 12 Tf (a) Tj ET EI\n")
+        },
+        DstForm {
+            xobjects: [("FmCs", "FmCs")],
+            colorspaces: [("Cs1", "/DeviceRGB")],
+            ..dst_form("FmRgb", "/FmCs Do")
+        },
+    ]
+    let pdf2 = dst_synthetic_page_content(false, false, forms2, [], page_cs, "")
+    let state = dst_executed_state(pdf2, ["/FmRgb Do /FmCs Do"])
+    assert state.executed_text_ops == 2u32 && state.executed_hidden_text_ops == 0u32
+    assert state.form_content.len() == 2u64
+}

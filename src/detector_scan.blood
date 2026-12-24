@@ -1,0 +1,1178 @@
+namespace pdf_inspector
+
+// ---------------------------------------------------------------------------
+// The executed-content scan behind the invisible-text-layer signal: a
+// byte-level walk of a page's content streams and of the Form XObjects they
+// invoke, following the graphics state a renderer would — the text render
+// mode, the transformation matrix, `q`/`Q`, a form's `/Matrix` and `/BBox`,
+// and where the text-positioning operators put the text shown — to tell the
+// text-showing operators that leave nothing to see from those that paint,
+// and to tally the page area the images drawn cover.
+// Port of reference detector/content_scan.rs.
+// ---------------------------------------------------------------------------
+
+/// The share of the page area the images a page's content draws must cover,
+/// their boxes clipped to the page, for the page to count as covered.
+pub const COVERING_IMAGE_MIN_PAGE_FRACTION: f64 = 0.5
+
+/// How many `q` levels the scan keeps a saved state for.
+pub const SCAN_STATE_MAX_DEPTH: u64 = 256
+
+/// How many form invocations one page's scan follows through `Do`.
+pub const FORM_INVOCATIONS_MAX: u64 = 1000
+
+/// How many bytes of form and pattern-cell content one page's scan executes.
+pub const EXECUTED_FORM_BYTES_MAX: u64 = 33_554_432
+
+/// How many bytes of form content — decompressed, and its masked copy — one
+/// page's scan keeps for forms invoked again.
+pub const FORM_CONTENT_CACHE_MAX_BYTES: u64 = 8_388_608
+
+/// How many text objects' clip-only text one `q` level keeps apart.
+pub const CLIP_TEXT_ENTRIES_MAX: u64 = 256
+
+/// The identity matrix.
+pub const DET_IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+
+/// Cells per side of the grid the images drawn are tallied on.
+pub const COVERAGE_GRID: u64 = 64
+
+pub fn det_letter_box() -> UserBox {
+    UserBox { x0: 0.0, y0: 0.0, x1: 612.0, y1: 792.0 }
+}
+
+/// The shared per-page decompression byte budget.
+pub fn page_content_bytes_budget() -> u64 {
+    MAX_PAGE_CONTENT_BYTES
+}
+
+/// The byte budget a scan runs under for executed form content.
+pub fn executed_form_bytes_budget() -> u64 {
+    EXECUTED_FORM_BYTES_MAX
+}
+
+/// What a page's content executed, for the classification rule.
+@derive(Copy)
+pub struct ExecutedContent {
+    pub text_ops: u32
+    pub hidden_text_ops: u32
+    pub draws_image: bool
+    pub covers_page: bool
+    pub shows_only_a_hidden_text_layer: bool
+    pub form_bytes: u64
+    pub form_bytes_exceeded: bool
+    pub page_bytes_exceeded: bool
+}
+
+pub fn ExecutedContent.default() -> ExecutedContent {
+    ExecutedContent {
+        text_ops: 0, hidden_text_ops: 0, draws_image: false, covers_page: false,
+        shows_only_a_hidden_text_layer: false, form_bytes: 0, form_bytes_exceeded: false,
+        page_bytes_exceeded: false,
+    }
+}
+
+/// Form XObjects already decoded and charged against the page's shared byte
+/// budget during `scan_page`, plus the byte size of the page's own content
+/// streams already charged.
+pub struct ScannedForms {
+    pub cached: Vec<(pdf.ObjId, Vec<u8>, Vec<u8>)>
+    pub sizes: Vec<(pdf.ObjId, u64)>
+    pub page_content_bytes: u64
+    pub page_bytes_left: u64
+}
+
+pub fn ScannedForms.default() -> ScannedForms {
+    ScannedForms { cached: [], sizes: [], page_content_bytes: 0, page_bytes_left: 0 }
+}
+
+/// Returns the form's decompressed bytes if `scan_page` already decoded and
+/// charged `id` to the page budget, or `None` if `id` was not read during the
+/// executed scan.
+pub fn ScannedForms.content(s: ScannedForms, mut d: PdfDoc, id: pdf.ObjId, stream_id: pdf.ObjId) -> Option<Vec<u8>> {
+    for i in 0..s.cached.len() {
+        if s.cached[i].0 == id { return .Some(s.cached[i].1.clone()) }
+    }
+    for i in 0..s.sizes.len() {
+        if s.sizes[i].0 == id {
+            return decoded_within(mut d, stream_id, s.sizes[i].1)
+        }
+    }
+    .None
+}
+
+/// What a scan of content streams counted.
+@derive(Copy)
+pub struct ContentCounts {
+    pub text_ops: u32
+    pub image_count: u32
+    pub path_ops: u32
+    pub font_changes: u32
+}
+
+pub fn ContentCounts.default() -> ContentCounts {
+    ContentCounts { text_ops: 0, image_count: 0, path_ops: 0, font_changes: 0 }
+}
+
+pub fn ContentCounts.add(mut c: ContentCounts, other: ContentCounts) {
+    c.text_ops += other.text_ops
+    c.image_count += other.image_count
+    c.path_ops += other.path_ops
+    c.font_changes += other.font_changes
+}
+
+/// A form's content as the scan reads it: decompressed, with the masked copy
+/// the operators are read through.
+pub struct FormContent {
+    pub content: Vec<u8>
+    pub masked: Vec<u8>
+}
+
+/// What `q` saves of the state the scan follows.
+pub struct SavedScanState {
+    pub render_mode: u8
+    pub ctm: [f64; 6]
+    pub clip: UserBox
+    pub fill_paints_image: bool
+    pub stroke_paints_image: bool
+    pub font_size: Option<f64>
+    pub leading: f64
+    pub clip_text: Vec<ClipText>
+}
+
+/// The part of the graphics state a content scan follows, saved by `q` and
+/// restored by `Q`.
+pub struct ContentScanState {
+    pub page: UserBox
+    pub clip: UserBox
+    pub follow_do: bool
+    pub render_mode: u8
+    pub ctm: [f64; 6]
+    pub path_box: Option<UserBox>
+    pub clip_pending: bool
+    pub fill_paints_image: bool
+    pub stroke_paints_image: bool
+    pub follow_patterns: bool
+    pub pattern_verdicts: Vec<(pdf.ObjId, Vec<pdf.ObjId>, bool)>
+    pub drew_image: bool
+    pub drew_image_on_page: bool
+    pub clip_text: Vec<ClipText>
+    pub pending_clip_text_ops: u32
+    pub clip_text_ops_open: u32
+    pub clip_text_reach_open: Reach
+    pub font_size: Option<f64>
+    pub leading: f64
+    pub text_position: Option<TextPosition>
+    pub saved: Vec<SavedScanState>
+    pub unsaved_depth: u32
+    pub stack_floor: u64
+    pub executed_text_ops: u32
+    pub executed_hidden_text_ops: u32
+    pub covered_cells: [u64; 64]
+    pub own_image_area: f64
+    pub active_forms: Vec<pdf.ObjId>
+    pub form_invocations: u64
+    pub executed_form_bytes: u64
+    pub form_bytes_budget: u64
+    pub form_bytes_exceeded: bool
+    pub page_bytes_left: u64
+    pub page_bytes_exceeded: bool
+    pub incomplete: bool
+    pub form_content: Vec<(pdf.ObjId, Vec<u8>, Vec<u8>)>
+    pub form_content_bytes: u64
+    pub decoded_form_sizes: Vec<(pdf.ObjId, u64)>
+    pub page_content_bytes: u64
+}
+
+pub fn ContentScanState.new(
+    page_box: UserBox,
+    follow_do: bool,
+    form_budget: u64,
+    page_budget: u64,
+) -> ContentScanState {
+    ContentScanState {
+        page: page_box,
+        clip: page_box,
+        follow_do,
+        render_mode: 0u8,
+        ctm: DET_IDENTITY,
+        path_box: .None,
+        clip_pending: false,
+        fill_paints_image: false,
+        stroke_paints_image: false,
+        follow_patterns: true,
+        pattern_verdicts: [],
+        drew_image: false,
+        drew_image_on_page: false,
+        clip_text: [],
+        pending_clip_text_ops: 0u32,
+        clip_text_ops_open: 0u32,
+        clip_text_reach_open: .Nowhere,
+        font_size: .None,
+        leading: 0.0,
+        text_position: .None,
+        saved: [],
+        unsaved_depth: 0u32,
+        stack_floor: 0u64,
+        executed_text_ops: 0u32,
+        executed_hidden_text_ops: 0u32,
+        covered_cells: [0u64; 64],
+        own_image_area: 0.0,
+        active_forms: [],
+        form_invocations: 0u64,
+        executed_form_bytes: 0u64,
+        form_bytes_budget: form_budget,
+        form_bytes_exceeded: false,
+        page_bytes_left: page_budget,
+        page_bytes_exceeded: false,
+        incomplete: false,
+        form_content: [],
+        form_content_bytes: 0u64,
+        decoded_form_sizes: [],
+        page_content_bytes: 0u64,
+    }
+}
+
+pub fn ContentScanState.save(mut s: ContentScanState) {
+    if s.saved.len() < SCAN_STATE_MAX_DEPTH {
+        let taken: Vec<ClipText> = std.mem.take(mut s.clip_text)
+        s.saved.push(SavedScanState {
+            render_mode: s.render_mode,
+            ctm: s.ctm,
+            clip: s.clip,
+            fill_paints_image: s.fill_paints_image,
+            stroke_paints_image: s.stroke_paints_image,
+            font_size: s.font_size,
+            leading: s.leading,
+            clip_text: taken,
+        })
+    } else {
+        s.unsaved_depth += 1
+        s.incomplete = true
+    }
+}
+
+/// A `Q` with nothing of its own saved is ignored, as renderers ignore it.
+pub fn ContentScanState.restore(mut s: ContentScanState) {
+    if s.unsaved_depth > 0 {
+        s.unsaved_depth -= 1
+    } else if s.saved.len() > s.stack_floor {
+        let last = s.saved.len() - 1
+        let saved = s.saved[last].clone()
+        s.saved.truncate(last)
+        let discarded: u32 = 0
+        for i in 0..s.clip_text.len() { discarded += s.clip_text[i].ops }
+        s.pending_clip_text_ops -= discarded
+        s.render_mode = saved.render_mode
+        s.ctm = saved.ctm
+        s.clip = saved.clip
+        s.fill_paints_image = saved.fill_paints_image
+        s.stroke_paints_image = saved.stroke_paints_image
+        s.font_size = saved.font_size
+        s.leading = saved.leading
+        s.clip_text = saved.clip_text
+    }
+}
+
+/// `cm`: the matrix given goes before the one in force.
+pub fn ContentScanState.concat(mut s: ContentScanState, matrix: [f64; 6]) {
+    s.ctm = det_multiply(matrix, s.ctm)
+}
+
+/// The bounding box of `[x0 y0 x1 y1]` under the matrix in force; `None` when
+/// it is not finite.
+pub fn ContentScanState.transformed_box(s: ContentScanState, corners: [f64; 4]) -> Option<UserBox> {
+    det_box_under(s.ctm, corners)
+}
+
+/// `BT`: a text object opens, its position yet to be set.
+pub fn ContentScanState.text_object_began(mut s: ContentScanState) {
+    s.text_position = .None
+}
+
+/// `Td`/`TD`: the next line starts `tx`, `ty` from the start of the current
+/// one — from the text space's origin when nothing has positioned the text
+/// object yet.
+pub fn ContentScanState.text_moved(mut s: ContentScanState, tx: f64, ty: f64) {
+    let from: [f64; 6] = match s.text_position {
+        .Some(position) => position.line,
+        .None => DET_IDENTITY,
+    }
+    let line = det_multiply([1.0, 0.0, 0.0, 1.0, tx, ty], from)
+    s.text_position = .Some(TextPosition { matrix: line, line })
+}
+
+/// `Tm`: the text matrix, and the line matrix, are set outright.
+pub fn ContentScanState.text_matrix_set(mut s: ContentScanState, matrix: [f64; 6]) {
+    s.text_position = .Some(TextPosition { matrix, line: matrix })
+}
+
+/// `T*`, and the move `'` and `"` make first: the next line, a leading down.
+pub fn ContentScanState.next_line(mut s: ContentScanState) {
+    let leading = s.leading
+    s.text_moved(0.0, -leading)
+}
+
+/// The box, in user space, of `bytes` bytes of text shown at the pen.
+pub fn ContentScanState.glyph_box(s: ContentScanState, bytes: u64) -> Option<UserBox> {
+    let .Some(size_raw) = s.font_size else { return .None }
+    let .Some(position) = s.text_position else { return .None }
+    let size = std.f64.abs(size_raw)
+    let width = 0.5 * size * bytes.to_f64()
+    det_box_under(det_multiply(position.matrix, s.ctm), [0.0, -0.25 * size, width, size])
+}
+
+/// The pen moves past `bytes` bytes shown, half an em each, along the
+/// baseline.
+pub fn ContentScanState.pen_advanced(mut s: ContentScanState, bytes: u64) {
+    let .Some(size_raw) = s.font_size else { return }
+    let .Some(position) = s.text_position else { return }
+    let width = 0.5 * std.f64.abs(size_raw) * bytes.to_f64()
+    let a = position.matrix[0]
+    let b = position.matrix[1]
+    let m = position.matrix
+    m[4] += width * a
+    m[5] += width * b
+    s.text_position = .Some(TextPosition { matrix: m, line: position.line })
+}
+
+/// A text-showing operator ran, over `bytes` bytes of text.
+pub fn ContentScanState.text_shown(mut s: ContentScanState, bytes: u64) {
+    s.executed_text_ops += 1
+    if s.render_mode == 3u8 {
+        s.executed_hidden_text_ops += 1
+    } else if s.render_mode == 7u8 {
+        s.executed_hidden_text_ops += 1
+        s.clip_text_ops_open += 1
+        let reach: Reach = if s.glyph_box(bytes) is .Some(glyphs) {
+            if glyphs.intersect(s.clip) is .Some(clipped) { .Within(clipped) } else { .Nowhere }
+        } else {
+            .Anywhere
+        }
+        s.clip_text_reach_open = s.clip_text_reach_open.join(reach)
+    } else if s.pending_clip_text_ops > 0 {
+        if s.glyph_box(bytes) is .Some(glyphs) {
+            if glyphs.intersect(s.clip) is .Some(landed) {
+                s.painted(.Some(landed))
+            }
+        } else {
+            s.painted(.None)
+        }
+    }
+    s.pen_advanced(bytes)
+}
+
+/// `ET`: the clip the text object's mode-7 text built takes effect, where
+/// its glyphs lie.
+pub fn ContentScanState.text_object_ended(mut s: ContentScanState) {
+    s.text_position = .None
+    if s.clip_text_ops_open == 0 { return }
+    let text = ClipText { ops: s.clip_text_ops_open, reach: s.clip_text_reach_open }
+    s.clip_text_ops_open = 0
+    s.clip_text_reach_open = .Nowhere
+    s.pending_clip_text_ops += text.ops
+    let full = s.clip_text.len() >= CLIP_TEXT_ENTRIES_MAX
+    if full && s.clip_text.len() > 0 {
+        let last = s.clip_text.len() - 1
+        let prev = s.clip_text[last]
+        s.clip_text[last] = ClipText { ops: prev.ops + text.ops, reach: prev.reach.join(text.reach) }
+    } else {
+        s.clip_text.push(text)
+    }
+}
+
+/// Something was painted on `landed` — `None` when its extent is not known —
+/// so the clip-only text in force whose glyphs it landed on shows it through
+/// them: that text is visible after all.
+pub fn ContentScanState.painted(mut s: ContentScanState, landed: Option<UserBox>) {
+    if s.pending_clip_text_ops == 0 { return }
+    let shown: u32 = 0
+    let kept: Vec<ClipText> = []
+    for i in 0..s.clip_text.len() {
+        let text = s.clip_text[i]
+        if text.reach.shown_by(landed) { shown += text.ops } else { kept.push(text) }
+    }
+    s.clip_text = kept
+    for si in 0..s.saved.len() {
+        let kept2: Vec<ClipText> = []
+        for i in 0..s.saved[si].clip_text.len() {
+            let text = s.saved[si].clip_text[i]
+            if text.reach.shown_by(landed) { shown += text.ops } else { kept2.push(text) }
+        }
+        s.saved[si].clip_text = kept2
+    }
+    s.executed_hidden_text_ops -= shown
+    s.pending_clip_text_ops -= shown
+}
+
+/// A point of the path under construction, in user space.
+pub fn ContentScanState.path_point(mut s: ContentScanState, x: f64, y: f64) {
+    if s.transformed_box([x, y, x, y]) is .Some(point) {
+        if s.path_box is .Some(path) {
+            s.path_box = .Some(path.union(point))
+        } else {
+            s.path_box = .Some(point)
+        }
+    }
+}
+
+/// A rectangle of the path under construction (`re`), in user space.
+pub fn ContentScanState.path_rect(mut s: ContentScanState, rect: [f64; 4]) {
+    let x = rect[0]
+    let y = rect[1]
+    let w = rect[2]
+    let h = rect[3]
+    if s.transformed_box([x, y, x + w, y + h]) is .Some(r) {
+        if s.path_box is .Some(path) {
+            s.path_box = .Some(path.union(r))
+        } else {
+            s.path_box = .Some(r)
+        }
+    }
+}
+
+/// `W`/`W*`: the path under construction is to clip, once ended.
+pub fn ContentScanState.clip_requested(mut s: ContentScanState) {
+    s.clip_pending = true
+}
+
+/// A painting operator or `n` ended the path.
+pub fn ContentScanState.path_ended(mut s: ContentScanState) {
+    if s.clip_pending {
+        let clipped: Option<UserBox> = .None
+        if s.path_box is .Some(path) {
+            clipped = path.intersect(s.clip)
+        }
+        if clipped is .Some(c) {
+            s.clip = c
+        } else {
+            s.clip = UserBox { x0: s.clip.x0, y0: s.clip.y0, x1: s.clip.x0, y1: s.clip.y0 }
+        }
+        s.clip_pending = false
+    }
+    s.path_box = .None
+}
+
+/// A path was filled, or stroked, with a tiling pattern whose cell draws an
+/// image: the path's box within the clip in force is covered by an image.
+pub fn ContentScanState.path_painted_with_image(mut s: ContentScanState) {
+    if s.path_box is .Some(path) {
+        if path.intersect(s.clip) is .Some(painted) {
+            s.drew_image = true
+            s.drew_image_on_page = true
+            s.own_image_area += painted.area()
+            s.mark_cells(painted)
+        }
+    }
+}
+
+/// Whether the clip in force has any extent for a paint to land in.
+pub fn ContentScanState.clip_is_open(s: ContentScanState) -> bool {
+    s.clip.area() > 0.0
+}
+
+/// Where the path under construction lands within the clip in force.
+pub fn ContentScanState.path_landed(s: ContentScanState) -> Option<UserBox> {
+    if !s.clip_is_open() { return .None }
+    let .Some(path) = s.path_box else { return .None }
+    path.clamped(s.clip)
+}
+
+/// Whether the pattern `name` names in the first of `resources` binding it is
+/// a tiling pattern (`/PatternType 1`) whose cell draws an image.
+pub fn ContentScanState.pattern_paints_image(
+    mut s: ContentScanState,
+    mut d: PdfDoc,
+    name: [u8],
+    resources: Vec<pdf.ObjId>,
+) -> bool {
+    if !s.follow_patterns { return false }
+    let .Some(resolved) = resolve_pattern(mut d, resources.clone(), name) else { return false }
+    let id = resolved.0
+    let pattern = resolved.1
+    for i in 0..s.pattern_verdicts.len() {
+        if s.pattern_verdicts[i].0 == id && det_vec_objid_eq(s.pattern_verdicts[i].1, s.active_forms) {
+            return s.pattern_verdicts[i].2
+        }
+    }
+    if s.form_invocations >= FORM_INVOCATIONS_MAX {
+        s.incomplete = true
+        return false
+    }
+    s.form_invocations += 1
+    let verdict = false
+    let is_tiling = match pdf.arena_get(d.doc.arena, pattern) {
+        .Stream { dict, .. } => pattern_type(mut d, dict) is .Some(1),
+        _ => false,
+    }
+    if is_tiling {
+        if s.form_bytes_admitted(mut d, pattern) is .Some(content) {
+            let cell_resources: Vec<pdf.ObjId> = []
+            if stream_resources(mut d, pattern) is .Some(cr) { cell_resources.push(cr) }
+            for i in 0..resources.len() { cell_resources.push(resources[i]) }
+            let cell_state = ContentScanState.new(
+                det_letter_box(), true, s.form_bytes_budget, MAX_PAGE_CONTENT_BYTES,
+            )
+            cell_state.follow_patterns = false
+            cell_state.executed_form_bytes = s.executed_form_bytes
+            cell_state.form_bytes_budget = s.form_bytes_budget
+            cell_state.page_bytes_left = s.page_bytes_left
+            cell_state.page_bytes_exceeded = s.page_bytes_exceeded
+            let dummy_chars = ByteSet.new()
+            let dummy_fonts: Vec<Vec<u8>> = []
+            let _ = scan_content_stream(
+                mut d, content.view_of(), mut dummy_chars, mut dummy_fonts, mut cell_state,
+                cell_resources,
+            )
+            s.form_invocations += cell_state.form_invocations
+            s.executed_form_bytes = cell_state.executed_form_bytes
+            s.form_bytes_exceeded = s.form_bytes_exceeded || cell_state.form_bytes_exceeded
+            s.page_bytes_left = cell_state.page_bytes_left
+            s.page_bytes_exceeded = s.page_bytes_exceeded || cell_state.page_bytes_exceeded
+            for i in 0..cell_state.decoded_form_sizes.len() {
+                s.decoded_form_sizes.push(cell_state.decoded_form_sizes[i])
+            }
+            s.incomplete = s.incomplete || cell_state.incomplete
+            verdict = cell_state.drew_image
+        } else {
+            return false
+        }
+    }
+    s.pattern_verdicts.push((id, s.active_forms.clone(), verdict))
+    verdict
+}
+
+/// `Do` of an image, or `BI` of an inline image: it paints the unit square
+/// under the matrix in force, of which the part within the clip in force
+/// counts.
+pub fn ContentScanState.image_drawn(mut s: ContentScanState) {
+    s.drew_image = true
+    let .Some(drawn) = s.transformed_box([0.0, 0.0, 1.0, 1.0]) else { return }
+    let .Some(on_page) = drawn.intersect(s.clip) else { return }
+    s.painted(.Some(on_page))
+    s.drew_image_on_page = true
+    let a = s.ctm[0]
+    let b = s.ctm[1]
+    let c = s.ctm[2]
+    let d = s.ctm[3]
+    let det = std.f64.abs(a * d - b * c)
+    s.own_image_area += std.f64.min(det, on_page.area())
+    s.mark_cells(on_page)
+}
+
+/// Mark the grid cells whose centres lie within `on_page`.
+pub fn ContentScanState.mark_cells(mut s: ContentScanState, on_page: UserBox) {
+    let cells = COVERAGE_GRID.to_f64()
+    let cell_w = (s.page.x1 - s.page.x0) / cells
+    let cell_h = (s.page.y1 - s.page.y0) / cells
+    let first_col = std.f64.max(std.f64.ceil((on_page.x0 - s.page.x0) / cell_w - 0.5), 0.0)
+    let last_col = std.f64.min(std.f64.floor((on_page.x1 - s.page.x0) / cell_w - 0.5), cells - 1.0)
+    let first_row = std.f64.max(std.f64.ceil((on_page.y0 - s.page.y0) / cell_h - 0.5), 0.0)
+    let last_row = std.f64.min(std.f64.floor((on_page.y1 - s.page.y0) / cell_h - 0.5), cells - 1.0)
+    if last_col < first_col || last_row < first_row { return }
+    let fc = first_col.to_u64()
+    let lc = last_col.to_u64()
+    let width = lc - fc + 1u64
+    let mask: u64 = if width >= COVERAGE_GRID {
+        std.u64.MAX
+    } else {
+        ((1u64 << width) - 1u64) << fc
+    }
+    let fr = first_row.to_u64()
+    let lr = last_row.to_u64()
+    for row in fr..=lr {
+        s.covered_cells[row] = s.covered_cells[row] | mask
+    }
+}
+
+/// `Do` of a form: run in place, as a renderer runs it.
+pub fn ContentScanState.form_drawn(
+    mut s: ContentScanState,
+    mut d: PdfDoc,
+    id: pdf.ObjId,
+    form_id: pdf.ObjId,
+    invoker_resources: Vec<pdf.ObjId>,
+) {
+    if vec_has_objid(s.active_forms, id) { return }
+    if s.form_invocations >= FORM_INVOCATIONS_MAX || s.saved.len() >= SCAN_STATE_MAX_DEPTH {
+        s.incomplete = true
+        return
+    }
+    s.form_invocations += 1
+    let outer_floor = s.stack_floor
+    s.save()
+    let base = s.saved.len()
+    s.stack_floor = base
+    let .Stream { dict: form_dict, .. } = pdf.arena_get(d.doc.arena, form_id) else { return }
+    if numbers_of(mut d, form_dict, b"Matrix", 6) is .Some(mx) {
+        let m: [f64; 6] = [mx[0], mx[1], mx[2], mx[3], mx[4], mx[5]]
+        s.concat(m)
+    }
+    let clip_opt: Option<UserBox> = .Some(s.clip)
+    if numbers_of(mut d, form_dict, b"BBox", 4) is .Some(bb) {
+        let bbox: [f64; 4] = [bb[0], bb[1], bb[2], bb[3]]
+        if s.transformed_box(bbox) is .Some(drawn) {
+            clip_opt = drawn.intersect(s.clip)
+        } else {
+            clip_opt = .None
+        }
+    }
+    if clip_opt is .Some(clip) {
+        s.clip = clip
+        let resources: Vec<pdf.ObjId> = []
+        if stream_resources(mut d, form_id) is .Some(fr) { resources.push(fr) }
+        for i in 0..invoker_resources.len() { resources.push(invoker_resources[i]) }
+        if s.form_content(mut d, id, form_id, resources.clone()) is .Some(fc) {
+            s.active_forms.push(id)
+            let content = fc.0
+            let masked = fc.1
+            let dummy_chars = ByteSet.new()
+            let dummy_fonts: Vec<Vec<u8>> = []
+            let _ = scan_masked_content(
+                mut d, content.view_of(), masked.view_of(), mut dummy_chars, mut dummy_fonts,
+                mut s, resources,
+            )
+            let _ = s.active_forms.pop() ?? id
+        }
+    }
+    while s.unsaved_depth > 0 || s.saved.len() > base {
+        s.restore()
+    }
+    s.stack_floor = outer_floor
+    s.restore()
+}
+
+/// A form's content, charged to the byte budget at each invocation: admitted
+/// to it and masked — the colour spaces its inline images name resolved in
+/// `resources`, those in force at the invocation, the form's own first.
+pub fn ContentScanState.form_content(
+    mut s: ContentScanState,
+    mut d: PdfDoc,
+    id: pdf.ObjId,
+    form_id: pdf.ObjId,
+    resources: Vec<pdf.ObjId>,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    for i in 0..s.form_content.len() {
+        if s.form_content[i].0 == id {
+            let content_len = s.form_content[i].1.len()
+            if s.form_bytes_charged(content_len) {
+                return .Some((s.form_content[i].1.clone(), s.form_content[i].2.clone()))
+            }
+            return .None
+        }
+    }
+    let .Some(content) = s.form_bytes_admitted(mut d, form_id) else { return .None }
+    let found = false
+    for i in 0..s.decoded_form_sizes.len() {
+        if s.decoded_form_sizes[i].0 == id {
+            s.decoded_form_sizes[i].1 = content.len()
+            found = true
+            break
+        }
+    }
+    if !found { s.decoded_form_sizes.push((id, content.len())) }
+    let own = stream_resources(mut d, form_id)
+    let (masked, asked_invoker) = mask_strings_comments_and_inline_images(
+        mut d, content.view_of(), resources.clone(), own,
+    )
+    let bytes = content.len() + masked.len()
+    if !asked_invoker && s.form_content_bytes + bytes <= FORM_CONTENT_CACHE_MAX_BYTES {
+        s.form_content_bytes += bytes
+        s.form_content.push((id, content.clone(), masked.clone()))
+    }
+    .Some((content, masked))
+}
+
+/// A form's or a cell's content admitted to the byte budget and charged to
+/// it.
+pub fn ContentScanState.form_bytes_admitted(
+    mut s: ContentScanState,
+    mut d: PdfDoc,
+    stream_id: pdf.ObjId,
+) -> Option<Vec<u8>> {
+    if s.form_bytes_exceeded || s.page_bytes_exceeded {
+        s.form_bytes_refused()
+        return .None
+    }
+    let form_limit = std.num.min<u64>(
+        std.u64.saturating_sub(s.form_bytes_budget, s.executed_form_bytes),
+        FORM_CONTENT_CACHE_MAX_BYTES,
+    )
+    let limit = std.num.min<u64>(form_limit, s.page_bytes_left)
+    if decoded_within(mut d, stream_id, limit) is .Some(content) {
+        s.executed_form_bytes += content.len()
+        s.page_bytes_left = std.u64.saturating_sub(s.page_bytes_left, content.len())
+        return .Some(content)
+    }
+    s.form_bytes_refused()
+    if s.page_bytes_left <= form_limit {
+        s.page_bytes_left = 0
+        s.page_bytes_exceeded = true
+    } else {
+        s.page_bytes_left = std.u64.saturating_sub(s.page_bytes_left, limit)
+    }
+    .None
+}
+
+/// Whether `bytes` more of form content already decoded may be executed
+/// within the byte budget, charging them when they may.
+pub fn ContentScanState.form_bytes_charged(mut s: ContentScanState, bytes: u64) -> bool {
+    if s.form_bytes_exceeded || s.executed_form_bytes + bytes > s.form_bytes_budget {
+        s.form_bytes_refused()
+        return false
+    }
+    s.executed_form_bytes += bytes
+    true
+}
+
+/// A form or a cell is refused for the byte budget: nothing further is
+/// followed, and the page's evidence is incomplete.
+pub fn ContentScanState.form_bytes_refused(mut s: ContentScanState) {
+    s.form_bytes_exceeded = true
+    s.incomplete = true
+}
+
+/// The page area the images drawn cover: the cells they covered, to the
+/// grid's resolution, and no more than their own areas add up to.
+pub fn ContentScanState.covered_image_area(s: ContentScanState) -> f64 {
+    let cells: u64 = 0
+    for row in 0..COVERAGE_GRID {
+        cells += std.u64.popcount(s.covered_cells[row])
+    }
+    let cell_area = s.page.area() / (COVERAGE_GRID * COVERAGE_GRID).to_f64()
+    std.f64.min(cells.to_f64() * cell_area, s.own_image_area)
+}
+
+/// Whether the images drawn cover the page: at least
+/// `COVERING_IMAGE_MIN_PAGE_FRACTION` of its area.
+pub fn ContentScanState.covers_page(s: ContentScanState) -> bool {
+    s.covered_image_area() >= COVERING_IMAGE_MIN_PAGE_FRACTION * s.page.area()
+}
+
+/// Whether every text-showing operator executed left nothing to see while
+/// the images drawn cover the page — and nothing went unread that could say
+/// otherwise.
+pub fn ContentScanState.shows_only_a_hidden_text_layer(s: ContentScanState) -> bool {
+    !s.incomplete && s.executed_text_ops > 0 && s.executed_hidden_text_ops == s.executed_text_ops
+        && s.covers_page()
+}
+
+/// What the content executed, for the classification rule.
+pub fn ContentScanState.executed(s: ContentScanState) -> ExecutedContent {
+    ExecutedContent {
+        text_ops: s.executed_text_ops,
+        hidden_text_ops: s.executed_hidden_text_ops,
+        draws_image: s.drew_image_on_page,
+        covers_page: s.covers_page(),
+        shows_only_a_hidden_text_layer: s.shows_only_a_hidden_text_layer(),
+        form_bytes: s.executed_form_bytes,
+        form_bytes_exceeded: s.form_bytes_exceeded,
+        page_bytes_exceeded: s.page_bytes_exceeded,
+    }
+}
+
+pub fn det_vec_objid_eq(a: Vec<pdf.ObjId>, b: Vec<pdf.ObjId>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn det_vec_has_bytes(v: Vec<Vec<u8>>, x: Vec<u8>) -> bool {
+    for i in 0..v.len() {
+        if det_bytes_eq(v[i].view_of(), x.view_of()) { return true }
+    }
+    false
+}
+
+/// The page's content stream ids, in order.
+pub fn page_content_stream_ids(mut d: PdfDoc, page: pdf.PageInfo) -> Vec<pdf.ObjId> {
+    let out: Vec<pdf.ObjId> = []
+    let pid_res: Result<pdf.ObjId, pdf.Error> = try { .Ok(pdf.get_obj(d.data, mut d.doc, page.obj_num)?) } catch { _ => .Err(.ObjectNotFound { obj_num: page.obj_num.to_u64() }) }
+    let .Ok(pid) = pid_res else { return out }
+    let .Some(c0) = det_dict_get_bytes(mut d, pid, b"Contents") else { return out }
+    let crid = pdf.resolve_obj(d.data, mut d.doc, c0) ?? c0
+    match pdf.arena_get(d.doc.arena, crid) {
+        .Stream { .. } => out.push(crid),
+        .Array { start, len } => {
+            let items: Vec<pdf.ObjId> = Vec.with_capacity(len.to_u64())
+            {
+                let view = d.doc.arena.items.view_of()
+                for i in 0..len.to_u64() { items.push(view[start.to_u64() + i]) }
+            }
+            for i in 0..items.len() {
+                let sid = pdf.resolve_obj(d.data, mut d.doc, items[i]) ?? items[i]
+                if pdf.arena_get(d.doc.arena, sid) is .Stream { .. } { out.push(sid) }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+/// The scan of the page's content streams, followed through `Do`, and the
+/// streams' own counts.
+pub fn scan_page(
+    mut d: PdfDoc,
+    page: pdf.PageInfo,
+    mut unique_chars: ByteSet,
+    mut used_font_names: Vec<Vec<u8>>,
+    bytes_left: u64,
+    form_budget: u64,
+) -> (ContentScanState, ContentCounts) {
+    let page_id_res: Result<pdf.ObjId, pdf.Error> = try { .Ok(pdf.get_obj(d.data, mut d.doc, page.obj_num)?) } catch { e => .Err(e) }
+    let page_box: UserBox = det_letter_box()
+    if page_id_res is .Ok(pid) {
+        if pdf_inspector.math.visible_page_box(mut d, pid) is .Some(pb) {
+            page_box = UserBox { x0: pb.x0.to_f64(), y0: pb.y0.to_f64(), x1: pb.x1.to_f64(), y1: pb.y1.to_f64() }
+        }
+    }
+    let resources = page_resource_chain(mut d, page)
+    let state = ContentScanState.new(page_box, true, form_budget, MAX_PAGE_CONTENT_BYTES)
+    state.page_bytes_left = bytes_left
+    let counts = ContentCounts.default()
+    let content_ids = page_content_stream_ids(mut d, page)
+    for ci in 0..content_ids.len() {
+        if state.page_bytes_exceeded { break }
+        let cid = content_ids[ci]
+        if pdf.arena_get(d.doc.arena, cid) is .Stream { .. } {
+            if decoded_within(mut d, cid, state.page_bytes_left) is .Some(content) {
+                state.page_bytes_left = std.u64.saturating_sub(state.page_bytes_left, content.len())
+                state.page_content_bytes = std.u64.saturating_add(
+                    std.u64.saturating_add(state.page_content_bytes, content.len()), 1u64,
+                )
+                let c = scan_content_stream(
+                    mut d, content.view_of(), mut unique_chars, mut used_font_names, mut state,
+                    resources.clone(),
+                )
+                counts.add(c)
+            } else {
+                state.page_bytes_left = 0
+                state.page_bytes_exceeded = true
+                state.incomplete = true
+                break
+            }
+        }
+    }
+    (state, counts)
+}
+
+/// The page's content streams read as one — the text render mode and the
+/// matrix carry from each to the next — and followed through `Do`.
+pub fn scan_page_content(
+    mut d: PdfDoc,
+    page: pdf.PageInfo,
+    mut unique_chars: ByteSet,
+    mut used_font_names: Vec<Vec<u8>>,
+    bytes_left: u64,
+    form_budget: u64,
+) -> (ExecutedContent, ContentCounts, ScannedForms) {
+    let (state, counts) = scan_page(
+        mut d, page, mut unique_chars, mut used_font_names, bytes_left, form_budget,
+    )
+    let executed = state.executed()
+    let scanned_forms = ScannedForms {
+        cached: state.form_content,
+        sizes: state.decoded_form_sizes,
+        page_content_bytes: state.page_content_bytes,
+        page_bytes_left: state.page_bytes_left,
+    }
+    (executed, counts, scanned_forms)
+}
+
+/// What the page's content executed — from the executed-content scan alone,
+/// without the font, pixel and path analysis of `analyze_page_content`.
+pub fn page_executed_content(mut d: PdfDoc, page: pdf.PageInfo) -> ExecutedContent {
+    let chars = ByteSet.new()
+    let fonts: Vec<Vec<u8>> = []
+    let (state, _counts) = scan_page(
+        mut d, page, mut chars, mut fonts, page_content_bytes_budget(), executed_form_bytes_budget(),
+    )
+    state.executed()
+}
+
+/// `scan_content_stream` of one stream on its own — the initial graphics
+/// state, nothing followed through `Do`, no pattern looked into — as the
+/// counts alone.
+pub fn scan_content_stream_alone(
+    mut d: PdfDoc,
+    content: [u8],
+    mut unique_chars: ByteSet,
+    mut used_font_names: Vec<Vec<u8>>,
+    resources: Vec<pdf.ObjId>,
+) -> ContentCounts {
+    let state = ContentScanState.new(
+        det_letter_box(), false, executed_form_bytes_budget(), page_content_bytes_budget(),
+    )
+    state.follow_patterns = false
+    scan_content_stream(
+        mut d, content, mut unique_chars, mut used_font_names, mut state, resources,
+    )
+}
+
+/// Fast scan of content stream bytes for text operators.
+pub fn scan_content_stream(
+    mut d: PdfDoc,
+    content: [u8],
+    mut unique_chars: ByteSet,
+    mut used_font_names: Vec<Vec<u8>>,
+    mut state: ContentScanState,
+    resources: Vec<pdf.ObjId>,
+) -> ContentCounts {
+    let (masked, _asked) = mask_strings_comments_and_inline_images(
+        mut d, content, resources.clone(), .None,
+    )
+    scan_masked_content(
+        mut d, content, masked.view_of(), mut unique_chars, mut used_font_names, mut state,
+        resources,
+    )
+}
+
+priv fn is_word_start(ops: [u8], pos: u64) -> bool {
+    pos == 0 || det_is_ws(ops[pos - 1])
+}
+
+priv fn is_token_start(ops: [u8], pos: u64) -> bool {
+    pos == 0 || det_is_ws(ops[pos - 1]) || ops[pos - 1] == ')' || ops[pos - 1] == ']'
+        || ops[pos - 1] == '>'
+}
+
+priv fn is_token_end(ops: [u8], pos: u64) -> bool {
+    pos + 1 >= ops.len() || det_is_ws(ops[pos + 1]) || ops[pos + 1] == '/' || ops[pos + 1] == '['
+        || ops[pos + 1] == '(' || ops[pos + 1] == '<' || ops[pos + 1] == '%'
+}
+
+priv fn token_at(ops: [u8], pos: u64, token: [u8]) -> bool {
+    det_slice_starts_with(ops, pos, token) && is_token_start(ops, pos)
+        && is_token_end(ops, pos + token.len() - 1)
+}
+
+/// `scan_content_stream` over `content` and `masked`, its masked copy.
+pub fn scan_masked_content(
+    mut d: PdfDoc,
+    content: [u8],
+    masked: [u8],
+    mut unique_chars: ByteSet,
+    mut used_font_names: Vec<Vec<u8>>,
+    mut state: ContentScanState,
+    resources: Vec<pdf.ObjId>,
+) -> ContentCounts {
+    let counts = ContentCounts.default()
+    let ops = masked
+    let operand_floor: u64 = 0
+    let i: u64 = 0
+    while i < ops.len() {
+        let b = ops[i]
+        if b == 'T' && i + 1 < ops.len() {
+            let next = ops[i + 1]
+            if (next == 'j' || next == 'J') && is_token_end(ops, i + 1)
+                && preceding_operand_closer(ops, i, operand_floor)
+            {
+                let bytes = show_operand_text_bytes(ops, content, i, operand_floor)
+                if bytes > 0 {
+                    counts.text_ops += 1
+                    state.text_shown(bytes)
+                    collect_text_chars_before(content, i, mut unique_chars, operand_floor)
+                }
+                operand_floor = i
+            } else if next == 'f' && is_token_end(ops, i + 1) {
+                if numeric_operands_before_1(ops, i, operand_floor) is .Some(size) {
+                    state.font_size = .Some(size)
+                }
+                if extract_font_name_before_tf(ops, i, operand_floor) is .Some(name) {
+                    if !det_vec_has_bytes(used_font_names, name.clone()) {
+                        used_font_names.push(name)
+                    }
+                    counts.font_changes += 1
+                    operand_floor = i
+                }
+            } else if next == 'r' && is_token_start(ops, i) && is_token_end(ops, i + 1) {
+                if numeric_operands_before_1(ops, i, operand_floor) is .Some(mode) {
+                    if std.f64.fract(mode) == 0.0 && mode >= 0.0 && mode <= 7.0 {
+                        state.render_mode = mode.to_u8()
+                    }
+                    operand_floor = i
+                }
+            } else if (next == 'd' || next == 'D') && is_token_start(ops, i)
+                && is_token_end(ops, i + 1)
+            {
+                if numeric_operands_before_2(ops, i, operand_floor) is .Some(pair) {
+                    if next == 'D' { state.leading = -pair.1 }
+                    state.text_moved(pair.0, pair.1)
+                    operand_floor = i
+                }
+            } else if next == 'm' && is_token_start(ops, i) && is_token_end(ops, i + 1) {
+                if numeric_operands_before_6(ops, i, operand_floor) is .Some(m) {
+                    state.text_matrix_set(m)
+                    operand_floor = i
+                }
+            } else if next == '*' && is_token_start(ops, i) && is_token_end(ops, i + 1) {
+                state.next_line()
+            } else if next == 'L' && is_token_start(ops, i) && is_token_end(ops, i + 1) {
+                if numeric_operands_before_1(ops, i, operand_floor) is .Some(leading) {
+                    state.leading = leading
+                    operand_floor = i
+                }
+            }
+        } else if (b == '\'' || b == '"') && is_token_start(ops, i) && is_token_end(ops, i)
+            && preceding_operand_closer(ops, i, operand_floor)
+        {
+            state.next_line()
+            let bytes = show_operand_text_bytes(ops, content, i, operand_floor)
+            if bytes > 0 {
+                counts.text_ops += 1
+                state.text_shown(bytes)
+                collect_text_chars_before(content, i, mut unique_chars, operand_floor)
+            }
+            operand_floor = i
+        } else if b == 'c' || b == 'D' || b == 's' || b == 'B' || b == 'E' || b == 'S'
+            || b == 'g' || b == 'r' || b == 'k' || b == 'C' || b == 'G' || b == 'R' || b == 'K'
+            || b == 'q' || b == 'Q'
+        {
+            if token_at(ops, i, b"cm") {
+                if numeric_operands_before_6(ops, i, operand_floor) is .Some(m) {
+                    state.concat(m)
+                    operand_floor = i
+                }
+            } else if token_at(ops, i, b"Do") {
+                if name_operand_before(ops, i, operand_floor) is .Some(name) {
+                    operand_floor = i
+                    if state.follow_do {
+                        if resolve_xobject(mut d, resources.clone(), name.view_of()) is .Some(drawn) {
+                            match drawn {
+                                .Image => state.image_drawn(),
+                                .Form(id) => state.form_drawn(mut d, id, id, resources.clone()),
+                            }
+                        }
+                    }
+                }
+            } else if token_at(ops, i, b"sh") {
+                if state.clip_is_open() {
+                    let clip = state.clip
+                    state.painted(.Some(clip))
+                }
+            } else if token_at(ops, i, b"BI") {
+                if state.follow_do {
+                    counts.image_count += 1
+                    state.image_drawn()
+                }
+            } else if token_at(ops, i, b"BT") {
+                state.text_object_began()
+            } else if token_at(ops, i, b"ET") {
+                state.text_object_ended()
+            } else if token_at(ops, i, b"scn") || token_at(ops, i, b"sc") {
+                let paints = false
+                if name_operand_before(ops, i, operand_floor) is .Some(name) {
+                    paints = state.pattern_paints_image(mut d, name.view_of(), resources.clone())
+                }
+                state.fill_paints_image = paints
+                operand_floor = i
+            } else if token_at(ops, i, b"SCN") || token_at(ops, i, b"SC") {
+                let paints = false
+                if name_operand_before(ops, i, operand_floor) is .Some(name) {
+                    paints = state.pattern_paints_image(mut d, name.view_of(), resources.clone())
+                }
+                state.stroke_paints_image = paints
+                operand_floor = i
+            } else if token_at(ops, i, b"cs") || token_at(ops, i, b"g") || token_at(ops, i, b"rg")
+                || token_at(ops, i, b"k")
+            {
+                state.fill_paints_image = false
+            } else if token_at(ops, i, b"CS") || token_at(ops, i, b"G") || token_at(ops, i, b"RG")
+                || token_at(ops, i, b"K")
+            {
+                state.stroke_paints_image = false
+            } else if token_at(ops, i, b"q") {
+                state.save()
+            } else if token_at(ops, i, b"Q") {
+                state.restore()
+            }
+        }
+        let painted = false
+        let path_ended = false
+        let fills = false
+        let strokes = false
+        if (b == 'm' || b == 'l') && is_word_start(ops, i) && is_token_end(ops, i) {
+            counts.path_ops += 1
+            if numeric_operands_before_2(ops, i, operand_floor) is .Some(pair) {
+                state.path_point(pair.0, pair.1)
+            }
+        } else if b == 'c' && is_word_start(ops, i) && is_token_end(ops, i) {
+            counts.path_ops += 1
+            if numeric_operands_before_6(ops, i, operand_floor) is .Some(p) {
+                state.path_point(p[0], p[1])
+                state.path_point(p[2], p[3])
+                state.path_point(p[4], p[5])
+            }
+        } else if (b == 'v' || b == 'y') && is_word_start(ops, i) && is_token_end(ops, i) {
+            if numeric_operands_before_4(ops, i, operand_floor) is .Some(p) {
+                state.path_point(p[0], p[1])
+                state.path_point(p[2], p[3])
+            }
+        } else if b == 'h' && is_word_start(ops, i) && is_token_end(ops, i) {
+            counts.path_ops += 1
+        } else if (b == 'f' || b == 'F') && is_word_start(ops, i) && is_token_end(ops, i) {
+            counts.path_ops += 1
+            painted = true
+            path_ended = true
+            fills = true
+        } else if (b == 'S' || b == 's') && is_word_start(ops, i) && is_token_end(ops, i) {
+            counts.path_ops += 1
+            painted = true
+            path_ended = true
+            strokes = true
+        } else if b == 'B' && is_word_start(ops, i) && is_token_end(ops, i) {
+            counts.path_ops += 1
+            painted = true
+            path_ended = true
+            fills = true
+            strokes = true
+        } else if b == 'b' && is_word_start(ops, i) && is_token_end(ops, i) {
+            painted = true
+            path_ended = true
+            fills = true
+            strokes = true
+        } else if b == 'n' && is_word_start(ops, i) && is_token_end(ops, i) {
+            path_ended = true
+        } else if b == 'W' && is_word_start(ops, i) && is_token_end(ops, i) {
+            state.clip_requested()
+        } else if b == 'r' && i + 1 < ops.len() && ops[i + 1] == 'e' && is_word_start(ops, i)
+            && is_token_end(ops, i + 1)
+        {
+            counts.path_ops += 1
+            if numeric_operands_before_4(ops, i, operand_floor) is .Some(rect) {
+                state.path_rect(rect)
+            }
+        } else if b == 'f' && i + 1 < ops.len() && ops[i + 1] == '*' && is_word_start(ops, i)
+            && is_token_end(ops, i + 1)
+        {
+            counts.path_ops += 1
+            painted = true
+            path_ended = true
+            fills = true
+        } else if (b == 'B' || b == 'b') && i + 1 < ops.len() && ops[i + 1] == '*'
+            && is_word_start(ops, i) && is_token_end(ops, i + 1)
+        {
+            painted = true
+            path_ended = true
+            fills = true
+            strokes = true
+        } else if b == 'W' && i + 1 < ops.len() && ops[i + 1] == '*' && is_word_start(ops, i)
+            && is_token_end(ops, i + 1)
+        {
+            state.clip_requested()
+        }
+        if painted {
+            if state.path_landed() is .Some(landed) {
+                state.painted(.Some(landed))
+            }
+        }
+        if (fills && state.fill_paints_image) || (strokes && state.stroke_paints_image) {
+            state.path_painted_with_image()
+        }
+        if path_ended { state.path_ended() }
+        i += 1
+    }
+    counts
+}
