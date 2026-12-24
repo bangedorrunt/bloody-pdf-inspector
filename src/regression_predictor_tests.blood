@@ -190,6 +190,12 @@ test "regression tiff predictor: bpc 1 full and partial rows" {
     assert rp_bytes_eq(rp_decode(enc_partial, 2i64, 1i64, 1i64, 16i64), partial)
 }
 
+test "regression tiff predictor: bpc 8 wraps modulo 256" {
+    let enc: Vec<u8> = [10u8, 251u8, 254u8, 254u8]
+    let want: Vec<u8> = [10u8, 5u8, 3u8, 1u8]
+    assert rp_bytes_eq(rp_decode(enc, 2i64, 1i64, 8i64, 4i64), want)
+}
+
 test "regression tiff predictor: unsupported bit depth is rejected" {
     let bytes = rp_build_pdf([0u8, 0u8], 2i64, 1i64, 3i64, 1i64)
     let loaded = load_pdf_mem(bytes)
