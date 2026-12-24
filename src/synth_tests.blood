@@ -1,0 +1,96 @@
+namespace pdf_inspector
+
+test "synth: LZW KwKwK stream decodes without trapping" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/synth/lzw_kwkwk.pdf")?
+        let d = load_pdf_mem(data)?
+        let ex = extract_page(mut d, d.pages[0], 1, false)
+        assert ex.items.len() == 1
+        assert ex.items[0].text.len() == 1200
+        assert ex.items[0].text.starts_with("ABABAB")
+    }
+}
+
+test "synth: LZW clear-code and table-full streams decode" {
+    provide { std.sys.SystemFs } {
+        let d1 = load_pdf_mem(std.sys.Fs.read("fixtures/synth/lzw_clear.pdf")?)?
+        let ex1 = extract_page(mut d1, d1.pages[0], 1, false)
+        assert ex1.items.len() == 1
+        assert ex1.items[0].text.len() == 800
+        let d2 = load_pdf_mem(std.sys.Fs.read("fixtures/synth/lzw_table_full.pdf")?)?
+        let ex2 = extract_page(mut d2, d2.pages[0], 1, false)
+        assert ex2.items.len() == 1
+        assert ex2.items[0].text.len() == 4000
+    }
+}
+
+test "synth: ActualText replaces glyph text" {
+    provide { std.sys.SystemFs } {
+        let d = load_pdf_mem(std.sys.Fs.read("fixtures/synth/actualtext.pdf")?)?
+        let ex = extract_page(mut d, d.pages[0], 1, false)
+        assert ex.items.len() == 1
+        assert ex.items[0].text == "Hello"
+    }
+}
+
+test "synth: nested ActualText emits the outer replacement once" {
+    provide { std.sys.SystemFs } {
+        let d = load_pdf_mem(std.sys.Fs.read("fixtures/synth/actualtext_nested.pdf")?)?
+        let ex = extract_page(mut d, d.pages[0], 1, false)
+        assert ex.items.len() == 1
+        assert ex.items[0].text == "Outer"
+    }
+}
+
+test "synth: ActualText without U+FFFD decodes as Latin-1 like the reference" {
+    provide { std.sys.SystemFs } {
+        let d = load_pdf_mem(std.sys.Fs.read("fixtures/synth/actualtext_fffd.pdf")?)?
+        let ex = extract_page(mut d, d.pages[0], 1, false)
+        assert ex.items.len() == 1
+        assert ex.items[0].text == "Aï¿½B"
+    }
+}
+
+test "synth: named ActualText property resource is resolved" {
+    provide { std.sys.SystemFs } {
+        let d = load_pdf_mem(std.sys.Fs.read("fixtures/synth/actualtext_named.pdf")?)?
+        let ex = extract_page(mut d, d.pages[0], 1, false)
+        assert ex.items.len() == 1
+        assert ex.items[0].text == "Named"
+    }
+}
+
+test "synth: Form XObject text is detected and extracted" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/synth/form_text.pdf")?
+        let d = load_pdf_mem(data.clone())?
+        let det = detect_from_document(mut d, DetectionConfig.default())
+        assert det.pdf_type is .TextBased
+        let r = process_pdf_mem(data)?
+        let .Some(m) = r.markdown else { assert false; return }
+        assert m.contains("Hello from form")
+    }
+}
+
+test "synth: nested Form XObjects and form-owned resources extract" {
+    provide { std.sys.SystemFs } {
+        let r1 = process_pdf_mem(std.sys.Fs.read("fixtures/synth/form_nested.pdf")?)?
+        let .Some(m1) = r1.markdown else { assert false; return }
+        assert m1.contains("Nested form text")
+        let r2 = process_pdf_mem(std.sys.Fs.read("fixtures/synth/form_own_resources.pdf")?)?
+        let .Some(m2) = r2.markdown else { assert false; return }
+        assert m2.contains("Form own font")
+    }
+}
+
+test "synth: inline image classifies scanned with scanned reason" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/synth/inline_image.pdf")?
+        let d = load_pdf_mem(data)?
+        let det = detect_from_document(mut d, DetectionConfig.default())
+        assert det.pdf_type is .Scanned
+        assert det.confidence == 0.95
+        assert det.ocr_reasons_by_page.len() == 1
+        assert det.ocr_reasons_by_page[0].reasons[0] == "scanned"
+    }
+}

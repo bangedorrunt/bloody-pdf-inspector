@@ -9,6 +9,7 @@ pub enum Operand {
     Str(Vec<u8>),
     Name(str),
     Array(Vec<Operand>),
+    Dict(Vec<(str, Operand)>),
     Bool(bool),
     Null,
 }
@@ -200,6 +201,25 @@ priv fn skip_inline_image(data: [u8], start: u64) -> u64 {
     data.len()
 }
 
+priv fn parse_dict_operand(data: [u8], start: u64) -> (Vec<(str, Operand)>, u64) {
+    let entries: Vec<(str, Operand)> = []
+    let i = start + 2
+    while i < data.len() {
+        let p = skip_ws_comments(data, i)
+        if p >= data.len() { i = p; break }
+        if data[p] == '>' && p + 1 < data.len() && data[p + 1] == '>' { i = p + 2; break }
+        if data[p] != '/' { i = p + 1; continue }
+        let (key, ni) = parse_name(data, p)
+        let q = skip_ws_comments(data, ni)
+        if q >= data.len() { i = q; break }
+        if data[q] == '>' && q + 1 < data.len() && data[q + 1] == '>' { i = q + 2; break }
+        let .Some((val, ni2)) = parse_operand(data, q) else { i = q + 1; continue }
+        entries.push((key, val))
+        i = ni2
+    }
+    (entries, i)
+}
+
 priv fn parse_operand(data: [u8], pos: u64) -> Option<(Operand, u64)> {
     let p = skip_ws_comments(data, pos)
     if p >= data.len() { return .None }
@@ -210,10 +230,18 @@ priv fn parse_operand(data: [u8], pos: u64) -> Option<(Operand, u64)> {
     }
     if b == '<' {
         if p + 1 < data.len() && data[p + 1] == '<' {
-            return .None
+            let (entries, ni) = parse_dict_operand(data, p)
+            return .Some((.Dict(entries), ni))
         }
         let (bytes, ni) = parse_hex_string(data, p)
         return .Some((.Str(bytes), ni))
+    }
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+        let (kw, ni) = parse_keyword(data, p)
+        if kw == "true" { return .Some((.Bool(true), ni)) }
+        if kw == "false" { return .Some((.Bool(false), ni)) }
+        if kw == "null" { return .Some((.Null, ni)) }
+        return .None
     }
     if b == '/' {
         let (name, ni) = parse_name(data, p)
@@ -248,10 +276,6 @@ pub fn tokenize(data: [u8]) -> Vec<Op> {
         let p = skip_ws_comments(data, i)
         if p >= data.len() { break }
         let b = data[p]
-        if b == '<' && p + 1 < data.len() && data[p + 1] == '<' {
-            i = skip_dict(data, p)
-            continue
-        }
         if b == ']' || b == '>' || b == ')' || b == '}' {
             i = p + 1
             continue
@@ -267,6 +291,7 @@ pub fn tokenize(data: [u8]) -> Vec<Op> {
         if kw.len() == 0 { i = p + 1; continue }
         if kw == "BI" {
             i = skip_inline_image(data, i)
+            ops.push(Op { operator: "BI", operands: [] })
             continue
         }
         if kw == "true" { operands.push(.Bool(true)); continue }
@@ -444,6 +469,29 @@ pub struct SavedState {
     pub current_font_size: f32
 }
 
+pub struct ActualTextState {
+    pub text: str
+    pub start_tm: [f32; 6]
+    pub start_rise: f32
+    pub start_scale: f32
+    pub glyph_tm: Option<[f32; 6]>
+    pub glyph_rise: f32
+    pub glyph_font: str
+    pub glyph_font_size: f32
+    pub glyph_scale: f32
+    pub glyph_count: u32
+    pub estimate_ts: f32
+    pub mcid: Option<i64>
+}
+
+pub fn ActualTextState.default() -> ActualTextState {
+    ActualTextState {
+        text: "", start_tm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], start_rise: 0.0, start_scale: 1.0,
+        glyph_tm: .None, glyph_rise: 0.0, glyph_font: "", glyph_font_size: 12.0, glyph_scale: 1.0,
+        glyph_count: 0, estimate_ts: 0.0, mcid: .None,
+    }
+}
+
 pub struct InterpState {
     pub ctm: [f32; 6]
     pub text_rendering_mode: i32
@@ -461,12 +509,7 @@ pub struct InterpState {
     pub in_text_block: bool
     pub stack: Vec<SavedState>
     pub mcid_stack: Vec<Option<i64>>
-    pub actual_stack: Vec<Option<str>>
-    pub actual_tm: Option<[f32; 6]>
-    pub actual_font: str
-    pub actual_font_size: f32
-    pub actual_rise: f32
-    pub actual_scale: f32
+    pub actual_stack: Vec<Option<ActualTextState>>
     pub path_start: Option<(f32, f32)>
     pub path_current: Option<(f32, f32)>
     pub pending_lines: Vec<(f32, f32, f32, f32)>
@@ -493,11 +536,6 @@ pub fn InterpState.default() -> InterpState {
         stack: [],
         mcid_stack: [],
         actual_stack: [],
-        actual_tm: .None,
-        actual_font: "",
-        actual_font_size: 12.0,
-        actual_rise: 0.0,
-        actual_scale: 1.0,
         path_start: .None,
         path_current: .None,
         pending_lines: [],
@@ -536,11 +574,11 @@ priv fn current_mcid(s: InterpState) -> Option<i64> {
     .None
 }
 
-priv fn current_actual(s: InterpState) -> Option<str> {
+priv fn active_actual_index(s: InterpState) -> Option<u64> {
     let i = s.actual_stack.len()
     while i > 0 {
         i -= 1
-        if s.actual_stack[i] is .Some(v) { return .Some(v.clone()) }
+        if s.actual_stack[i] is .Some(_) { return .Some(i) }
     }
     .None
 }
@@ -574,35 +612,13 @@ pub fn extract_page(
     let rects: Vec<PdfRect> = []
     let lines: Vec<PdfLine> = []
     let cmap_stats: Vec<(str, CidDecodeStats)> = []
-    let xobjects: Vec<(str, pdf.ObjId)> = []
-    if page.inh_resources is .Some(res_id) {
-        if dict_get_dict(mut d, res_id, "XObject") is .Some(xd) {
-            let rid = pdf.resolve_obj(d.data, mut d.doc, xd) ?? xd
-            match pdf.arena_get(d.doc.arena, rid) {
-                .Dict { start, len } => {
-                    let ents: Vec<(str, pdf.ObjId)> = []
-                    {
-                        let view = d.doc.arena.entries.view_of()
-                        let s = start.to_u64()
-                        let n = len.to_u64()
-                        if s <= view.len() && n <= view.len() - s {
-                            for i in 0..n {
-                                let e = view[s + i]
-                                let key = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), e.key)
-                                ents.push((key, e.val))
-                            }
-                        }
-                    }
-                    for i in 0..ents.len() { xobjects.push(ents[i].clone()) }
-                },
-                _ => {},
-            }
-        }
-    }
+    let xobjects: Vec<(str, pdf.ObjId)> = if page.inh_resources is .Some(res_id) {
+        xobjects_from_resources(mut d, res_id)
+    } else { [] }
     let votes = RtlVotes { candidates: [], logical_ops: 0u32, visual_ops: 0u32 }
     let fill_rects: Vec<PdfRect> = []
     let clip_rects: Vec<PdfRect> = []
-    interpret_ops(mut d, ops, fonts, xobjects, page_num, include_invisible, 0, mut st, mut items, mut rects, mut lines, mut cmap_stats, mut votes, mut fill_rects, mut clip_rects)
+    interpret_ops(mut d, ops, fonts, xobjects, page.inh_resources, page_num, include_invisible, 0, mut st, mut items, mut rects, mut lines, mut cmap_stats, mut votes, mut fill_rects, mut clip_rects)
     if rects.len() == 0 {
         dedup_rects(mut clip_rects)
         let prefer_fills = fill_rects.len() > 0 && fill_rects.len() >= clip_rects.len() * 3
@@ -695,6 +711,7 @@ priv fn interpret_ops(
     ops: Vec<Op>,
     fonts: Vec<FontInfo>,
     xobjects: Vec<(str, pdf.ObjId)>,
+    resources: Option<pdf.ObjId>,
     page_num: u32,
     include_invisible: bool,
     depth: u64,
@@ -933,21 +950,15 @@ priv fn interpret_ops(
                                             } else {
                                                 fonts.clone()
                                             }
-                                            let saved = InterpState {
-                                                ctm: st.ctm, text_rendering_mode: st.text_rendering_mode,
-                                                line_width: st.line_width, fill_is_white: st.fill_is_white,
-                                                char_spacing: st.char_spacing, word_spacing: st.word_spacing,
-                                                horizontal_scale: st.horizontal_scale, text_rise: st.text_rise,
-                                                text_leading: st.text_leading, current_font: st.current_font.clone(),
-                                                current_font_size: st.current_font_size,
-                                                text_matrix: st.text_matrix, line_matrix: st.line_matrix,
-                                                in_text_block: st.in_text_block, stack: [],
-                                                mcid_stack: st.mcid_stack.clone(), actual_stack: st.actual_stack.clone(),
-                                                actual_tm: st.actual_tm, actual_font: st.actual_font.clone(),
-                                                actual_font_size: st.actual_font_size, actual_rise: st.actual_rise,
-                                                actual_scale: st.actual_scale, path_start: .None, path_current: .None,
-                                                pending_lines: [], pending_subpaths: [], pending_rects: [],
-                                            }
+                                            let saved_ctm = st.ctm
+                                            let saved_mode = st.text_rendering_mode
+                                            let saved_white = st.fill_is_white
+                                            let saved_font = st.current_font.clone()
+                                            let saved_font_size = st.current_font_size
+                                            let saved_tm = st.text_matrix
+                                            let saved_lm = st.line_matrix
+                                            let saved_in_text = st.in_text_block
+                                            let form_res = dict_get_dict(mut d, xid, "Resources")
                                             if dict_get_array(mut d, xid, "Matrix") is .Some(mx) && mx.len() >= 6 {
                                                 let m: [f32; 6] = [
                                                     obj_f32(mut d, mx[0]) ?? 1.0, obj_f32(mut d, mx[1]) ?? 0.0,
@@ -956,15 +967,17 @@ priv fn interpret_ops(
                                                 ]
                                                 st.ctm = multiply_matrices(m, st.ctm)
                                             }
-                                            interpret_ops(mut d, form_ops, form_fonts, xobjects.clone(), page_num, include_invisible, depth + 1, mut st, mut items, mut rects, mut lines, mut cmap_stats, mut votes, mut fill_rects, mut clip_rects)
-                                            st.ctm = saved.ctm
-                                            st.text_rendering_mode = saved.text_rendering_mode
-                                            st.fill_is_white = saved.fill_is_white
-                                            st.current_font = saved.current_font
-                                            st.current_font_size = saved.current_font_size
-                                            st.text_matrix = saved.text_matrix
-                                            st.line_matrix = saved.line_matrix
-                                            st.in_text_block = saved.in_text_block
+                                            let form_resources: Option<pdf.ObjId> = if form_res is .Some(fr) { .Some(fr) } else { resources }
+                                            let form_xobjects: Vec<(str, pdf.ObjId)> = if form_res is .Some(fr) { xobjects_from_resources(mut d, fr) } else { xobjects.clone() }
+                                            interpret_ops(mut d, form_ops, form_fonts, form_xobjects, form_resources, page_num, include_invisible, depth + 1, mut st, mut items, mut rects, mut lines, mut cmap_stats, mut votes, mut fill_rects, mut clip_rects)
+                                            st.ctm = saved_ctm
+                                            st.text_rendering_mode = saved_mode
+                                            st.fill_is_white = saved_white
+                                            st.current_font = saved_font
+                                            st.current_font_size = saved_font_size
+                                            st.text_matrix = saved_tm
+                                            st.line_matrix = saved_lm
+                                            st.in_text_block = saved_in_text
                                         }
                                     } else if subtype == "Image" {
                                         // Image placeholder bbox from CTM unit square.
@@ -1114,17 +1127,41 @@ priv fn interpret_ops(
             },
             "BDC" => {
                 let mcid: Option<i64> = .None
-                let actual: Option<str> = .None
+                let actual: Option<ActualTextState> = .None
                 if operands.len() >= 2 {
-                    if operand_name(operands[0]) is .Some(tag) {
-                        if tag == "Span" {
-                            if operand_name(operands[1]) is .Some(pname) {
-                                if pname == "ActualText" { actual = .Some("") }
+                    let props: Option<Vec<(str, Operand)>> = match operands[1] {
+                        .Dict(entries) => .Some(entries.clone()),
+                        .Name(pname) => lookup_named_properties(mut d, resources, pname),
+                        _ => .None,
+                    }
+                    if props is .Some(entries) {
+                        let at_text: Option<str> = .None
+                        for pi in 0..entries.len() {
+                            let (key, val) = entries[pi]
+                            if key == "ActualText" {
+                                if operand_bytes(val) is .Some(raw) {
+                                    let decoded = decode_text_string(raw)
+                                    let fffd = std.text.from_scalar(0xFFFDu32)
+                                    if !decoded.contains(fffd) { at_text = .Some(decoded) }
+                                }
+                            } else if key == "MCID" {
+                                match val {
+                                    .Num(n) => mcid = .Some(n.to_i64()),
+                                    _ => {},
+                                }
+                            }
+                        }
+                        if at_text is .Some(t) {
+                            if active_actual_index(st) is .None {
+                                actual = .Some(ActualTextState {
+                                    text: t, start_tm: st.text_matrix, start_rise: st.text_rise,
+                                    start_scale: st.horizontal_scale, glyph_tm: .None, glyph_rise: 0.0,
+                                    glyph_font: "", glyph_font_size: 12.0, glyph_scale: 1.0,
+                                    glyph_count: 0, estimate_ts: 0.0, mcid: mcid,
+                                })
                             }
                         }
                     }
-                    // Properties dict was skipped by the tokenizer; MCID is not
-                    // read in Phase 0 (structure tree is a later phase).
                 }
                 st.mcid_stack.push(mcid)
                 st.actual_stack.push(actual)
@@ -1135,7 +1172,12 @@ priv fn interpret_ops(
             },
             "EMC" => {
                 if st.mcid_stack.len() > 0 { let _ = st.mcid_stack.pop() ?? .None }
-                if st.actual_stack.len() > 0 { let _ = st.actual_stack.pop() ?? .None }
+                if st.actual_stack.len() > 0 {
+                    let popped = st.actual_stack.pop() ?? .None
+                    if popped is .Some(at) {
+                        emit_actual_text(mut st, fonts, at, page_num, mut items, mut votes)
+                    }
+                }
             },
             _ => {},
         }
@@ -1144,6 +1186,28 @@ priv fn interpret_ops(
 
 priv fn transform_point(x: f32, y: f32, ctm: [f32; 6]) -> (f32, f32) {
     (x * ctm[0] + y * ctm[2] + ctm[4], x * ctm[1] + y * ctm[3] + ctm[5])
+}
+
+pub fn xobjects_from_resources(mut d: PdfDoc, res_id: pdf.ObjId) -> Vec<(str, pdf.ObjId)> {
+    let out: Vec<(str, pdf.ObjId)> = []
+    let .Some(xd) = dict_get_dict(mut d, res_id, "XObject") else { return out }
+    let rid = pdf.resolve_obj(d.data, mut d.doc, xd) ?? xd
+    match pdf.arena_get(d.doc.arena, rid) {
+        .Dict { start, len } => {
+            let view = d.doc.arena.entries.view_of()
+            let s = start.to_u64()
+            let n = len.to_u64()
+            if s <= view.len() && n <= view.len() - s {
+                for i in 0..n {
+                    let e = view[s + i]
+                    let key = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), e.key)
+                    out.push((key, e.val))
+                }
+            }
+        },
+        _ => {},
+    }
+    out
 }
 
 priv fn build_fonts_from_resources(mut d: PdfDoc, res_id: pdf.ObjId) -> Vec<FontInfo> {
@@ -1178,6 +1242,84 @@ priv fn build_fonts_from_resources(mut d: PdfDoc, res_id: pdf.ObjId) -> Vec<Font
     out
 }
 
+priv fn lookup_named_properties(mut d: PdfDoc, resources: Option<pdf.ObjId>, name: str) -> Option<Vec<(str, Operand)>> {
+    let .Some(res_id) = resources else { return .None }
+    let .Some(props_id) = dict_get_dict(mut d, res_id, "Properties") else { return .None }
+    let .Some(pid) = dict_get(mut d, props_id, name) else { return .None }
+    let rid = pdf.resolve_obj(d.data, mut d.doc, pid) ?? pid
+    let .Dict { start, len } = pdf.arena_get(d.doc.arena, rid) else { return .None }
+    let entries: Vec<(str, Operand)> = []
+    let ents = d.doc.arena.entries.view_of()
+    let s = start.to_u64()
+    let n = len.to_u64()
+    if s > ents.len() || n > ents.len() - s { return .None }
+    for i in 0..n {
+        let e = ents[s + i]
+        let key = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), e.key)
+        let val = pdf.arena_get(d.doc.arena, e.val)
+        match val {
+            .Str(sp) => {
+                let out = std.bytes.Bytes.with_capacity(sp.len)
+                pdf.push_span(mut out, d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+                entries.push((key, .Str(out.into_vec())))
+            },
+            .Int(v) => entries.push((key, .Num(v.to_f64()))),
+            .Name(sp) => {
+                let nm = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+                entries.push((key, .Name(nm)))
+            },
+            _ => {},
+        }
+    }
+    .Some(entries)
+}
+
+priv fn emit_actual_text(
+    mut st: InterpState,
+    fonts: Vec<FontInfo>,
+    at: ActualTextState,
+    page_num: u32,
+    mut items: Vec<TextItem>,
+    mut votes: RtlVotes,
+) {
+    if at.text.trim().len() == 0 { return }
+    let start_tm = if at.glyph_tm is .Some(t) { t } else { at.start_tm }
+    let rise = if at.glyph_tm is .Some(_) { at.glyph_rise } else { at.start_rise }
+    let paint_font_name = if at.glyph_font.len() > 0 { at.glyph_font.clone() } else { st.current_font.clone() }
+    let paint_size = if at.glyph_font.len() > 0 { at.glyph_font_size } else { st.current_font_size }
+    let paint_scale = if at.glyph_font.len() > 0 { at.glyph_scale } else { at.start_scale }
+    let font = find_font(fonts, paint_font_name) ?? FontInfo.default()
+    let combined = multiply_matrices(rise_adjusted(start_tm, rise), st.ctm)
+    let rendered_size = effective_font_size(paint_size, combined) * font.type3_scale
+    let advance_ts: Option<f32> = if at.glyph_count > 0 {
+        let dx = st.text_matrix[4] - start_tm[4]
+        let dy = st.text_matrix[5] - start_tm[5]
+        let axis_len_sq = start_tm[0] * start_tm[0] + start_tm[1] * start_tm[1]
+        if axis_len_sq > std.f32.EPSILON {
+            .Some((dx * start_tm[0] + dy * start_tm[1]) / axis_len_sq)
+        } else { .None }
+    } else { .None }
+    let reflection = if paint_scale < 0.0 { -1.0 } else { 1.0 }
+    let adv = if advance_ts is .Some(a) { a * reflection } else { at.estimate_ts * reflection }
+    let geom = run_geometry(combined, if advance_ts is .Some(_) { .Some(adv) } else { .None }, at.estimate_ts * reflection, rendered_size, font.type3_y_flip)
+    note_rtl_vote(mut votes, items.len(), at.text, combined, st.text_rendering_mode, st.fill_is_white)
+    let display = font.display_name()
+    let mcid: Option<i64> = if at.mcid is .Some(m) { .Some(m) } else { current_mcid(st) }
+    items.push(TextItem {
+        text: expand_ligatures(at.text),
+        x: geom.x, y: geom.y, width: geom.width, height: geom.height,
+        rotation: geom.rotation, advance_known: geom.advance_known,
+        font: display, font_tag: paint_font_name,
+        legacy_symbol_rewrite: false, font_size: rendered_size, page: page_num,
+        is_bold: font.is_bold, is_italic: font.is_italic, font_weight: font.font_weight,
+        bold_source: if font.is_bold { .Some(.FontName) } else { .None },
+        fixed_pitch: font.fixed_pitch, fill_color: .None, stroke_color: .None,
+        render_mode: .Some(st.text_rendering_mode.to_u8()),
+        is_underline: false, is_strikeout: false, layout_strikeout: false,
+        item_type: .Text, mcid: mcid, baseline_shift: 0.0,
+    })
+}
+
 priv fn show_string(
     mut st: InterpState,
     fonts: Vec<FontInfo>,
@@ -1195,9 +1337,27 @@ priv fn show_string(
     let combined = multiply_matrices(rise_adjusted(st.text_matrix, st.text_rise), st.ctm)
     let rendered_size = effective_font_size(st.current_font_size, combined) * font.type3_scale
     let geom = run_geometry(combined, .Some(width_ts * st.horizontal_scale), width_ts * st.horizontal_scale, rendered_size, font.type3_y_flip)
+    let start_tm = st.text_matrix
     let cursor = width_ts * st.horizontal_scale
     st.text_matrix[4] += cursor * st.text_matrix[0]
     st.text_matrix[5] += cursor * st.text_matrix[1]
+    if active_actual_index(st) is .Some(idx) {
+        let old = std.mem.replace(mut st.actual_stack[idx], .None)
+        if old is .Some(at0) {
+            let at = at0
+            if at.glyph_tm is .None && raw.len() > 0 {
+                at.glyph_tm = .Some(start_tm)
+                at.glyph_rise = st.text_rise
+                at.glyph_font = st.current_font.clone()
+                at.glyph_font_size = st.current_font_size
+                at.glyph_scale = st.horizontal_scale
+            }
+            at.glyph_count += raw.len().to_u32()
+            at.estimate_ts += width_ts * st.horizontal_scale
+            st.actual_stack[idx] = .Some(at)
+        }
+        return
+    }
     if st.text_rendering_mode == 3 && !include_invisible { return }
     if text.trim().len() == 0 { return }
     note_rtl_vote(mut votes, items.len(), text, combined, st.text_rendering_mode, st.fill_is_white)
@@ -1254,6 +1414,48 @@ priv fn show_array(
     mut votes: RtlVotes,
 ) {
     let font = find_font(fonts, st.current_font) ?? FontInfo.default()
+    if active_actual_index(st) is .Some(idx) {
+        let old = std.mem.replace(mut st.actual_stack[idx], .None)
+        if old is .Some(at0) {
+            let at = at0
+            let start_tm = st.text_matrix
+            let first_tm: Option<[f32; 6]> = .None
+            let est: f32 = 0.0
+            let glyphs: u32 = 0
+            for i in 0..arr.len() {
+                match arr[i] {
+                    .Num(n) => {
+                        let disp = -n.to_f32() / 1000.0 * st.current_font_size
+                        let cursor = disp * st.horizontal_scale
+                        st.text_matrix[4] += cursor * st.text_matrix[0]
+                        st.text_matrix[5] += cursor * st.text_matrix[1]
+                        est += cursor
+                    },
+                    .Str(raw) => {
+                        if first_tm is .None && raw.len() > 0 { first_tm = .Some(st.text_matrix) }
+                        let w = string_width_ts(font, raw, st.current_font_size, st.char_spacing, st.word_spacing)
+                        let cursor = w * st.horizontal_scale
+                        st.text_matrix[4] += cursor * st.text_matrix[0]
+                        st.text_matrix[5] += cursor * st.text_matrix[1]
+                        est += cursor
+                        glyphs += raw.len().to_u32()
+                    },
+                    _ => {},
+                }
+            }
+            if at.glyph_tm is .None && glyphs > 0 {
+                at.glyph_tm = if first_tm is .Some(t) { .Some(t) } else { .Some(start_tm) }
+                at.glyph_rise = st.text_rise
+                at.glyph_font = st.current_font.clone()
+                at.glyph_font_size = st.current_font_size
+                at.glyph_scale = st.horizontal_scale
+            }
+            at.glyph_count += glyphs
+            at.estimate_ts += est
+            st.actual_stack[idx] = .Some(at)
+        }
+        return
+    }
     let space_threshold = std.f32.max(font.space_width.to_f32() * font.units_scale * 1000.0 * 0.4, 80.0)
     let tracking = tj_tracking_simple(arr.clone(), font, space_threshold)
     let word_gap = if tracking is .Some(t) { space_threshold + t } else { space_threshold }

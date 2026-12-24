@@ -874,17 +874,22 @@ priv fn decode_run_length(raw: [u8], limit: u64) -> Vec<u8> {
 
 priv fn decode_lzw(raw: [u8], early_change: bool, limit: u64) -> Vec<u8> {
     let out: Vec<u8> = []
-    // Dictionary as prefix/suffix arrays.
+    // Dictionary as prefix/suffix arrays; entries 0..255 are single bytes,
+    // 256 (clear) and 257 (EOD) are reserved, and new entries start at 258.
     let prefix: Vec<u16> = Vec.with_capacity(4096)
     let suffix: Vec<u8> = Vec.with_capacity(4096)
     let first: Vec<u8> = Vec.with_capacity(4096)
-    let lengths: Vec<u16> = Vec.with_capacity(4096)
     for i in 0..256u16 {
         prefix.push(0xFFFFu16)
         suffix.push(i.to_u8())
         first.push(i.to_u8())
-        lengths.push(1u16)
     }
+    prefix.push(0xFFFFu16)
+    suffix.push(0u8)
+    first.push(0u8)
+    prefix.push(0xFFFFu16)
+    suffix.push(0u8)
+    first.push(0u8)
     let next_code: u16 = 258
     let code_size: u8 = 9
     let bit_pos: u64 = 0
@@ -901,38 +906,44 @@ priv fn decode_lzw(raw: [u8], early_change: bool, limit: u64) -> Vec<u8> {
         }
         let c = code.to_u16()
         if c == 256u16 {
+            prefix.truncate(258)
+            suffix.truncate(258)
+            first.truncate(258)
             next_code = 258
             code_size = 9
             prev_code = .None
             continue
         }
         if c == 257u16 { break }
-        stack.clear()
         if prev_code is .None {
-            if c.to_u64() >= 256u64 { break }
+            if c >= 256u16 { break }
             if out.len() < limit { out.push(c.to_u8()) }
             prev_code = .Some(c)
             continue
         }
         let prev = prev_code ?? 0
-        let cur_code = c
-        if cur_code.to_u64() >= next_code.to_u64() {
-            // KwKwK case
+        if c.to_u64() > next_code.to_u64() { break }
+        stack.clear()
+        let new_first: u8 = 0u8
+        if c == next_code {
+            // KwKwK: the new code's string is S(prev) + first(prev).
+            new_first = first[prev.to_u64()]
+            stack.push(new_first)
             let p = prev
             while prefix[p.to_u64()] != 0xFFFFu16 {
                 stack.push(suffix[p.to_u64()])
                 p = prefix[p.to_u64()]
             }
-            stack.push(first[prev.to_u64()])
-            cur_code = prev
-        }
-        let p = cur_code
-        while prefix[p.to_u64()] != 0xFFFFu16 {
             stack.push(suffix[p.to_u64()])
-            p = prefix[p.to_u64()]
+        } else {
+            let p = c
+            while prefix[p.to_u64()] != 0xFFFFu16 {
+                stack.push(suffix[p.to_u64()])
+                p = prefix[p.to_u64()]
+            }
+            stack.push(suffix[p.to_u64()])
+            new_first = suffix[p.to_u64()]
         }
-        stack.push(first[cur_code.to_u64()])
-        let first_char = first[cur_code.to_u64()]
         let k = stack.len()
         while k > 0 {
             k -= 1
@@ -940,9 +951,8 @@ priv fn decode_lzw(raw: [u8], early_change: bool, limit: u64) -> Vec<u8> {
         }
         if next_code.to_u64() < 4096u64 {
             prefix.push(prev)
-            suffix.push(first_char)
+            suffix.push(new_first)
             first.push(first[prev.to_u64()])
-            lengths.push(lengths[prev.to_u64()] + 1u16)
             next_code += 1
             let threshold: u16 = if early_change { next_code + 1 } else { next_code }
             if threshold == 512u16 { code_size = 10 }
