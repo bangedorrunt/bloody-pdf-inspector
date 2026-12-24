@@ -108,9 +108,14 @@ test "form_bbox_repair: zero_area_boxes_are_widened_and_others_left_alone" {
     let loaded = load_pdf_mem(bytes)
     assert loaded is .Ok(_)
     let .Ok(doc) = loaded else { return }
-    let degenerate = degenerate_form_bboxes(mut doc)
-    assert degenerate.len() == 3
-    assert degenerate[0] == 6 && degenerate[1] == 7 && degenerate[2] == 8
+    // Loading widens zero-area form boxes, as the reference loader does.
+    assert degenerate_form_bboxes(mut doc).len() == 0
+    let wide0 = fbt_wide_vec()
+    for num in [6u32, 7u32, 8u32] {
+        let edges = fbt_bbox_vec(mut doc, num)
+        assert edges.len() == 4
+        for k in 0..4u64 { assert edges[k] == wide0[k] }
+    }
 
     let widened = widen_degenerate_form_bboxes_bytes(bytes)
     assert widened is .Some(_)
@@ -152,9 +157,13 @@ test "form_bbox_repair: an_indirect_zero_area_box_is_replaced_in_the_form" {
     let loaded = load_pdf_mem(bytes)
     assert loaded is .Ok(_)
     let .Ok(doc) = loaded else { return }
-    let degenerate = degenerate_form_bboxes(mut doc)
-    assert degenerate.len() == 3
-    assert degenerate[0] == 6 && degenerate[1] == 8 && degenerate[2] == 10
+    assert degenerate_form_bboxes(mut doc).len() == 0
+    let wide0 = fbt_wide_vec()
+    for num in [6u32, 8u32, 10u32] {
+        let edges = fbt_bbox_vec(mut doc, num)
+        assert edges.len() == 4
+        for k in 0..4u64 { assert edges[k] == wide0[k] }
+    }
 
     let widened = widen_degenerate_form_bboxes_bytes(bytes)
     assert widened is .Some(_)
@@ -208,7 +217,7 @@ test "form_bbox_repair: page_through_degenerate_form_is_widened_and_renders" {
     let loaded = load_pdf_mem(bytes)
     assert loaded is .Ok(_)
     let .Ok(doc) = loaded else { return }
-    assert degenerate_form_bboxes(mut doc).len() == 1
+    assert degenerate_form_bboxes(mut doc).len() == 0
     let widened = widen_degenerate_form_bboxes_bytes(bytes)
     assert widened is .Some(_)
     let .Some((out, count)) = widened else { return }
@@ -299,10 +308,15 @@ test "property: synthetic degenerate forms are widened exactly" {
         let ok: bool = loaded is .Ok(_)
         if loaded is .Ok(doc) {
             let found = degenerate_form_bboxes(mut doc)
+            if found.len() != 0 { ok = false }
             if expected_degenerate {
-                if found.len() != 1 || found[0] != 6u32 { ok = false }
-            } else {
-                if found.len() != 0 { ok = false }
+                let edges = form_bbox_edges(mut doc, 6)
+                if edges is .Some(e) {
+                    let ext = UNCLIPPED_FORM_BBOX_EXTENT.to_f64()
+                    if e[0] != -ext || e[1] != -ext || e[2] != ext || e[3] != ext { ok = false }
+                } else {
+                    ok = false
+                }
             }
         }
         let widened = widen_degenerate_form_bboxes_bytes(bytes)

@@ -777,10 +777,10 @@ test "property: saturate_overlong_bbox_numerals preserves length and only change
             if reloaded is .Ok(d2) {
                 let edges = form_bbox_edges(mut d2, 6)
                 if edges is .Some(e) {
+                    // The saturated box has zero height, so the loader widens
+                    // it to the unclipped box, as the reference loader does.
                     let ext = UNCLIPPED_FORM_BBOX_EXTENT.to_f64()
-                    let expected0 = if neg { -ext } else { ext }
-                    if e[0] != expected0 { ok = false }
-                    if e[1] != 0.0 || e[2] != 0.0 || e[3] != 0.0 { ok = false }
+                    if e[0] != -ext || e[1] != -ext || e[2] != ext || e[3] != ext { ok = false }
                 } else {
                     ok = false
                 }
