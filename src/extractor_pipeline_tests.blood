@@ -1,0 +1,1442 @@
+namespace pdf_inspector
+
+// Tests for src/extractor_pipeline.blood and the document-level extractor
+// pipeline, ported from reference/pdf-inspector/src/extractor/mod.rs,
+// display_frame.rs, page_box.rs and geometry.rs.
+
+priv fn ep_pad10(n: u64) -> str {
+    let s = ""
+    std.text.push_u64_pad_start(mut s, n, 10, std.text.Char(48))
+    s
+}
+
+priv fn ep_assemble(objects: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let offsets: Vec<u64> = []
+    for i in 0..objects.len() {
+        offsets.push(out.len())
+        out.push_u64(i + 1u64)
+        out.push_str(" 0 obj\n")
+        out.push_str(objects[i])
+        out.push_str("\nendobj\n")
+    }
+    let xref = out.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(objects.len() + 1u64)
+    out.push_str("\n0000000000 65535 f \n")
+    for i in 0..offsets.len() {
+        out.push_str(ep_pad10(offsets[i]))
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(objects.len() + 1u64)
+    out.push_str(" /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
+}
+
+priv fn ep_simple_pdf(content: str) -> Vec<u8> {
+    let objs: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /Length ${content.len()} >>\nstream\n$content\nendstream",
+    ]
+    ep_assemble(objs)
+}
+
+priv fn ep_two_page_pdf(content1: str, content2: str) -> Vec<u8> {
+    let objs: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 7 0 R >>",
+        "<< /Length ${content1.len()} >>\nstream\n$content1\nendstream",
+        "<< /Length ${content2.len()} >>\nstream\n$content2\nendstream",
+    ]
+    ep_assemble(objs)
+}
+
+priv fn ep_rotated_link_pdf() -> Vec<u8> {
+    let content = "BT /F1 12 Tf 0 1 -1 0 200 100 Tm (HELLO) Tj ET\nBT /F1 12 Tf 0 1 -1 0 240 100 Tm (WORLD) Tj ET"
+    let widths = ""
+    for i in 0..256u64 {
+        if i > 0u64 { widths.push(" ") }
+        widths.push("600")
+    }
+    let objs: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Annots [5 0 R 6 0 R] /Resources << /Font << /F1 7 0 R >> >> /MediaBox [0 0 612 792] >>",
+        "<< /Length ${content.len()} >>\nstream\n$content\nendstream",
+        "<< /Type /Annot /Subtype /Link /Rect [188 100 200 140] /A << /S /URI /URI (https://example.com/) >> >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (field) /V (value) /Rect [228 100 240 150] >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 0 /LastChar 255 /Widths [$widths] >>",
+    ]
+    ep_assemble(objs)
+}
+
+priv fn ep_weighted_fonts_pdf() -> Vec<u8> {
+    let content = "BT /F1 10 Tf 100 700 Td (Label:) Tj ET\nBT /F2 10 Tf 128.44 700 Td (body) Tj ET\nBT /F2 10 Tf 152.52 700 Td (text) Tj ET"
+    let objs: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 6 0 R >> >> /Contents 8 0 R >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FontDescriptor 5 0 R >>",
+        "<< /Type /FontDescriptor /FontName /Helvetica /Flags 32 /FontWeight 700 >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FontDescriptor 7 0 R >>",
+        "<< /Type /FontDescriptor /FontName /Helvetica /Flags 32 /FontWeight 400 >>",
+        "<< /Length ${content.len()} >>\nstream\n$content\nendstream",
+    ]
+    ep_assemble(objs)
+}
+
+priv fn ep_gid_font_pdf(with_tounicode: bool) -> Vec<u8> {
+    let content = "BT /F1 12 Tf 72 700 Td (A) Tj ET"
+    let cmap = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n1 beginbfchar\n<41> <0041>\nendbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend"
+    let font = if with_tounicode {
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Differences [65 /gid12] >> /ToUnicode 6 0 R >>"
+    } else {
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Differences [65 /gid12] >> >>"
+    }
+    let objs: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        font,
+        "<< /Length ${content.len()} >>\nstream\n$content\nendstream",
+        "<< /Length ${cmap.len()} >>\nstream\n$cmap\nendstream",
+    ]
+    ep_assemble(objs)
+}
+
+
+priv fn ep_gid_partial_pdf(cmap_dest: str) -> Vec<u8> {
+    let content = "BT /F1 12 Tf 72 700 Td (AB) Tj ET"
+    let cmap = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n1 beginbfchar\n<41> <$cmap_dest>\nendbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend"
+    let objs: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Differences [65 /gid12 66 /gid13] >> /ToUnicode 6 0 R >>",
+        "<< /Length ${content.len()} >>\nstream\n$content\nendstream",
+        "<< /Length ${cmap.len()} >>\nstream\n$cmap\nendstream",
+    ]
+    ep_assemble(objs)
+}
+
+priv fn ep_folio_pdf() -> Vec<u8> {
+    let c1 = "BT /F1 10 Tf 100 50 Td (Chapter) Tj ET\nBT /F1 10 Tf 150 50 Td (2) Tj ET"
+    let c2 = "BT /F1 10 Tf 100 50 Td (Chapter) Tj ET\nBT /F1 10 Tf 150 50 Td (3) Tj ET"
+    ep_two_page_pdf(c1, c2)
+}
+
+priv fn ep_rotate_pdf(rotate: i64) -> Vec<u8> {
+    let content = "BT /F1 12 Tf 100 200 Td (Hello) Tj ET"
+    let objs: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Rotate $rotate /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /Length ${content.len()} >>\nstream\n$content\nendstream",
+    ]
+    ep_assemble(objs)
+}
+
+priv fn ep_offset_box_pdf() -> Vec<u8> {
+    let content = "BT /F1 12 Tf 120 300 Td (Visible glyph) Tj ET"
+    let objs: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [36 36 648 819] /CropBox [36 0 648 783] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /Length ${content.len()} >>\nstream\n$content\nendstream",
+    ]
+    ep_assemble(objs)
+}
+
+priv fn ep_item(text: str, x: f32, y: f32, width: f32, height: f32) -> TextItem {
+    TextItem {
+        text: text.clone(),
+        x,
+        y,
+        width,
+        height,
+        rotation: 0.0,
+        advance_known: true,
+        font: "F1",
+        font_tag: "",
+        legacy_symbol_rewrite: false,
+        font_size: 12.0,
+        page: 1u32,
+        is_bold: false,
+        is_italic: false,
+        font_weight: .None,
+        bold_source: .None,
+        fixed_pitch: .None,
+        fill_color: .None,
+        stroke_color: .None,
+        render_mode: .None,
+        is_underline: false,
+        is_strikeout: false,
+        layout_strikeout: false,
+        item_type: .Text,
+        mcid: .None,
+        baseline_shift: 0.0,
+    }
+}
+
+priv fn ep_line(x1: f32, y1: f32, x2: f32, y2: f32) -> PdfLine {
+    PdfLine { x1, y1, x2, y2, stroke_width: 1.0, page: 1u32 }
+}
+
+test "pipeline: trace text preview truncates on char boundary" {
+    let text = ""
+    for _ in 0..79u64 { text.push("a") }
+    text.push("\u{FFFD}")
+    text.push("tail")
+    let preview = trace_text_preview(text, 80u64)
+    assert count_cps(preview) == 80u64
+    assert preview.ends_with("\u{FFFD}")
+    assert count_cps(preview) == 80u64
+}
+
+test "pipeline: suppress table underlines clears underlines but keeps strikeouts" {
+    let items: Vec<TextItem> = [
+        ep_item("H1", 125.0, 490.0, 20.0, 12.0),
+        ep_item("H2", 225.0, 490.0, 20.0, 12.0),
+        ep_item("A", 125.0, 470.0, 20.0, 12.0),
+        ep_item("B", 225.0, 470.0, 20.0, 12.0),
+    ]
+    for i in 0..items.len() {
+        items[i].is_underline = true
+        items[i].is_strikeout = true
+        items[i].layout_strikeout = true
+    }
+    let lines: Vec<PdfLine> = [
+        ep_line(100.0, 500.0, 300.0, 500.0),
+        ep_line(100.0, 480.0, 300.0, 480.0),
+        ep_line(100.0, 460.0, 300.0, 460.0),
+        ep_line(100.0, 460.0, 100.0, 500.0),
+        ep_line(200.0, 460.0, 200.0, 500.0),
+        ep_line(300.0, 460.0, 300.0, 500.0),
+    ]
+    let rects: Vec<PdfRect> = []
+    suppress_table_underlines(mut items, rects, lines, 1u32)
+    for i in 0..items.len() {
+        assert !items[i].is_underline
+        assert items[i].is_strikeout
+        assert !items[i].layout_strikeout
+    }
+    for i in 0..items.len() { items[i].layout_strikeout = true }
+    let rects: Vec<PdfRect> = []
+    suppress_table_underlines(mut items, rects, lines, 1u32)
+    for i in 0..items.len() {
+        assert items[i].is_strikeout
+        assert !items[i].layout_strikeout
+    }
+}
+
+test "pipeline: translate page shifts every geometry kind" {
+    let box = pdf_inspector.math.PageBox { x0: 50.0, y0: 60.0, x1: 350.0, y1: 460.0 }
+    let items: Vec<TextItem> = [ep_item("a", 120.0, 300.0, 10.0, 12.0)]
+    let rects: Vec<PdfRect> = [PdfRect { x: 100.0, y: 200.0, width: 30.0, height: 5.0, page: 1u32 }]
+    let lines: Vec<PdfLine> = [ep_line(60.0, 70.0, 160.0, 70.0)]
+    translate_page_geometry(mut items, mut rects, mut lines, box, .Upright)
+    assert items[0].x == 70.0 && items[0].y == 240.0
+    assert rects[0].x == 50.0 && rects[0].y == 140.0
+    assert rects[0].width == 30.0 && rects[0].height == 5.0
+    assert lines[0].x1 == 10.0 && lines[0].y1 == 10.0
+    assert lines[0].x2 == 110.0 && lines[0].y2 == 10.0
+}
+
+test "pipeline: rotated translation matches translating before rotation" {
+    let box = pdf_inspector.math.PageBox { x0: 50.0, y0: 60.0, x1: 350.0, y1: 460.0 }
+    let raw_x: f32 = 120.0
+    let raw_y: f32 = 300.0
+    let rel_x = raw_x - box.x0
+    let rel_y = raw_y - box.y0
+
+    let items: Vec<TextItem> = [ep_item("a", raw_y, 0.0 - raw_x, 10.0, 12.0)]
+    translate_items_geometry(mut items, box, .Ccw)
+    assert items[0].x == rel_y && items[0].y == 0.0 - rel_x
+
+    let items: Vec<TextItem> = [ep_item("a", 0.0 - raw_y, raw_x, 10.0, 12.0)]
+    translate_items_geometry(mut items, box, .Cw)
+    assert items[0].x == 0.0 - rel_y && items[0].y == rel_x
+}
+
+test "pipeline: origin box is a no-op" {
+    let items: Vec<TextItem> = [ep_item("a", 72.0, 700.0, 10.0, 12.0)]
+    translate_items_geometry(mut items, letter_page_box(), .Upright)
+    assert items[0].x == 72.0 && items[0].y == 700.0
+}
+
+test "pipeline: sheet boxes land where a renderer draws them" {
+    let sheet = letter_page_box()
+    let (x, y, w, h) = (100.0f32, 200.0f32, 50.0f32, 10.0f32)
+    let r0 = sheet_box_to_display(0u8, sheet, x, y, w, h)
+    assert r0.0 == 100.0 && r0.1 == 200.0 && r0.2 == 50.0 && r0.3 == 10.0
+    let r1 = sheet_box_to_display(1u8, sheet, x, y, w, h)
+    assert r1.0 == 200.0 && r1.1 == 462.0 && r1.2 == 10.0 && r1.3 == 50.0
+    let r2 = sheet_box_to_display(2u8, sheet, x, y, w, h)
+    assert r2.0 == 462.0 && r2.1 == 582.0 && r2.2 == 50.0 && r2.3 == 10.0
+    let r3 = sheet_box_to_display(3u8, sheet, x, y, w, h)
+    assert r3.0 == 582.0 && r3.1 == 100.0 && r3.2 == 10.0 && r3.3 == 50.0
+    // Negative extents are normalized first.
+    let rn = sheet_box_to_display(0u8, sheet, 150.0, 210.0, -50.0, -10.0)
+    assert rn.0 == 100.0 && rn.1 == 200.0 && rn.2 == 50.0 && rn.3 == 10.0
+}
+
+test "pipeline: items to display frame turns and rotates geometry and baseline" {
+    let sheet = letter_page_box()
+    let items: Vec<TextItem> = [ep_item("a", 100.0, 200.0, 50.0, 10.0)]
+    items_to_display_frame(mut items, .Upright, 1u8, sheet)
+    assert items[0].x == 200.0 && items[0].y == 462.0
+    assert items[0].width == 10.0 && items[0].height == 50.0
+    assert items[0].rotation == 270.0
+
+    let items: Vec<TextItem> = [ep_item("a", 100.0, 200.0, 50.0, 10.0)]
+    items[0].rotation = 90.0
+    items_to_display_frame(mut items, .Ccw, 0u8, sheet)
+    assert items[0].x == -210.0 && items[0].y == 100.0
+    assert items[0].width == 10.0 && items[0].height == 50.0
+    assert items[0].rotation == 180.0
+
+    // An upright page with no /Rotate is left untouched.
+    let items: Vec<TextItem> = [ep_item("a", 100.0, 200.0, 50.0, 10.0)]
+    items_to_display_frame(mut items, .Upright, 0u8, sheet)
+    assert items[0].x == 100.0 && items[0].y == 200.0 && items[0].rotation == 0.0
+}
+
+test "pipeline: document items to display frame applies page rotate" {
+    let buf = ep_rotate_pdf(90i64)
+    let d = load_pdf_mem(buf)?
+    let ex = extract_positioned_text_from_doc(mut d, .None)
+    assert ex.items.len() == 1u64
+    assert ex.items[0].text == "Hello"
+    let items = ex.items.clone()
+    document_items_to_display_frame(mut d, mut items, ex.page_rotations)
+    assert std.f32.abs(items[0].x - 200.0) < 0.01
+    assert std.f32.abs(items[0].y - (612.0 - 100.0 - 27.336)) < 0.05
+    assert std.f32.abs(items[0].width - 12.0) < 0.01
+    assert std.f32.abs(items[0].height - 27.336) < 0.05
+    assert std.f32.abs(items[0].rotation - 270.0) < 0.01
+}
+
+test "pipeline: link annotations turn with a rotated page" {
+    let buf = ep_rotated_link_pdf()
+    let d = load_pdf_mem(buf)?
+    let ex = extract_positioned_text_from_doc(mut d, .None)
+    assert ex.page_rotations.lookup(1u32) is .Some(.Ccw)
+    let field_found = false
+    let hello_found = false
+    let link_found = false
+    for i in 0..ex.items.len() {
+        let it = ex.items[i]
+        if it.item_type is .FormField {
+            field_found = true
+            assert std.f32.abs(it.x - 100.0) < 0.01
+            assert std.f32.abs(it.y + 240.0) < 0.01
+            assert std.f32.abs(it.width - 50.0) < 0.01
+            assert std.f32.abs(it.height - 12.0) < 0.01
+        }
+        if it.text == "HELLO" {
+            hello_found = true
+            assert it.rotation == 0.0
+            assert std.f32.abs(it.x - 100.0) < 0.01
+            assert std.f32.abs(it.y + 200.0) < 0.01
+        }
+        if it.item_type is .Link { .. } {
+            link_found = true
+            assert std.f32.abs(it.x - 100.0) < 0.01
+            assert std.f32.abs(it.y + 200.0) < 0.01
+            assert std.f32.abs(it.width - 40.0) < 0.01
+            assert std.f32.abs(it.height - 12.0) < 0.01
+            assert it.rotation == 0.0
+        }
+    }
+    assert field_found && hello_found && link_found
+}
+
+test "pipeline: positioned API reports visible page box frame" {
+    provide { std.sys.SystemFs } {
+        let buf: Vec<u8> = std.sys.Fs.read("fixtures/cropbox_offset_origin.pdf")?
+        let items = extract_text_with_positions_mem_in_frame(buf.clone(), .None, .Sheet)?
+        let found = false
+        for i in 0..items.len() {
+            if items[i].text == "Visible glyph" {
+                found = true
+                assert std.f32.abs(items[i].x - 70.0) < 0.01
+                assert std.f32.abs(items[i].y - 240.0) < 0.01
+            }
+        }
+        assert found
+        let display = extract_text_with_positions_mem_in_frame(buf, .None, .Display)?
+        let found_display = false
+        for i in 0..display.len() {
+            if display[i].text == "Visible glyph" {
+                found_display = true
+                assert std.f32.abs(display[i].x - 70.0) < 0.01
+                assert std.f32.abs(display[i].y - 240.0) < 0.01
+            }
+        }
+        assert found_display
+    }
+}
+
+test "pipeline: positioned API with options reads bold from weight" {
+    let buf = ep_weighted_fonts_pdf()
+    let plain = extract_text_with_positions_mem_with_options(buf.clone(), .None, PositionOptions.new())?
+    assert plain.len() == 1u64
+    assert plain[0].text == "Label: body text"
+    assert !plain[0].is_bold
+
+    let weighted = extract_text_with_positions_mem_with_options(
+        buf.clone(),
+        .None,
+        PositionOptions.new().bold_from_weight(true),
+    )?
+    assert weighted.len() == 2u64
+    assert weighted[0].text == "Label: "
+    assert weighted[0].is_bold
+    assert weighted[0].bold_source is .Some(.WeightClass)
+    assert weighted[1].text == "body text"
+    assert !weighted[1].is_bold
+    assert weighted[1].bold_source is .None
+
+    let high = extract_text_with_positions_mem_with_options(
+        buf.clone(),
+        .None,
+        PositionOptions.new().bold_from_weight(true).bold_weight_threshold(800u16),
+    )?
+    assert high.len() == 1u64
+
+    let mid = extract_text_with_positions_mem_with_options(
+        buf.clone(),
+        .None,
+        PositionOptions.new().bold_from_weight(true).bold_weight_threshold(500u16),
+    )?
+    assert mid.len() == 2u64
+
+    let clamped = extract_text_with_positions_mem_with_options(
+        buf,
+        .None,
+        PositionOptions.new().bold_from_weight(true).bold_weight_threshold(1000u16),
+    )?
+    assert clamped.len() == 1u64
+}
+
+test "pipeline: rotations API reports turned pages and display frame undoes turn" {
+    let buf = ep_rotated_link_pdf()
+    let (sheet_items, rotations) = extract_text_with_positions_and_rotations_mem(buf.clone())?
+    assert rotations.lookup(1u32) is .Some(.Ccw)
+    let hello_found = false
+    for i in 0..sheet_items.len() {
+        if sheet_items[i].text == "HELLO" {
+            hello_found = true
+            assert std.f32.abs(sheet_items[i].x - 100.0) < 0.01
+            assert std.f32.abs(sheet_items[i].y + 200.0) < 0.01
+            assert sheet_items[i].rotation == 0.0
+        }
+    }
+    assert hello_found
+
+    let (display_items, display_rotations) = extract_text_with_positions_and_rotations_mem_in_frame(buf, .None, .Display)?
+    assert display_rotations.lookup(1u32) is .Some(.Ccw)
+    let hello_display = false
+    let link_display = false
+    let field_display = false
+    for i in 0..display_items.len() {
+        let it = display_items[i]
+        if it.text == "HELLO" {
+            hello_display = true
+            assert std.f32.abs(it.x - 188.0) < 0.01
+            assert std.f32.abs(it.y - 100.0) < 0.01
+            assert std.f32.abs(it.width - 12.0) < 0.01
+            assert std.f32.abs(it.height - 36.0) < 0.01
+            assert std.f32.abs(it.rotation - 90.0) < 0.01
+        }
+        if it.item_type is .Link { .. } {
+            link_display = true
+            assert std.f32.abs(it.x - 188.0) < 0.01
+            assert std.f32.abs(it.y - 100.0) < 0.01
+            assert std.f32.abs(it.width - 12.0) < 0.01
+            assert std.f32.abs(it.height - 40.0) < 0.01
+        }
+        if it.item_type is .FormField {
+            field_display = true
+            assert std.f32.abs(it.x - 228.0) < 0.01
+            assert std.f32.abs(it.y - 100.0) < 0.01
+            assert std.f32.abs(it.width - 12.0) < 0.01
+            assert std.f32.abs(it.height - 50.0) < 0.01
+        }
+    }
+    assert hello_display && link_display && field_display
+}
+
+test "pipeline: page has gid fonts unless ToUnicode maps the codes" {
+    let d1 = load_pdf_mem(ep_gid_font_pdf(false))?
+    assert page_has_gid_fonts(mut d1, d1.pages[0])
+    let d2 = load_pdf_mem(ep_gid_font_pdf(true))?
+    assert !page_has_gid_fonts(mut d2, d2.pages[0])
+    let d3 = load_pdf_mem(ep_simple_pdf("BT /F1 12 Tf 72 700 Td (Hello) Tj ET"))?
+    assert !page_has_gid_fonts(mut d3, d3.pages[0])
+}
+
+
+test "pipeline: page has gid fonts accepts a partially mapped ToUnicode" {
+    let d1 = load_pdf_mem(ep_gid_partial_pdf("0041"))?
+    assert !page_has_gid_fonts(mut d1, d1.pages[0])
+    let d2 = load_pdf_mem(ep_gid_partial_pdf("FFFD"))?
+    assert page_has_gid_fonts(mut d2, d2.pages[0])
+}
+
+test "pipeline: folio context gathers other pages only when needed" {
+    let buf = ep_folio_pdf()
+    let d1 = load_pdf_mem(buf.clone())?
+    let selected = extract_positioned_text_with_folio_context(mut d1, .Some([1u32]))
+    let pages: Vec<u32> = []
+    for i in 0..selected.items.len() {
+        let p = selected.items[i].page
+        let seen = false
+        for k in 0..pages.len() { if pages[k] == p { seen = true; break } }
+        if !seen { pages.push(p) }
+    }
+    assert pages.len() == 2u64
+    assert pages[0] == 1u32 && pages[1] == 2u32
+
+    let d2 = load_pdf_mem(buf)?
+    let all = extract_positioned_text_with_folio_context(mut d2, .None)
+    let pages_all: Vec<u32> = []
+    for i in 0..all.items.len() {
+        let p = all.items[i].page
+        let seen = false
+        for k in 0..pages_all.len() { if pages_all[k] == p { seen = true; break } }
+        if !seen { pages_all.push(p) }
+    }
+    assert pages_all.len() == 2u64
+
+    let plain = ep_two_page_pdf(
+        "BT /F1 12 Tf 72 400 Td (Hello) Tj ET",
+        "BT /F1 12 Tf 72 400 Td (World) Tj ET",
+    )
+    let d3 = load_pdf_mem(plain)?
+    let only = extract_positioned_text_with_folio_context(mut d3, .Some([1u32]))
+    assert only.items.len() == 1u64
+    assert only.items[0].page == 1u32
+}
+
+test "pipeline: document analysis extracts all pages" {
+    let buf = ep_two_page_pdf(
+        "BT /F1 12 Tf 72 400 Td (Hello) Tj ET",
+        "BT /F1 12 Tf 72 400 Td (World) Tj ET",
+    )
+    let d = load_pdf_mem(buf)?
+    let ex = extract_positioned_text_for_document_analysis(mut d, [1u32])
+    assert ex.items.len() == 2u64
+    assert ex.items[0].page == 1u32
+    assert ex.items[1].page == 2u32
+}
+
+test "pipeline: extract text mem joins text items" {
+    let buf = ep_simple_pdf("BT /F1 12 Tf 72 700 Td (Hello) Tj ET")
+    let text = extract_text_mem(buf)?
+    assert text == "Hello"
+}
+
+test "pipeline: extract positioned text from doc fills metadata" {
+    let buf = ep_simple_pdf("BT /F1 12 Tf 72 700 Td (Hello) Tj ET")
+    let d = load_pdf_mem(buf)?
+    let ex = extract_positioned_text_from_doc(mut d, .None)
+    assert ex.items.len() == 1u64
+    assert ex.items[0].text == "Hello"
+    let box = ex.page_boxes.lookup(1u32) ?? letter_page_box()
+    assert box.x0 == 0.0 && box.y0 == 0.0 && box.x1 == 612.0 && box.y1 == 792.0
+    assert ex.page_rotations.lookup(1u32) is .None
+    assert ex.gid_encoded_pages.len() == 0u64
+    assert ex.cmap_coverage.len() == 0u64
+}
+
+test "pipeline: page box extraction shifts offset media box" {
+    let buf = ep_offset_box_pdf()
+    let d = load_pdf_mem(buf)?
+    let ex = extract_positioned_text_from_doc_in_page_box(mut d, .None, PositionOptions.new())
+    assert ex.items.len() == 1u64
+    assert ex.items[0].text == "Visible glyph"
+    assert std.f32.abs(ex.items[0].x - 84.0) < 0.01
+    assert std.f32.abs(ex.items[0].y - 264.0) < 0.01
+    let box = ex.page_boxes.lookup(1u32) ?? letter_page_box()
+    assert box.x0 == 36.0 && box.y0 == 36.0 && box.x1 == 648.0 && box.y1 == 783.0
+}
+
+test "pipeline: encrypted file positioned API decrypts with password" {
+    provide { std.sys.SystemFs } {
+        let ok = extract_text_with_positions_pages_with_password_frame(
+            "fixtures/encrypted-secret123.pdf",
+            .None,
+            .Some("secret123"),
+            .Sheet,
+        )
+        assert ok is .Ok(_)
+        let .Ok(items) = ok else { return }
+        assert items.len() > 0u64
+        let wrong = extract_text_with_positions_pages_with_password_frame(
+            "fixtures/encrypted-secret123.pdf",
+            .None,
+            .Some("wrong"),
+            .Sheet,
+        )
+        assert wrong is .Err(.Encrypted)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Folio / page-number filtering (reference extractor/mod.rs tests)
+// ---------------------------------------------------------------------------
+
+test "folio: preserving all text keeps numeric page footer" {
+    let page_number = ep_item("42", 100.0, 50.0, 12.0, 12.0)
+    let items: Vec<TextItem> = [page_number.clone()]
+    assert group_into_lines(items).len() == 0u64
+    let items: Vec<TextItem> = [page_number]
+    let lines = group_into_lines_layout(items)
+    assert lines.len() == 1u64
+    assert line_plain_text(lines[0]) == "42"
+}
+
+test "folio: inline numeric run near page edge is not removed" {
+    let items: Vec<TextItem> = [
+        ep_item("Total", 100.0, 780.0, 30.0, 12.0),
+        ep_item("730", 136.0, 780.0, 18.0, 12.0),
+        ep_item("seats", 160.0, 780.0, 30.0, 12.0),
+    ]
+    let lines = group_into_lines(items)
+    assert lines.len() == 1u64
+    assert line_plain_text(lines[0]) == "Total 730 seats"
+}
+
+test "folio: numeric page footer separated from label is removed" {
+    let items: Vec<TextItem> = [
+        ep_item("42", 25.0, 50.0, 12.0, 12.0),
+        ep_item("DOCUMENT FOOTER", 60.0, 50.0, 100.0, 12.0),
+    ]
+    let lines = group_into_lines(items)
+    assert lines.len() == 1u64
+    assert line_plain_text(lines[0]) == "DOCUMENT FOOTER"
+}
+
+test "folio: decorative marker does not contextualize numeric page footer" {
+    let items: Vec<TextItem> = [
+        ep_item("•", 19.0, 30.0, 6.0, 12.0),
+        ep_item("42", 37.0, 30.0, 10.0, 12.0),
+        ep_item("Company report footer", 68.0, 30.0, 120.0, 12.0),
+    ]
+    let lines = group_into_lines(items)
+    let has_42 = false
+    let has_footer = false
+    for i in 0..lines.len() {
+        let t = line_plain_text(lines[i])
+        if t.contains("42") { has_42 = true }
+        if t.contains("Company report footer") { has_footer = true }
+    }
+    assert !has_42 && has_footer
+}
+
+test "folio: labeled page number is removed in a short document" {
+    let items: Vec<TextItem> = [
+        ep_item("Page", 25.0, 50.0, 28.0, 12.0),
+        ep_item("42", 57.0, 50.0, 12.0, 12.0),
+    ]
+    let lines = group_into_lines(items)
+    assert lines.len() == 1u64
+    assert line_plain_text(lines[0]) == "Page"
+}
+
+test "folio: labeled page number with running header suffix is removed" {
+    let items: Vec<TextItem> = [
+        ep_item("Page", 25.0, 50.0, 28.0, 12.0),
+        ep_item("42", 57.0, 50.0, 12.0, 12.0),
+        ep_item("of", 73.0, 50.0, 12.0, 12.0),
+        ep_item("100", 89.0, 50.0, 18.0, 12.0),
+        ep_item("Report header", 111.0, 50.0, 78.0, 12.0),
+    ]
+    let lines = group_into_lines(items)
+    assert lines.len() == 1u64
+    assert line_plain_text(lines[0]) == "Report header"
+}
+
+test "folio: page of total expression is removed without leaving fragments" {
+    let items: Vec<TextItem> = [
+        ep_item("Page", 482.0, 46.0, 27.0, 12.0),
+        ep_item("1", 513.0, 46.0, 6.0, 12.0),
+        ep_item("of", 523.0, 46.0, 10.0, 12.0),
+        ep_item("15", 537.0, 46.0, 12.0, 12.0),
+    ]
+    assert group_into_lines(items).len() == 0u64
+}
+
+test "folio: document folio filter survives per page layout splitting" {
+    let items: Vec<TextItem> = []
+    let pages: Vec<u32> = [1u32, 2u32, 3u32]
+    let values: Vec<str> = ["42", "43", "44"]
+    for k in 0..3u64 {
+        let label = ep_item("Page", 25.0, 50.0, 28.0, 12.0)
+        label.page = pages[k]
+        let number = ep_item(values[k], 57.0, 50.0, 12.0, 12.0)
+        number.page = pages[k]
+        items.push(label)
+        items.push(number)
+    }
+    let filtered = filter_markdown_page_numbers(items, 3u32)
+    for i in 0..filtered.len() {
+        assert filtered[i].text != "42" && filtered[i].text != "43" && filtered[i].text != "44"
+    }
+    let lines: Vec<TextLine> = []
+    for page in 1..=3u32 {
+        let page_items: Vec<TextItem> = []
+        for i in 0..filtered.len() {
+            if filtered[i].page == page { page_items.push(filtered[i].clone()) }
+        }
+        let grouped = group_prefiltered_items_into_lines_with_thresholds_and_charts(page_items, Map.new(), [], Map.new())
+        for i in 0..grouped.len() { lines.push(grouped[i].clone()) }
+    }
+    assert lines.len() == 3u64
+    for i in 0..lines.len() { assert line_plain_text(lines[i]) == "Page" }
+}
+
+test "folio: numeric only page edge runs do not contextualize folios" {
+    let items: Vec<TextItem> = [
+        ep_item("42", 25.0, 50.0, 12.0, 12.0),
+        ep_item("12345", 43.0, 50.0, 30.0, 12.0),
+    ]
+    let lines = group_into_lines(items)
+    assert lines.len() == 1u64
+    assert line_plain_text(lines[0]) == "12345"
+}
+
+test "folio: structured and dense numeric page edge runs are preserved" {
+    let list_marker = ep_item("11)", 25.0, 50.0, 18.0, 12.0)
+    let chapter = ep_item("13", 47.0, 50.0, 12.0, 12.0)
+    let isbn_prefix = ep_item("9", 25.0, 50.0, 6.0, 12.0)
+    isbn_prefix.page = 2u32
+    let isbn_mid = ep_item("780113", 35.0, 50.0, 36.0, 12.0)
+    isbn_mid.page = 2u32
+    let isbn_end = ep_item("227426", 75.0, 50.0, 36.0, 12.0)
+    isbn_end.page = 2u32
+    let items: Vec<TextItem> = [list_marker, chapter, isbn_prefix, isbn_mid, isbn_end]
+    let lines = group_into_lines(items)
+    assert lines.len() == 2u64
+    assert line_plain_text(lines[0]) == "11) 13"
+    assert line_plain_text(lines[1]) == "9 780113 227426"
+}
+
+test "folio: incrementing numeric body column is not treated as a folio" {
+    let items: Vec<TextItem> = []
+    let pages: Vec<u32> = [1u32, 2u32, 3u32]
+    let values: Vec<str> = ["13", "14", "15"]
+    for k in 0..3u64 {
+        let row_number = ep_item(values[k], 72.0, 730.0, 12.0, 12.0)
+        row_number.page = pages[k]
+        let name = ep_item("Person", 90.0, 730.0, 42.0, 12.0)
+        name.page = pages[k]
+        items.push(row_number)
+        items.push(name)
+    }
+    let lines = group_into_lines(items)
+    assert lines.len() == 3u64
+    assert line_plain_text(lines[0]) == "13 Person"
+    assert line_plain_text(lines[1]) == "14 Person"
+    assert line_plain_text(lines[2]) == "15 Person"
+}
+
+test "folio: advancing number in repeated deep margin footer is removed" {
+    let items: Vec<TextItem> = []
+    let pages: Vec<u32> = [1u32, 2u32, 3u32, 4u32]
+    let values: Vec<str> = ["2", "4", "6", "8"]
+    for k in 0..4u64 {
+        let page_number = ep_item(values[k], 25.0, 30.0, 12.0, 12.0)
+        page_number.page = pages[k]
+        let footer = ep_item("Company report footer", 41.0, 30.0, 120.0, 12.0)
+        footer.page = pages[k]
+        items.push(page_number)
+        items.push(footer)
+    }
+    let lines = group_into_lines(items)
+    assert lines.len() == 4u64
+    for i in 0..lines.len() { assert line_plain_text(lines[i]) == "Company report footer" }
+}
+
+test "folio: repeated substantive page number prose is preserved" {
+    let items: Vec<TextItem> = []
+    let pages: Vec<u32> = [1u32, 2u32, 3u32, 4u32]
+    let values: Vec<str> = ["42", "43", "44", "45"]
+    for k in 0..4u64 {
+        let page_label = ep_item("Page", 25.0, 30.0, 28.0, 12.0)
+        page_label.page = pages[k]
+        let number = ep_item(values[k], 57.0, 30.0, 12.0, 12.0)
+        number.page = pages[k]
+        let explanation = ep_item("explains the result", 73.0, 30.0, 108.0, 12.0)
+        explanation.page = pages[k]
+        items.push(page_label)
+        items.push(number)
+        items.push(explanation)
+    }
+    let lines = group_into_lines(items)
+    assert lines.len() == 4u64
+    let expected: Vec<str> = [
+        "Page 42 explains the result",
+        "Page 43 explains the result",
+        "Page 44 explains the result",
+        "Page 45 explains the result",
+    ]
+    for i in 0..lines.len() { assert line_plain_text(lines[i]) == expected[i] }
+}
+
+test "folio: numeric candidates do not bridge lexical context" {
+    let items: Vec<TextItem> = [
+        ep_item("Report", 25.0, 30.0, 40.0, 12.0),
+        ep_item("2026", 69.0, 30.0, 24.0, 12.0),
+        ep_item("42", 97.0, 30.0, 12.0, 12.0),
+    ]
+    let lines = group_into_lines(items)
+    assert lines.len() == 1u64
+    assert line_plain_text(lines[0]) == "Report 2026"
+}
+
+test "folio: centered folio delimiters are removed with the number" {
+    let items: Vec<TextItem> = [
+        ep_item("-", 270.0, 30.0, 6.0, 12.0),
+        ep_item("42", 280.0, 30.0, 12.0, 12.0),
+        ep_item("-", 296.0, 30.0, 6.0, 12.0),
+    ]
+    assert group_into_lines(items).len() == 0u64
+}
+
+test "folio: centered delimiters inside substantive text are preserved" {
+    let items: Vec<TextItem> = [
+        ep_item("Result", 240.0, 30.0, 36.0, 12.0),
+        ep_item("-", 280.0, 30.0, 6.0, 12.0),
+        ep_item("42", 290.0, 30.0, 12.0, 12.0),
+        ep_item("-", 306.0, 30.0, 6.0, 12.0),
+        ep_item("approved", 316.0, 30.0, 48.0, 12.0),
+    ]
+    let lines = group_into_lines(items)
+    assert lines.len() == 1u64
+    assert line_plain_text(lines[0]) == "Result-42-approved"
+}
+
+test "folio: changing year in repeated deep margin header is preserved" {
+    let items: Vec<TextItem> = []
+    let pages: Vec<u32> = [1u32, 2u32, 3u32, 4u32]
+    let years: Vec<str> = ["2020", "2021", "2022", "2023"]
+    for k in 0..4u64 {
+        let year = ep_item(years[k], 25.0, 780.0, 24.0, 12.0)
+        year.page = pages[k]
+        let header = ep_item("Annual report", 53.0, 780.0, 78.0, 12.0)
+        header.page = pages[k]
+        items.push(year)
+        items.push(header)
+    }
+    let lines = group_into_lines(items)
+    assert lines.len() == 4u64
+    assert line_plain_text(lines[0]) == "2020 Annual report"
+    assert line_plain_text(lines[3]) == "2023 Annual report"
+}
+
+test "folio: sparse repeated margin numbers do not meet the folio evidence floor" {
+    let items: Vec<TextItem> = []
+    for page in 1..=4u32 {
+        if page <= 2u32 {
+            let value = if page == 1u32 { "2" } else { "4" }
+            let number = ep_item(value, 25.0, 30.0, 12.0, 12.0)
+            number.page = page
+            let footer = ep_item("Company report footer", 41.0, 30.0, 120.0, 12.0)
+            footer.page = page
+            items.push(number)
+            items.push(footer)
+        } else {
+            let body = ep_item("Body text", 72.0, 400.0, 54.0, 12.0)
+            body.page = page
+            items.push(body)
+        }
+    }
+    let lines = group_into_lines(items)
+    let has2 = false
+    let has4 = false
+    for i in 0..lines.len() {
+        let t = line_plain_text(lines[i])
+        if t == "2 Company report footer" { has2 = true }
+        if t == "4 Company report footer" { has4 = true }
+    }
+    assert has2 && has4
+}
+
+test "folio: sparse document pages count toward repeated folio coverage" {
+    let items: Vec<TextItem> = []
+    let pages: Vec<u32> = [1u32, 10u32, 19u32, 28u32]
+    let values: Vec<str> = ["1", "10", "19", "28"]
+    for k in 0..4u64 {
+        let number = ep_item(values[k], 25.0, 30.0, 12.0, 12.0)
+        number.page = pages[k]
+        let footer = ep_item("Company report footer", 41.0, 30.0, 120.0, 12.0)
+        footer.page = pages[k]
+        items.push(number)
+        items.push(footer)
+    }
+    let lines = group_into_lines(items)
+    let has1 = false
+    let has28 = false
+    for i in 0..lines.len() {
+        let t = line_plain_text(lines[i])
+        if t == "1 Company report footer" { has1 = true }
+        if t == "28 Company report footer" { has28 = true }
+    }
+    assert has1 && has28
+}
+
+test "folio: trailing blank pages count toward repeated folio coverage" {
+    let items: Vec<TextItem> = []
+    let pages: Vec<u32> = [1u32, 2u32, 3u32, 4u32]
+    let values: Vec<str> = ["1", "2", "3", "4"]
+    for k in 0..4u64 {
+        let number = ep_item(values[k], 25.0, 30.0, 12.0, 12.0)
+        number.page = pages[k]
+        let footer = ep_item("Company report footer", 41.0, 30.0, 120.0, 12.0)
+        footer.page = pages[k]
+        items.push(number)
+        items.push(footer)
+    }
+    let filtered = filter_markdown_page_numbers(items, 20u32)
+    let has1 = false
+    let has4 = false
+    for i in 0..filtered.len() {
+        if filtered[i].text == "1" { has1 = true }
+        if filtered[i].text == "4" { has4 = true }
+    }
+    assert has1 && has4
+}
+
+test "folio: prefiltered contextual number survives layout partitioning" {
+    let items: Vec<TextItem> = [
+        ep_item("Total", 100.0, 780.0, 30.0, 12.0),
+        ep_item("730", 136.0, 780.0, 18.0, 12.0),
+        ep_item("seats", 160.0, 780.0, 30.0, 12.0),
+    ]
+    let filtered = filter_markdown_page_numbers(items, 1u32)
+    let partitioned: Vec<TextItem> = []
+    for i in 0..filtered.len() {
+        if filtered[i].text == "730" { partitioned.push(filtered[i].clone()) }
+    }
+    let lines = group_prefiltered_items_into_lines_with_thresholds_and_charts(partitioned, Map.new(), [], Map.new())
+    assert lines.len() == 1u64
+    assert line_plain_text(lines[0]) == "730"
+}
+
+test "folio: numeric only partition does not define columns" {
+    let items: Vec<TextItem> = []
+    for row in 0..20u64 {
+        let y = 90.0 - row.to_f32() * 4.0
+        let left = ep_item("${row + 1u64}", 50.0, y, 20.0, 12.0)
+        let right = ep_item("${row + 101u64}", 350.0, y, 20.0, 12.0)
+        items.push(left)
+        items.push(right)
+    }
+    assert detect_columns(items, 1u32, false).len() == 2u64
+    let lines = group_prefiltered_items_into_lines_with_thresholds_and_charts(items, Map.new(), [], Map.new())
+    assert lines.len() == 20u64
+    for i in 0..lines.len() { assert lines[i].items.len() == 2u64 }
+}
+
+test "folio: separated content is not treated as a spread folio pair" {
+    let items: Vec<TextItem> = [
+        ep_item("12", 100.0, 30.0, 12.0, 12.0),
+        ep_item("Total", 116.0, 30.0, 30.0, 12.0),
+        ep_item("13", 300.0, 30.0, 12.0, 12.0),
+    ]
+    let lines = group_into_lines(items)
+    assert lines.len() == 1u64
+    assert line_plain_text(lines[0]) == "12 Total"
+}
+
+test "folio: repeated folio uses the full page edge band" {
+    let items: Vec<TextItem> = []
+    let pages: Vec<u32> = [1u32, 2u32, 3u32, 4u32]
+    let values: Vec<str> = ["2", "4", "6", "8"]
+    for k in 0..4u64 {
+        let page_number = ep_item(values[k], 25.0, 80.0, 12.0, 12.0)
+        page_number.page = pages[k]
+        let footer = ep_item("Company report footer", 41.0, 80.0, 120.0, 12.0)
+        footer.page = pages[k]
+        items.push(page_number)
+        items.push(footer)
+    }
+    let lines = group_into_lines(items)
+    assert lines.len() == 4u64
+    for i in 0..lines.len() { assert line_plain_text(lines[i]) == "Company report footer" }
+}
+
+test "folio: contextual folio on facing page spread is removed" {
+    let items: Vec<TextItem> = [
+        ep_item("•", 19.0, 30.0, 6.0, 12.0),
+        ep_item("326", 35.0, 30.0, 17.0, 12.0),
+        ep_item("Company report footer", 61.0, 30.0, 120.0, 12.0),
+        ep_item("327", 1148.0, 30.0, 17.0, 12.0),
+    ]
+    let lines = group_into_lines(items)
+    let has_footer = false
+    for i in 0..lines.len() {
+        let t = line_plain_text(lines[i])
+        assert !t.contains("326") && !t.contains("327")
+        if t.contains("Company report footer") { has_footer = true }
+    }
+    assert has_footer
+}
+
+test "folio: contextual folios alternating across pages are removed" {
+    let headers: Vec<str> = [
+        "Letter to shareholders",
+        "Corporate governance report",
+        "Business environment overview",
+        "Consolidated financial statements",
+    ]
+    let items: Vec<TextItem> = []
+    for page in 1..=8u32 {
+        let body = ep_item("Body text", 50.0, 400.0, 500.0, 12.0)
+        body.page = page
+        items.push(body)
+        let folio = ep_item("${page + 22u32}", 0.0, 780.0, 14.0, 12.0)
+        folio.page = page
+        if page % 2u32 == 0u32 {
+            folio.x = 50.0
+            items.push(folio)
+        } else {
+            let header = ep_item(headers[(page / 2u32).to_u64()], 350.0, 780.0, 180.0, 12.0)
+            header.page = page
+            folio.x = 536.0
+            items.push(header)
+            items.push(folio)
+        }
+    }
+    let filtered = filter_markdown_page_numbers(items, 8u32)
+    for i in 0..filtered.len() {
+        let t = filtered[i].text
+        assert !(t == "23" || t == "24" || t == "25" || t == "26" || t == "27" || t == "28" || t == "29" || t == "30")
+    }
+    for h in 0..headers.len() {
+        let found = false
+        for i in 0..filtered.len() {
+            if filtered[i].text == headers[h] { found = true }
+        }
+        assert found
+    }
+}
+
+test "folio: one isolated neighbor does not remove contextual number" {
+    let body_one = ep_item("Body text", 50.0, 400.0, 500.0, 12.0)
+    let label = ep_item("Report", 450.0, 780.0, 70.0, 12.0)
+    let contextual = ep_item("1", 526.0, 780.0, 7.0, 12.0)
+    let body_two = body_one.clone()
+    body_two.page = 2u32
+    let isolated = ep_item("2", 50.0, 780.0, 7.0, 12.0)
+    isolated.page = 2u32
+    let items: Vec<TextItem> = [body_one, label, contextual, body_two, isolated]
+    let filtered = filter_markdown_page_numbers(items, 2u32)
+    let has_report = false
+    let has_1 = false
+    let has_2 = false
+    for i in 0..filtered.len() {
+        if filtered[i].text == "Report" { has_report = true }
+        if filtered[i].text == "1" { has_1 = true }
+        if filtered[i].text == "2" { has_2 = true }
+    }
+    assert has_report && has_1 && !has_2
+}
+
+test "folio: narrow content span does not establish adjacent page edges" {
+    let body_one = ep_item("Body text", 100.0, 400.0, 120.0, 12.0)
+    let label = ep_item("Report", 170.0, 780.0, 60.0, 12.0)
+    let contextual = ep_item("1", 235.0, 780.0, 7.0, 12.0)
+    let body_two = body_one.clone()
+    body_two.page = 2u32
+    let isolated_two = ep_item("2", 100.0, 780.0, 7.0, 12.0)
+    isolated_two.page = 2u32
+    let body_four = body_one.clone()
+    body_four.page = 4u32
+    let isolated_four = ep_item("4", 100.0, 780.0, 7.0, 12.0)
+    isolated_four.page = 4u32
+    let items: Vec<TextItem> = [body_one, label, contextual, body_two, isolated_two, body_four, isolated_four]
+    let filtered = filter_markdown_page_numbers(items, 4u32)
+    let has_report = false
+    let has_1 = false
+    for i in 0..filtered.len() {
+        if filtered[i].text == "Report" { has_report = true }
+        if filtered[i].text == "1" { has_1 = true }
+    }
+    assert has_report && has_1
+}
+
+test "folio: same edge number on an adjacent page is not folio evidence" {
+    let body_one = ep_item("Body text", 50.0, 400.0, 500.0, 12.0)
+    let isolated = ep_item("42", 50.0, 780.0, 14.0, 12.0)
+    let body_two = body_one.clone()
+    body_two.page = 2u32
+    let contextual = ep_item("43", 50.0, 780.0, 14.0, 12.0)
+    contextual.page = 2u32
+    let label = ep_item("cases reviewed", 70.0, 780.0, 90.0, 12.0)
+    label.page = 2u32
+    let items: Vec<TextItem> = [body_one, isolated, body_two, contextual, label]
+    let filtered = filter_markdown_page_numbers(items, 2u32)
+    let has_43 = false
+    let has_label = false
+    for i in 0..filtered.len() {
+        if filtered[i].text == "43" { has_43 = true }
+        if filtered[i].text == "cases reviewed" { has_label = true }
+    }
+    assert has_43 && has_label
+}
+
+test "folio: constant number in repeated deep margin header is preserved" {
+    let items: Vec<TextItem> = []
+    for page in 1..=4u32 {
+        let year = ep_item("2026", 25.0, 780.0, 24.0, 12.0)
+        year.page = page
+        let header = ep_item("Annual report", 53.0, 780.0, 78.0, 12.0)
+        header.page = page
+        items.push(year)
+        items.push(header)
+    }
+    let lines = group_into_lines(items)
+    assert lines.len() == 4u64
+    for i in 0..lines.len() { assert line_plain_text(lines[i]) == "2026 Annual report" }
+}
+
+test "folio: page number prefix does not remove substantive text during layout" {
+    let items: Vec<TextItem> = [
+        ep_item("Page", 25.0, 50.0, 28.0, 12.0),
+        ep_item("42", 57.0, 50.0, 12.0, 12.0),
+        ep_item("explains", 73.0, 50.0, 44.0, 12.0),
+        ep_item("the result", 121.0, 50.0, 55.0, 12.0),
+    ]
+    let lines = group_into_lines(items)
+    assert lines.len() == 1u64
+    assert line_plain_text(lines[0]) == "Page 42 explains the result"
+}
+
+test "folio: repeated page number prefix with substantive text is preserved during layout" {
+    let items: Vec<TextItem> = []
+    let pages: Vec<u32> = [1u32, 2u32]
+    let values: Vec<str> = ["42", "43"]
+    let chapters: Vec<str> = ["Chapter 1", "Chapter 2"]
+    for k in 0..2u64 {
+        let label = ep_item("Page", 25.0, 50.0, 28.0, 12.0)
+        label.page = pages[k]
+        let page_number = ep_item(values[k], 57.0, 50.0, 12.0, 12.0)
+        page_number.page = pages[k]
+        let suffix = ep_item(chapters[k], 73.0, 50.0, 58.0, 12.0)
+        suffix.page = pages[k]
+        items.push(label)
+        items.push(page_number)
+        items.push(suffix)
+    }
+    let lines = group_into_lines(items)
+    assert lines.len() == 2u64
+    assert line_plain_text(lines[0]) == "Page 42 Chapter 1"
+    assert line_plain_text(lines[1]) == "Page 43 Chapter 2"
+}
+
+test "folio: page number phrase in the page body is preserved" {
+    let items: Vec<TextItem> = [
+        ep_item("Page", 25.0, 400.0, 28.0, 12.0),
+        ep_item("42", 57.0, 400.0, 12.0, 12.0),
+    ]
+    let lines = group_into_lines(items)
+    assert lines.len() == 1u64
+    assert line_plain_text(lines[0]) == "Page 42"
+}
+
+test "folio: short numeric context near page edge is preserved" {
+    let items: Vec<TextItem> = [
+        ep_item("Chapter", 100.0, 760.0, 45.0, 12.0),
+        ep_item("1", 151.0, 760.0, 6.0, 12.0),
+    ]
+    let lines = group_into_lines(items)
+    assert lines.len() == 1u64
+    assert line_plain_text(lines[0]) == "Chapter 1"
+
+    let items: Vec<TextItem> = [
+        ep_item("2026", 100.0, 760.0, 24.0, 12.0),
+        ep_item("Report", 130.0, 760.0, 36.0, 12.0),
+    ]
+    let lines = group_into_lines(items)
+    assert lines.len() == 1u64
+    assert line_plain_text(lines[0]) == "2026 Report"
+
+    let items: Vec<TextItem> = [
+        ep_item("Chapter", 100.0, 760.0, 45.0, 12.0),
+        ep_item("1", 151.0, 760.0, 6.0, 12.0),
+        ep_item("2026", 163.0, 760.0, 24.0, 12.0),
+    ]
+    let lines = group_into_lines(items)
+    assert lines.len() == 1u64
+    assert line_plain_text(lines[0]) == "Chapter 1 2026"
+}
+
+// ---------------------------------------------------------------------------
+// Line grouping, text utils, columns and newspaper layout
+// ---------------------------------------------------------------------------
+
+test "pipeline: group into lines joins same baseline items" {
+    let items: Vec<TextItem> = [
+        ep_item("Hello", 100.0, 700.0, 50.0, 12.0),
+        ep_item("World", 160.0, 700.0, 50.0, 12.0),
+        ep_item("Next line", 100.0, 680.0, 80.0, 12.0),
+    ]
+    let lines = group_into_lines(items)
+    assert lines.len() == 2u64
+    assert line_plain_text(lines[0]) == "Hello World"
+    assert line_plain_text(lines[1]) == "Next line"
+}
+
+test "pipeline: bold and italic font name detection" {
+    assert is_bold_font("Arial-Bold")
+    assert is_bold_font("TimesNewRoman-Bold")
+    assert is_bold_font("Helvetica-BoldOblique")
+    assert is_bold_font("ABCDEF+ArialMT-Bold")
+    assert is_bold_font("NotoSans-Black")
+    assert is_bold_font("Roboto-SemiBold")
+    assert !is_bold_font("Arial")
+    assert !is_bold_font("TimesNewRoman-Italic")
+    assert is_italic_font("Arial-Italic")
+    assert is_italic_font("TimesNewRoman-Italic")
+    assert is_italic_font("Helvetica-Oblique")
+    assert is_italic_font("ABCDEF+ArialMT-Italic")
+    assert is_italic_font("Helvetica-BoldOblique")
+    assert !is_italic_font("Arial")
+    assert !is_italic_font("TimesNewRoman-Bold")
+    assert is_bold_font("Arial-BoldItalic")
+    assert is_italic_font("Arial-BoldItalic")
+    assert is_bold_font("Helvetica-BoldOblique")
+    assert is_italic_font("Helvetica-BoldOblique")
+}
+
+test "pipeline: word level items get spaces" {
+    let items: Vec<TextItem> = [
+        ep_item("the", 100.0, 500.0, 19.5, 12.0),
+        ep_item("Prague", 119.5, 500.0, 42.0, 12.0),
+        ep_item("Rules", 161.5, 500.0, 35.0, 12.0),
+    ]
+    for i in 0..items.len() { items[i].font = "C2_0" }
+    let lines = group_into_lines(items)
+    assert lines.len() == 1u64
+    assert line_plain_text(lines[0]) == "the Prague Rules"
+}
+
+test "pipeline: single char items still join" {
+    let items: Vec<TextItem> = [
+        ep_item("N", 100.0, 500.0, 8.0, 12.0),
+        ep_item("A", 108.0, 500.0, 8.0, 12.0),
+        ep_item("V", 116.0, 500.0, 8.0, 12.0),
+    ]
+    let lines = group_into_lines(items)
+    assert lines.len() == 1u64
+    assert line_plain_text(lines[0]) == "NAV"
+}
+
+test "pipeline: per glyph word boundaries" {
+    let items: Vec<TextItem> = [
+        ep_item("I", 24.3, 719.3, 3.1, 13.3),
+        ep_item("t", 27.5, 719.3, 2.7, 13.3),
+        ep_item("e", 30.1, 719.3, 3.5, 13.3),
+        ep_item("m", 33.7, 719.3, 6.7, 13.3),
+        ep_item("2", 42.3, 719.3, 4.0, 13.3),
+    ]
+    for i in 0..items.len() {
+        items[i].is_bold = true
+        items[i].bold_source = .Some(.FontName)
+        items[i].font = "F4"
+    }
+    let lines = group_into_lines(items)
+    assert lines.len() == 1u64
+    assert line_plain_text(lines[0]) == "Item 2"
+}
+
+test "pipeline: per glyph words not merged" {
+    let items: Vec<TextItem> = [
+        ep_item("o", 100.0, 705.5, 4.0, 13.3),
+        ep_item("f", 104.0, 705.5, 2.7, 13.3),
+        ep_item("t", 110.7, 705.5, 2.7, 13.3),
+        ep_item("h", 113.4, 705.5, 4.4, 13.3),
+        ep_item("e", 117.8, 705.5, 3.5, 13.3),
+    ]
+    for i in 0..items.len() { items[i].font = "F5" }
+    let lines = group_into_lines(items)
+    assert lines.len() == 1u64
+    assert line_plain_text(lines[0]) == "of the"
+}
+
+test "pipeline: cjk items join without spaces" {
+    let items: Vec<TextItem> = [
+        ep_item("である", 100.0, 500.0, 24.0, 12.0),
+        ep_item("履行義務", 124.0, 500.0, 32.0, 12.0),
+        ep_item("を識別す", 156.0, 500.0, 32.0, 12.0),
+    ]
+    let lines = group_into_lines(items)
+    assert lines.len() == 1u64
+    assert line_plain_text(lines[0]) == "である履行義務を識別す"
+}
+
+test "pipeline: detect two columns" {
+    let items: Vec<TextItem> = []
+    for i in 0..30u64 {
+        let y = 700.0 - i.to_f32() * 14.0
+        items.push(ep_item("Left text here", 72.0, y, 200.0, 12.0))
+        items.push(ep_item("Right text here", 350.0, y, 200.0, 12.0))
+    }
+    let cols = detect_columns(items, 1u32, false)
+    assert cols.len() == 2u64
+    assert cols[0].x_min < cols[1].x_min
+}
+
+test "pipeline: detect three columns" {
+    let items: Vec<TextItem> = []
+    for i in 0..30u64 {
+        let y = 700.0 - i.to_f32() * 14.0
+        items.push(ep_item("Col one", 50.0, y, 140.0, 12.0))
+        items.push(ep_item("Col two", 220.0, y, 140.0, 12.0))
+        items.push(ep_item("Col three", 390.0, y, 140.0, 12.0))
+    }
+    let cols = detect_columns(items, 1u32, false)
+    assert cols.len() == 3u64
+}
+
+test "pipeline: width bleed tolerance" {
+    let items: Vec<TextItem> = []
+    for i in 0..30u64 {
+        let y = 700.0 - i.to_f32() * 14.0
+        items.push(ep_item("Left text", 72.0, y, 200.0, 12.0))
+        items.push(ep_item("Right text", 350.0, y, 200.0, 12.0))
+    }
+    for i in 0..3u64 {
+        let y = 700.0 - i.to_f32() * 14.0
+        items.push(ep_item("wide", 72.0, y, 320.0, 12.0))
+    }
+    let cols = detect_columns(items, 1u32, false)
+    assert cols.len() >= 2u64
+}
+
+test "pipeline: single column no false split" {
+    let items: Vec<TextItem> = []
+    for i in 0..30u64 {
+        let y = 700.0 - i.to_f32() * 14.0
+        items.push(ep_item("This is a full-width paragraph of text", 72.0, y, 468.0, 12.0))
+    }
+    let cols = detect_columns(items, 1u32, false)
+    assert cols.len() <= 1u64
+}
+
+test "pipeline: rtl char detection" {
+    assert is_rtl_char(0x05D0u32)
+    assert is_rtl_char(0x0627u32)
+    assert !is_rtl_char(65u32)
+    assert !is_rtl_char(0x4E00u32)
+}
+
+test "pipeline: rtl text detection" {
+    assert is_rtl_text("\u{05E9}\u{05DC}\u{05D5}\u{05DD} 123")
+    assert !is_rtl_text("Hello world")
+    assert !is_rtl_text("")
+}
+
+test "pipeline: rtl text weak chars do not vote" {
+    assert !is_rtl_text("\u{0661}\u{0662}\u{0663}")
+    assert !is_rtl_text("\u{06F1}\u{06F2}\u{06F3}")
+    assert !is_rtl_text("\u{0661}\u{066B}\u{0662}\u{0663}\u{066C}\u{0664}")
+    assert is_rtl_text("\u{0645}\u{0631}\u{062D}\u{0628}\u{0627} \u{0661}\u{0662}")
+    assert is_rtl_text("\u{0645}\u{064E}\u{0631}\u{064D}")
+    assert !is_rtl_text("\u{064E}\u{064F}\u{0650}\u{0651}")
+    assert !is_rtl_text("\u{05B8}\u{05B4}\u{05BC}")
+    assert !is_rtl_text("\u{0661}\u{064E}\u{0662}")
+}
+
+test "pipeline: rtl line sorting" {
+    let items: Vec<TextItem> = [
+        ep_item("\u{05D0}", 100.0, 700.0, 10.0, 12.0),
+        ep_item("\u{05D1}", 200.0, 700.0, 10.0, 12.0),
+    ]
+    let sorted = sort_line_items(items, false)
+    assert sorted[0].x == 200.0
+    assert sorted[1].x == 100.0
+}
+
+test "pipeline: ltr unaffected" {
+    let items: Vec<TextItem> = [
+        ep_item("Hello", 100.0, 700.0, 50.0, 12.0),
+        ep_item("World", 200.0, 700.0, 50.0, 12.0),
+    ]
+    let sorted = sort_line_items(items, false)
+    assert sorted[0].x == 100.0
+    assert sorted[1].x == 200.0
+}
+
+test "pipeline: hangul is cjk" {
+    assert is_cjk_char(0x1100u32)
+    assert is_cjk_char(0x3131u32)
+    assert is_cjk_char(0xAC00u32)
+    assert !is_cjk_char(65u32)
+}
+
+priv fn ep_make_line(y: f32, x: f32, page: u32) -> TextLine {
+    let item = ep_item("text", x, y, 100.0, 12.0)
+    item.page = page
+    TextLine { items: [item], y, page, adaptive_threshold: 0.10 }
+}
+
+test "pipeline: newspaper layout detection" {
+    let col1: Vec<TextLine> = []
+    let col2: Vec<TextLine> = []
+    for i in 0..20u64 {
+        col1.push(ep_make_line(700.0 - i.to_f32() * 14.0, 50.0, 1u32))
+        col2.push(ep_make_line(700.0 - i.to_f32() * 14.0, 350.0, 1u32))
+    }
+    let cols: Vec<ColumnRegion> = [
+        ColumnRegion { x_min: 0.0, x_max: 300.0 },
+        ColumnRegion { x_min: 300.0, x_max: 600.0 },
+    ]
+    let per_column: Vec<Vec<TextLine>> = [col1, col2]
+    assert is_newspaper_layout(per_column, cols)
+}
+
+test "pipeline: newspaper layout misaligned baselines" {
+    let col1: Vec<TextLine> = []
+    let col2: Vec<TextLine> = []
+    for i in 0..20u64 {
+        col1.push(ep_make_line(700.0 - i.to_f32() * 14.0, 50.0, 1u32))
+        col2.push(ep_make_line(685.0 - i.to_f32() * 14.0, 350.0, 1u32))
+    }
+    let cols: Vec<ColumnRegion> = [
+        ColumnRegion { x_min: 0.0, x_max: 300.0 },
+        ColumnRegion { x_min: 300.0, x_max: 600.0 },
+    ]
+    let per_column: Vec<Vec<TextLine>> = [col1, col2]
+    assert is_newspaper_layout(per_column, cols)
+}
+
+test "pipeline: tabular layout detection" {
+    let col1: Vec<TextLine> = []
+    let col2: Vec<TextLine> = []
+    for i in 0..5u64 {
+        col1.push(ep_make_line(700.0 - i.to_f32() * 14.0, 50.0, 1u32))
+        col2.push(ep_make_line(700.0 - i.to_f32() * 14.0, 350.0, 1u32))
+    }
+    let cols: Vec<ColumnRegion> = [
+        ColumnRegion { x_min: 0.0, x_max: 300.0 },
+        ColumnRegion { x_min: 300.0, x_max: 600.0 },
+    ]
+    let per_column: Vec<Vec<TextLine>> = [col1, col2]
+    assert !is_newspaper_layout(per_column, cols)
+}
