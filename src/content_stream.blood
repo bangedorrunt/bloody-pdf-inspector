@@ -1965,10 +1965,10 @@ priv fn interpret_ops(
                                             let saved_text_rise = st.text_rise
                                             let saved_text_leading = st.text_leading
                                             let saved_line_width = st.line_width
-                                            let saved_paint = st.paint.clone()
+                                            let saved_paint = st.paint
                                             let saved_pending_space = st.pending_space.clone()
                                             let saved_pending_word_gaps = st.pending_word_gaps.clone()
-                                            let saved_shown_clip = st.shown_clip.clone()
+                                            let saved_shown_clip = st.shown_clip
                                             let form_res = dict_get_dict(mut d, xid, "Resources")
                                             if dict_get_array(mut d, xid, "Matrix") is .Some(mx) && mx.len() >= 6 {
                                                 let m: [f32; 6] = [
