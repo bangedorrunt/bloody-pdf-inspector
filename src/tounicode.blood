@@ -310,7 +310,11 @@ priv fn parse_bfrange_section(mut cmap: ToUnicodeCMap, section: str, mut src_len
                         cmap.wide_char_map.insert(cid, dst)
                     }
                 }
-                if cid >= end { break }
+                if cid >= end {
+                    p = skip_ws(section, p)
+                    if p < section.len() && section.byte(p) == ']' { p += 1 }
+                    break
+                }
                 cid += 1
             }
             pos = p

@@ -177,3 +177,20 @@ test "tounicode: predefined UCS2 bcmaps decode CID collections" {
     assert cns.lookup(1u16) is .Some(" ")
     assert load_builtin_cmap_by_name("90ms-RKSJ-H") is .None
 }
+
+test "tounicode: bfrange with surrogate-pair destination increments the scalar" {
+    let text = "1 begincodespacerange\n<0000><FFFF>\nendcodespacerange\n1 beginbfrange\n<072D><072F><D835DC3E>\nendbfrange\nendcmap\n"
+    let .Some(cmap) = parse_cmap_text(text) else { assert false; return }
+    assert cmap.lookup(0x072Du16) is .Some("𝐾")
+    assert cmap.lookup(0x072Eu16) is .Some("𝐿")
+    assert cmap.lookup(0x072Fu16) is .Some("𝑀")
+}
+
+test "tounicode: bfrange array form does not stop the section" {
+    let text = "1 begincodespacerange\n<0000><FFFF>\nendcodespacerange\n1 beginbfrange\n<0B3E><0B3F>[<002B><2212>]\n<0BC5><0BC6><D835DC3F>\nendbfrange\nendcmap\n"
+    let .Some(cmap) = parse_cmap_text(text) else { assert false; return }
+    assert cmap.lookup(0x0B3Eu16) is .Some("+")
+    assert cmap.lookup(0x0B3Fu16) is .Some("−")
+    assert cmap.lookup(0x0BC5u16) is .Some("𝐿")
+    assert cmap.lookup(0x0BC6u16) is .Some("𝑀")
+}
