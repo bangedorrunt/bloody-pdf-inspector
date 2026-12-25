@@ -1347,14 +1347,20 @@ pub struct FormWalkBudget {
     pub invocations: u64
     pub operations: u64
     pub truncated: bool
+    pub max_invocations: u64
+    pub max_operations: u64
 }
 
 pub fn FormWalkBudget.new() -> FormWalkBudget {
-    FormWalkBudget { invocations: 0u64, operations: 0u64, truncated: false }
+    FormWalkBudget.with_limits(10000u64, 1000000u64)
+}
+
+pub fn FormWalkBudget.with_limits(max_invocations: u64, max_operations: u64) -> FormWalkBudget {
+    FormWalkBudget { invocations: 0u64, operations: 0u64, truncated: false, max_invocations, max_operations }
 }
 
 pub fn FormWalkBudget.charge_invocation(mut b: FormWalkBudget) -> bool {
-    if b.invocations >= 10000u64 || b.operations >= 1000000u64 {
+    if b.invocations >= b.max_invocations || b.operations >= b.max_operations {
         b.truncated = true
         return false
     }
@@ -1363,7 +1369,7 @@ pub fn FormWalkBudget.charge_invocation(mut b: FormWalkBudget) -> bool {
 }
 
 pub fn FormWalkBudget.charge_operation(mut b: FormWalkBudget) -> bool {
-    if b.operations >= 1000000u64 {
+    if b.operations >= b.max_operations {
         b.truncated = true
         return false
     }

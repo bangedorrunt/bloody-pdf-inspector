@@ -1,0 +1,293 @@
+namespace pdf_inspector.verify.form_budget_model
+
+/// Abstract FormWalkBudget: charge invocations and operations up to fixed
+/// caps; a charge past either cap is refused and marks the walk truncated.
+/// Caps are small (3 invocations, 4 operations) so exploration is exhaustive.
+@derive(Eq, Ord, Hash, Copy)
+pub struct BudgetState {
+    pub phase: u8
+    pub invocations: u8
+    pub operations: u8
+    pub truncated: bool
+    pub ever_truncated: bool
+    pub last_action: u8
+    pub last_ok: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum BudgetAct {
+    ChargeInvocation
+    ChargeOperation
+    Finish
+}
+
+/// `bug` 0 honest; 1 ignores the invocation cap; 2 ignores the operation cap;
+/// 3 never sets truncated on refusal; 4 finish resets counters; 5 finish
+/// clears truncated.
+@derive(Copy)
+pub struct BudgetModel {
+    pub bug: u8,
+}
+
+priv fn initial_state() -> BudgetState {
+    BudgetState {
+        phase: 0u8, invocations: 0u8, operations: 0u8,
+        truncated: false, ever_truncated: false, last_action: 0u8, last_ok: false,
+    }
+}
+
+priv fn action_name(a: BudgetAct) -> str {
+    match a {
+        BudgetAct.ChargeInvocation => "charge-invocation",
+        BudgetAct.ChargeOperation => "charge-operation",
+        BudgetAct.Finish => "finish",
+    }
+}
+
+impl verify.Named<BudgetAct> for BudgetModel {
+    fn action_name(_m: Self, a: BudgetAct) -> str { action_name(a) }
+}
+
+priv fn model_step(m: BudgetModel, s: BudgetState, a: BudgetAct) -> Option<BudgetState> {
+    match a {
+        BudgetAct.ChargeInvocation => {
+            if s.phase != 0u8 { return .None }
+            let out = s
+            out.last_action = 1u8
+            if m.bug == 1u8 {
+                out.invocations = s.invocations + 1u8
+                out.last_ok = true
+                return .Some(out)
+            }
+            if s.invocations >= 3u8 || s.operations >= 4u8 {
+                if m.bug != 3u8 { out.truncated = true; out.ever_truncated = true }
+                out.last_ok = false
+                return .Some(out)
+            }
+            out.invocations = s.invocations + 1u8
+            out.last_ok = true
+            .Some(out)
+        },
+        BudgetAct.ChargeOperation => {
+            if s.phase != 0u8 { return .None }
+            let out = s
+            out.last_action = 2u8
+            if m.bug == 2u8 {
+                out.operations = s.operations + 1u8
+                out.last_ok = true
+                return .Some(out)
+            }
+            if s.operations >= 4u8 {
+                if m.bug != 3u8 { out.truncated = true; out.ever_truncated = true }
+                out.last_ok = false
+                return .Some(out)
+            }
+            out.operations = s.operations + 1u8
+            out.last_ok = true
+            .Some(out)
+        },
+        BudgetAct.Finish => {
+            if s.phase != 0u8 { return .None }
+            let out = s
+            out.phase = 1u8
+            out.last_action = 3u8
+            out.last_ok = true
+            if m.bug == 4u8 {
+                out.invocations = 0u8
+                out.operations = 0u8
+            }
+            if m.bug == 5u8 { out.truncated = false }
+            .Some(out)
+        },
+    }
+}
+
+priv fn model_check(s: BudgetState, mut broken: Vec<verify.FailureId>) {
+    if s.phase > 1u8 {
+        broken.push(verify.FailureId.invariant("phase-range", verify.FailureKind.Custom("bad-phase")))
+    }
+    if s.invocations > 3u8 {
+        broken.push(verify.FailureId.invariant("invocation-cap", verify.FailureKind.Custom("invocation-overdraw")))
+    }
+    if s.operations > 4u8 {
+        broken.push(verify.FailureId.invariant("operation-cap", verify.FailureKind.Custom("operation-overdraw")))
+    }
+    if s.ever_truncated && !s.truncated {
+        broken.push(verify.FailureId.invariant("truncation-monotonic", verify.FailureKind.Custom("truncation-cleared")))
+    }
+    if s.last_action == 1u8 && !s.last_ok && !s.truncated {
+        broken.push(verify.FailureId.invariant("refusal-marks-truncated", verify.FailureKind.Custom("refusal-unmarked")))
+    }
+    if s.last_action == 2u8 && !s.last_ok && !s.truncated {
+        broken.push(verify.FailureId.invariant("refusal-marks-truncated", verify.FailureKind.Custom("refusal-unmarked")))
+    }
+    if s.truncated && s.invocations != 3u8 && s.operations != 4u8 {
+        broken.push(verify.FailureId.invariant("truncated-at-cap", verify.FailureKind.Custom("truncated-early")))
+    }
+    if s.phase == 1u8 && s.last_action != 3u8 {
+        broken.push(verify.FailureId.invariant("finish-phase", verify.FailureKind.Custom("bad-finish")))
+    }
+    if s.last_action == 3u8 && s.phase != 1u8 {
+        broken.push(verify.FailureId.invariant("finish-phase", verify.FailureKind.Custom("bad-finish")))
+    }
+    if s.last_action == 1u8 && s.last_ok && (s.invocations == 0u8 || s.invocations > 3u8) {
+        broken.push(verify.FailureId.invariant("invocation-charge", verify.FailureKind.Custom("bad-invocation")))
+    }
+    if s.last_action == 2u8 && s.last_ok && (s.operations == 0u8 || s.operations > 4u8) {
+        broken.push(verify.FailureId.invariant("operation-charge", verify.FailureKind.Custom("bad-operation")))
+    }
+}
+
+impl verify.Model<BudgetState, BudgetAct> for BudgetModel {
+    fn init(_m: Self, mut out: Vec<BudgetState>) {
+        out.push(initial_state())
+    }
+
+    fn actions(_m: Self, s: BudgetState, mut out: Vec<BudgetAct>) {
+        if s.phase == 0u8 {
+            out.push(BudgetAct.ChargeInvocation)
+            out.push(BudgetAct.ChargeOperation)
+            out.push(BudgetAct.Finish)
+        }
+    }
+
+    fn step(m: Self, s: BudgetState, a: BudgetAct) -> Option<BudgetState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: BudgetState, mut broken: Vec<verify.FailureId>) {
+        model_check(s, mut broken)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conformance SUT over the real FormWalkBudget
+// ---------------------------------------------------------------------------
+
+pub struct BudgetSut {
+    pub budget: pdf_inspector.FormWalkBudget,
+    pub phase: u8,
+    pub last_action: u8,
+    pub last_ok: bool,
+}
+
+priv fn new_sut() -> BudgetSut {
+    BudgetSut {
+        budget: pdf_inspector.FormWalkBudget.with_limits(3u64, 4u64),
+        phase: 0u8, last_action: 0u8, last_ok: false,
+    }
+}
+
+impl verify.Sut<BudgetState, BudgetAct> for BudgetSut {
+    fn reset(mut sut: Self) {
+        sut.budget = pdf_inspector.FormWalkBudget.with_limits(3u64, 4u64)
+        sut.phase = 0u8
+        sut.last_action = 0u8
+        sut.last_ok = false
+    }
+
+    fn apply(mut sut: Self, a: BudgetAct) fails { verify.Refused } {
+        match a {
+            BudgetAct.ChargeInvocation => {
+                if sut.phase != 0u8 { fail verify.Refused {} }
+                sut.last_ok = sut.budget.charge_invocation()
+                sut.last_action = 1u8
+            },
+            BudgetAct.ChargeOperation => {
+                if sut.phase != 0u8 { fail verify.Refused {} }
+                sut.last_ok = sut.budget.charge_operation()
+                sut.last_action = 2u8
+            },
+            BudgetAct.Finish => {
+                if sut.phase != 0u8 { fail verify.Refused {} }
+                sut.phase = 1u8
+                sut.last_action = 3u8
+                sut.last_ok = true
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> BudgetState {
+        BudgetState {
+            phase: sut.phase,
+            invocations: sut.budget.invocations.to_u8(),
+            operations: sut.budget.operations.to_u8(),
+            truncated: sut.budget.truncated,
+            ever_truncated: sut.budget.truncated,
+            last_action: sut.last_action,
+            last_ok: sut.last_ok,
+        }
+    }
+}
+
+/// Deliberately broken SUT over the real budget: `bug` 1 reports a refused
+/// invocation as accepted and overdraws, 2 does the same for operations,
+/// 3 hides truncation, 4 resets counters on finish, 5 clears truncation on
+/// finish.
+pub struct BrokenBudgetSut {
+    pub budget: pdf_inspector.FormWalkBudget,
+    pub phase: u8,
+    pub last_action: u8,
+    pub last_ok: bool,
+    pub bug: u8,
+}
+
+impl verify.Sut<BudgetState, BudgetAct> for BrokenBudgetSut {
+    fn reset(mut sut: Self) {
+        sut.budget = pdf_inspector.FormWalkBudget.with_limits(3u64, 4u64)
+        sut.phase = 0u8
+        sut.last_action = 0u8
+        sut.last_ok = false
+    }
+
+    fn apply(mut sut: Self, a: BudgetAct) fails { verify.Refused } {
+        match a {
+            BudgetAct.ChargeInvocation => {
+                if sut.phase != 0u8 { fail verify.Refused {} }
+                sut.last_ok = sut.budget.charge_invocation()
+                sut.last_action = 1u8
+            },
+            BudgetAct.ChargeOperation => {
+                if sut.phase != 0u8 { fail verify.Refused {} }
+                sut.last_ok = sut.budget.charge_operation()
+                sut.last_action = 2u8
+            },
+            BudgetAct.Finish => {
+                if sut.phase != 0u8 { fail verify.Refused {} }
+                sut.phase = 1u8
+                sut.last_action = 3u8
+                sut.last_ok = true
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> BudgetState {
+        let inv = sut.budget.invocations.to_u8()
+        let ops = sut.budget.operations.to_u8()
+        let tr = sut.budget.truncated
+        let ok = sut.last_ok
+        if sut.bug == 1u8 && sut.last_action == 1u8 && !ok {
+            ok = true
+            inv += 1u8
+        }
+        if sut.bug == 2u8 && sut.last_action == 2u8 && !ok {
+            ok = true
+            ops += 1u8
+        }
+        if sut.bug == 3u8 { tr = false }
+        if sut.bug == 4u8 && sut.last_action == 3u8 {
+            inv = 0u8
+            ops = 0u8
+        }
+        if sut.bug == 5u8 && sut.last_action == 3u8 { tr = false }
+        BudgetState {
+            phase: sut.phase,
+            invocations: inv,
+            operations: ops,
+            truncated: tr,
+            ever_truncated: sut.budget.truncated,
+            last_action: sut.last_action,
+            last_ok: ok,
+        }
+    }
+}

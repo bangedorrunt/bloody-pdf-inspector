@@ -1,0 +1,123 @@
+namespace pdf_inspector.verify.form_budget_model
+
+test "form budget model: exhaustive exploration and conformance over real FormWalkBudget" {
+    let sp = verify.spec<BudgetModel, BudgetState, BudgetAct>(BudgetModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "form_budget_model", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states > 0u64 && edges > 0u64
+    } else {
+        assert false
+    }
+    let sut = new_sut()
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "form_budget_model" })
+    if proof is verify.Proof.Proved { .. } {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "form budget model: planted invocation-overdraw bug is caught" {
+    let mutant = verify.spec<BudgetModel, BudgetState, BudgetAct>(BudgetModel { bug: 1 })
+    let proof = mutant.try_explore(.{ name: "form_budget_model_mutant_inv" }).verdict
+    let verdict = verify.breaks("ignore-invocation-cap", proof, op: .Some("invocation-cap"), kind: .Some(verify.FailureKind.Custom("invocation-overdraw")))
+    verdict.assert_caught()
+}
+
+test "form budget model: planted operation-overdraw bug is caught" {
+    let mutant = verify.spec<BudgetModel, BudgetState, BudgetAct>(BudgetModel { bug: 2 })
+    let proof = mutant.try_explore(.{ name: "form_budget_model_mutant_ops" }).verdict
+    let verdict = verify.breaks("ignore-operation-cap", proof, op: .Some("operation-cap"), kind: .Some(verify.FailureKind.Custom("operation-overdraw")))
+    verdict.assert_caught()
+}
+
+test "form budget model: planted refusal-unmarked bug is caught" {
+    let mutant = verify.spec<BudgetModel, BudgetState, BudgetAct>(BudgetModel { bug: 3 })
+    let proof = mutant.try_explore(.{ name: "form_budget_model_mutant_trunc" }).verdict
+    let verdict = verify.breaks("refusal-unmarked", proof, op: .Some("refusal-marks-truncated"), kind: .Some(verify.FailureKind.Custom("refusal-unmarked")))
+    verdict.assert_caught()
+}
+
+test "form budget model: planted finish-resets-counters bug is caught" {
+    let mutant = verify.spec<BudgetModel, BudgetState, BudgetAct>(BudgetModel { bug: 4 })
+    let proof = mutant.try_explore(.{ name: "form_budget_model_mutant_reset" }).verdict
+    let verdict = verify.breaks("finish-resets-counters", proof, op: .Some("truncated-at-cap"), kind: .Some(verify.FailureKind.Custom("truncated-early")))
+    verdict.assert_caught()
+}
+
+test "form budget model: planted finish-clears-truncated bug is caught" {
+    let mutant = verify.spec<BudgetModel, BudgetState, BudgetAct>(BudgetModel { bug: 5 })
+    let proof = mutant.try_explore(.{ name: "form_budget_model_mutant_clear" }).verdict
+    let verdict = verify.breaks("finish-clears-truncated", proof, op: .Some("truncation-monotonic"), kind: .Some(verify.FailureKind.Custom("truncation-cleared")))
+    verdict.assert_caught()
+}
+
+test "form budget model: honest proof survives the mutation gate" {
+    let honest = verify.spec<BudgetModel, BudgetState, BudgetAct>(BudgetModel { bug: 0 })
+    let proof = honest.try_explore(.{ name: "form_budget_model_honest" }).verdict
+    let verdict = verify.breaks("honest", proof, .{})
+    match verdict {
+        .Survived { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "form budget model: conformance catches a broken SUT that accepts an overdraw" {
+    let sp = verify.spec<BudgetModel, BudgetState, BudgetAct>(BudgetModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "form_budget_model_sut_inv" })
+    let broken = BrokenBudgetSut {
+        budget: pdf_inspector.FormWalkBudget.with_limits(3u64, 4u64),
+        phase: 0u8, last_action: 0u8, last_ok: false, bug: 1u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "form_budget_model_sut_inv" })
+    let verdict = verify.breaks("sut-invocation-overdraw", proof, op: .Some("charge-invocation"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "form budget model: conformance catches a broken SUT that accepts an operation overdraw" {
+    let sp = verify.spec<BudgetModel, BudgetState, BudgetAct>(BudgetModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "form_budget_model_sut_ops" })
+    let broken = BrokenBudgetSut {
+        budget: pdf_inspector.FormWalkBudget.with_limits(3u64, 4u64),
+        phase: 0u8, last_action: 0u8, last_ok: false, bug: 2u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "form_budget_model_sut_ops" })
+    let verdict = verify.breaks("sut-operation-overdraw", proof, op: .Some("charge-operation"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "form budget model: conformance catches a broken SUT that hides truncation" {
+    let sp = verify.spec<BudgetModel, BudgetState, BudgetAct>(BudgetModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "form_budget_model_sut_trunc" })
+    let broken = BrokenBudgetSut {
+        budget: pdf_inspector.FormWalkBudget.with_limits(3u64, 4u64),
+        phase: 0u8, last_action: 0u8, last_ok: false, bug: 3u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "form_budget_model_sut_trunc" })
+    let verdict = verify.breaks("sut-hides-truncation", proof, op: .Some("charge-invocation"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "form budget model: conformance catches a broken SUT that resets counters on finish" {
+    let sp = verify.spec<BudgetModel, BudgetState, BudgetAct>(BudgetModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "form_budget_model_sut_reset" })
+    let broken = BrokenBudgetSut {
+        budget: pdf_inspector.FormWalkBudget.with_limits(3u64, 4u64),
+        phase: 0u8, last_action: 0u8, last_ok: false, bug: 4u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "form_budget_model_sut_reset" })
+    let verdict = verify.breaks("sut-resets-counters", proof, op: .Some("finish"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
+
+test "form budget model: conformance catches a broken SUT that clears truncation on finish" {
+    let sp = verify.spec<BudgetModel, BudgetState, BudgetAct>(BudgetModel { bug: 0 })
+    let found = sp.try_explore(.{ name: "form_budget_model_sut_clear" })
+    let broken = BrokenBudgetSut {
+        budget: pdf_inspector.FormWalkBudget.with_limits(3u64, 4u64),
+        phase: 0u8, last_action: 0u8, last_ok: false, bug: 5u8,
+    }
+    let proof = sp.try_conform(found.space, mut broken, .{ name: "form_budget_model_sut_clear" })
+    let verdict = verify.breaks("sut-clears-truncation", proof, op: .Some("finish"), kind: .Some(verify.FailureKind.ConformDrift))
+    verdict.assert_caught()
+}
