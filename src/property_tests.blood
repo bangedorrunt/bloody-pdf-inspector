@@ -225,3 +225,126 @@ test "property: reading order preserves every item exactly once" {
         emitted == count && unique.len() == count
     }
 }
+
+test "property: arbitrary bytes never trap the PDF loader or processor" {
+    verify.property(seed: 109, trials: 60) { mut t =>
+        let n: u64 = t.uint_span(0u64, 160u64)
+        let raw: Vec<u8> = t.bytes(n)
+        let ok: bool = true
+        let load_res: Result<PdfDoc, PdfError> = try { .Ok(load_pdf_mem(raw.clone())?) } catch { e => .Err(e) }
+        match load_res {
+            .Ok(d0) => {
+                let d = d0
+                let det = detect_from_document(mut d, DetectionConfig.default())
+                if det.page_count > 1000000u32 { ok = false }
+            },
+            .Err(_) => {},
+        }
+        let proc_res: Result<PdfProcessResult, PdfError> = try { .Ok(process_pdf_mem(raw)?) } catch { e => .Err(e) }
+        match proc_res {
+            .Ok(r) => { if r.page_count > 1000000u32 { ok = false } },
+            .Err(_) => {},
+        }
+        ok
+    }
+}
+
+test "property: truncated and mutated PDFs return typed results without trapping" {
+    provide { std.sys.SystemFs } {
+        let base: Vec<u8> = std.sys.Fs.read("fixtures/synth/form_text.pdf")?
+        verify.property(seed: 110, trials: 60) { mut t =>
+            let cut: u64 = t.uint_span(0u64, base.len())
+            let raw: Vec<u8> = []
+            for i in 0..cut { raw.push(base[i]) }
+            let ok: bool = true
+            let res: Result<PdfProcessResult, PdfError> = try { .Ok(process_pdf_mem(raw)?) } catch { e => .Err(e) }
+            match res {
+                .Ok(r) => { if r.page_count > 1000000u32 { ok = false } },
+                .Err(_) => {},
+            }
+            let mutated: Vec<u8> = []
+            for i in 0..base.len() { mutated.push(base[i]) }
+            if mutated.len() > 0u64 {
+                let pos: u64 = t.uint_span(0u64, mutated.len() - 1u64)
+                let val: u8 = t.uint_span(0u64, 255u64).to_u8()
+                mutated[pos] = val
+            }
+            let res2: Result<PdfProcessResult, PdfError> = try { .Ok(process_pdf_mem(mutated)?) } catch { e => .Err(e) }
+            match res2 {
+                .Ok(r) => { if r.page_count > 1000000u32 { ok = false } },
+                .Err(_) => {},
+            }
+            ok
+        }
+    }
+}
+
+test "property: malformed ToUnicode CMaps never trap" {
+    verify.property(seed: 111, trials: 80) { mut t =>
+        let n: u64 = t.uint_span(0u64, 200u64)
+        let raw: Vec<u8> = t.bytes(n)
+        let parsed = parse_cmap(raw)
+        let ok: bool = true
+        if parsed is .Some(cmap) {
+            let bytes: Vec<u8> = t.bytes(t.uint_span(0u64, 40u64))
+            let _ = cmap.decode(bytes)
+            let _ = cmap.lookup(t.uint_span(0u64, 65535u64).to_u16())
+        }
+        ok
+    }
+}
+
+priv fn prop_build_pdf(objects: Vec<str>) -> Vec<u8> {
+    let out = "%PDF-1.4\n"
+    let offsets: Vec<u64> = []
+    for i in 0..objects.len() {
+        offsets.push(out.len())
+        std.text.push_u64(mut out, i + 1u64)
+        out.push(" 0 obj\n")
+        out.push(objects[i])
+        out.push("\nendobj\n")
+    }
+    let xref_pos = out.len()
+    out.push("xref\n0 ")
+    std.text.push_u64(mut out, objects.len() + 1u64)
+    out.push("\n0000000000 65535 f \n")
+    for i in 0..offsets.len() {
+        std.text.push_u64_pad_start(mut out, offsets[i], 10u64, std.text.Char(48u32))
+        out.push(" 00000 n \n")
+    }
+    out.push("trailer\n<< /Size ")
+    std.text.push_u64(mut out, objects.len() + 1u64)
+    out.push(" /Root 1 0 R >>\nstartxref\n")
+    std.text.push_u64(mut out, xref_pos)
+    out.push("\n%%EOF\n")
+    std.bytes.of_str(out)
+}
+
+test "property: hostile PDF structures return typed errors without trapping" {
+    let deep = ""
+    for _ in 0..300u64 { deep.push("[") }
+    deep.push("1")
+    for _ in 0..300u64 { deep.push("]") }
+    let deep_dict = ""
+    for _ in 0..300u64 { deep_dict.push("<< /A ") }
+    deep_dict.push("1")
+    for _ in 0..300u64 { deep_dict.push(" >>") }
+    let objs: Vec<str> = []
+    objs.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objs.push("<< /Type /Pages /Kids [3 0 R] /Count -1 >>")
+    objs.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 -612 -792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>")
+    objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /Broken /FirstChar -5 /LastChar 999999 /Widths [1 2 3] /ToUnicode 6 0 R >>")
+    objs.push("<< /Length -10 >>\nstream\nBT /F1 12 Tf 72 700 Td (Hello) Tj ET\nendstream")
+    objs.push("<< /Length 999999 >>\nstream\nbeginbfchar\n<00> <0041>\nendstream")
+    objs.push("<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] /Length 999999999 >>\nstream\nq\nendstream")
+    objs.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Fm 7 0 R >> >> /Contents 8 0 R >>")
+    objs.push("<< /Length 20 >>\nstream\n/Fm Do $deep $deep_dict\nendstream")
+    let data = prop_build_pdf(objs)
+    let ok: bool = true
+    let res: Result<PdfProcessResult, PdfError> = try { .Ok(process_pdf_mem(data)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(r) => { if r.page_count > 1000000u32 { ok = false } },
+        .Err(_) => {},
+    }
+    assert ok
+}
