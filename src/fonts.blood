@@ -1082,7 +1082,21 @@ pub fn parse_font(mut d: PdfDoc, resource_name: str, font_id: pdf.ObjId) -> Font
             }
         }
     }
-    f.space_width = if f.widths.lookup(32u16) is .Some(w) { w } else { 250 }
+    let space_width: u16 = 0u16
+    if f.widths.lookup(32u16) is .Some(w) { space_width = w }
+    if space_width == 0u16 {
+        if f.widths.len() > 0 && std.f32.abs(f.units_scale - 0.001) > 0.0005 {
+            let keys = f.widths.keys_view()
+            let sum: u64 = 0
+            for i in 0..keys.len() { sum += (f.widths.lookup(keys[i]) ?? 0u16).to_u64() }
+            let avg = sum.to_f32() / keys.len().to_f32()
+            let est = avg * 0.45
+            space_width = if est < 1.0 { 1u16 } else { est.to_u16() }
+        } else {
+            space_width = 250u16
+        }
+    }
+    f.space_width = space_width
 
     // ToUnicode CMap and program fallback for simple fonts.
     let primary_opt: Option<ToUnicodeCMap> = .None
