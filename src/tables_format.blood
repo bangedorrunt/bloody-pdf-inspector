@@ -105,6 +105,7 @@ pub fn format_toc_as_list(cells: [Vec<str>], footnotes: [str]) -> str {
                 title.push(c)
             }
         }
+        title = trim_trailing_leader(title)
         if title.len() == 0 && trailing is .None { continue }
         if title.len() > 0 { output.push(title) }
         if trailing is .Some(page) {
@@ -121,6 +122,19 @@ pub fn format_toc_as_list(cells: [Vec<str>], footnotes: [str]) -> str {
         }
     }
     output
+}
+
+priv fn trim_trailing_leader(title: str) -> str {
+    let chars: Vec<std.text.Char> = []
+    for c in title.chars() { chars.push(c) }
+    let end = chars.len()
+    while end > 0u64 {
+        let c = chars[end - 1u64]
+        if c == 32u32 || c == 46u32 || c == 0x2026u32 || c == 9u32 { end -= 1u64 } else { break }
+    }
+    let out = ""
+    for i in 0..end { std.text.push_char(mut out, chars[i]) }
+    out
 }
 
 priv fn tables_trim_leader_start(s: str) -> str {
