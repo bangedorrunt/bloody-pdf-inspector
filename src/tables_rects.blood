@@ -86,27 +86,61 @@ pub fn grid_span(lo: f32, hi: f32, cell: f32) -> Option<(i32, i32)> {
     .Some((a, b))
 }
 
-pub fn union_bucket_pairs(mut uf: UnionFind, rects: [(f32, f32, f32, f32)], bucket: [u64], tolerance: f32) {
+priv fn union_bucket_pairs_expanded(mut uf: UnionFind, lefts: [f32], rights: [f32], bottoms: [f32], tops: [f32], bucket: [u64]) {
     let m = bucket.len()
     let pairs: u64 = 0
     let a: u64 = 0
     while a < m {
         let i = bucket[a]
-        if uf.component_size(i) >= MAX_CLUSTER_RECTS { a += 1; continue }
+        let root_i = uf.find(i)
+        if uf.size[root_i] >= MAX_CLUSTER_RECTS { a += 1; continue }
+        let a_left = lefts[i]
+        let a_right = rights[i]
+        let a_bottom = bottoms[i]
+        let a_top = tops[i]
         let b = a + 1
         while b < m {
             if pairs >= MAX_CLUSTER_PAIRS_PER_CELL { return }
             let j = bucket[b]
-            if uf.component_size(j) >= MAX_CLUSTER_RECTS { b += 1; continue }
+            let root_j = uf.find(j)
+            if uf.size[root_j] >= MAX_CLUSTER_RECTS { b += 1; continue }
             pairs += 1
-            if rects_overlap(rects[i], rects[j], tolerance) {
-                uf.union(i, j)
-                if uf.component_size(i) >= MAX_CLUSTER_RECTS { break }
+            if !(a_right < lefts[j] || rights[j] < a_left || a_top < bottoms[j] || tops[j] < a_bottom) {
+                if root_j != root_i {
+                    let new_size = uf.size[root_i] + uf.size[root_j]
+                    if uf.rank[root_i] < uf.rank[root_j] {
+                        uf.parent[root_i] = root_j
+                        uf.size[root_j] = new_size
+                        root_i = root_j
+                    } else if uf.rank[root_i] > uf.rank[root_j] {
+                        uf.parent[root_j] = root_i
+                        uf.size[root_i] = new_size
+                    } else {
+                        uf.parent[root_j] = root_i
+                        uf.size[root_i] = new_size
+                        uf.rank[root_i] += 1
+                    }
+                }
+                if uf.size[root_i] >= MAX_CLUSTER_RECTS { break }
             }
             b += 1
         }
         a += 1
     }
+}
+
+pub fn union_bucket_pairs(mut uf: UnionFind, rects: [(f32, f32, f32, f32)], bucket: [u64], tolerance: f32) {
+    let lefts: Vec<f32> = []
+    let rights: Vec<f32> = []
+    let bottoms: Vec<f32> = []
+    let tops: Vec<f32> = []
+    for r in rects {
+        lefts.push(r.0 - tolerance)
+        rights.push(r.0 + r.2 + tolerance)
+        bottoms.push(r.1 - tolerance)
+        tops.push(r.1 + r.3 + tolerance)
+    }
+    union_bucket_pairs_expanded(mut uf, lefts, rights, bottoms, tops, bucket)
 }
 
 pub fn union_rect_against_bands(mut uf: UnionFind, rects: [(f32, f32, f32, f32)], i: u64, bands: [(i32, Vec<u64>)], lo: i32, hi: i32, tolerance: f32) {
@@ -142,6 +176,16 @@ pub fn cluster_rects(rects: [(f32, f32, f32, f32)], tolerance: f32, min_size: u6
     let n = rects.len()
     let uf = UnionFind.new(n)
     let cell = std.f32.max(CLUSTER_GRID_CELL, tolerance * 4.0)
+    let exp_left: Vec<f32> = []
+    let exp_right: Vec<f32> = []
+    let exp_bottom: Vec<f32> = []
+    let exp_top: Vec<f32> = []
+    for r in rects {
+        exp_left.push(r.0 - tolerance)
+        exp_right.push(r.0 + r.2 + tolerance)
+        exp_bottom.push(r.1 - tolerance)
+        exp_top.push(r.1 + r.3 + tolerance)
+    }
     let grid: Map<(i32, i32), u64> = Map.new()
     let buckets: Vec<Vec<u64>> = []
     let large: Vec<u64> = []
@@ -174,8 +218,7 @@ pub fn cluster_rects(rects: [(f32, f32, f32, f32)], tolerance: f32, min_size: u6
     let y_index: Map<i32, u64> = Map.new()
     for key in keys {
         let bi = grid.get(key) ?? 0
-        let bucket = buckets[bi].clone()
-        union_bucket_pairs(mut uf, rects, bucket, tolerance)
+        union_bucket_pairs_expanded(mut uf, exp_left, exp_right, exp_bottom, exp_top, buckets[bi])
         if y_index.lookup(key.1) is .Some(yi) {
             keys_by_y[yi].1.push(key.0)
         } else {
@@ -243,9 +286,9 @@ pub fn cluster_rects(rects: [(f32, f32, f32, f32)], tolerance: f32, min_size: u6
             }
         }
     }
-    for bucket in large_x { union_bucket_pairs(mut uf, rects, bucket.1, tolerance) }
-    for bucket in large_y { union_bucket_pairs(mut uf, rects, bucket.1, tolerance) }
-    for bucket in large_coarse_y { union_bucket_pairs(mut uf, rects, bucket.1, tolerance) }
+    for bucket in large_x { union_bucket_pairs_expanded(mut uf, exp_left, exp_right, exp_bottom, exp_top, bucket.1) }
+    for bucket in large_y { union_bucket_pairs_expanded(mut uf, exp_left, exp_right, exp_bottom, exp_top, bucket.1) }
+    for bucket in large_coarse_y { union_bucket_pairs_expanded(mut uf, exp_left, exp_right, exp_bottom, exp_top, bucket.1) }
     let tall_n = large.len() - wide.len() - dual.len()
     let cross_n = (wide.len() + dual.len()) * tall_n + dual.len() * wide.len()
     if cross_n > 0 && cross_n <= MAX_CLUSTER_PAIRS_PER_CELL {
@@ -1540,14 +1583,14 @@ pub fn has_external_segmented_bar_labels(items: [TextItem], page: u32, geometry:
     labeled_rows >= 2 && labeled_rows * 2 >= geometry.row_bands.len()
 }
 
-priv fn tables_numeric_or_empty(items: [TextItem], page: u32, r: (f32, f32, f32, f32)) -> bool {
+priv fn tables_numeric_or_empty(items: [TextItem], r: (f32, f32, f32, f32)) -> bool {
     let rx = r.0
     let ry = r.1
     let rw = r.2
     let rh = r.3
     for it in items {
         let cx = it.x + it.width / 2.0
-        if it.page == page && cx >= rx && cx <= rx + rw && it.y >= ry && it.y <= ry + rh {
+        if cx >= rx && cx <= rx + rw && it.y >= ry && it.y <= ry + rh {
             let t = it.text.trim()
             if t.len() == 0 { continue }
             let data: u64 = 0
@@ -1562,10 +1605,14 @@ priv fn tables_numeric_or_empty(items: [TextItem], page: u32, r: (f32, f32, f32,
     true
 }
 
-priv fn tables_bar_family(items: [TextItem], group_rects: [(f32, f32, f32, f32)], page: u32, vertical: bool) -> bool {
+priv fn tables_bar_family(items: [TextItem], group_rects: [(f32, f32, f32, f32)], vertical: bool) -> bool {
+    let tried: Map<u32, bool> = Map.new()
     for anchor in group_rects {
         let bw = if vertical { anchor.2 } else { anchor.3 }
         if bw <= 0.0 { continue }
+        let key = std.f32.to_bits(bw)
+        if tried.lookup(key) is .Some(_) { continue }
+        tried.insert(key, true)
         let family: Vec<(f32, f32, f32, f32)> = []
         for r in group_rects {
             let breadth = if vertical { r.2 } else { r.3 }
@@ -1576,14 +1623,44 @@ priv fn tables_bar_family(items: [TextItem], group_rects: [(f32, f32, f32, f32)]
         }
         if family.len() < 4 { continue }
         let positions: Vec<f32> = []
+        let has_nan_pos = false
         for r in family {
             let p = if vertical { r.0 } else { r.1 }
-            let exists = false
-            for q in positions { if std.f32.abs(q - p) <= 2.0 { exists = true; break } }
-            if !exists { positions.push(p) }
+            if std.f32.is_nan(p) { has_nan_pos = true; break }
+        }
+        if has_nan_pos {
+            for r in family {
+                let p = if vertical { r.0 } else { r.1 }
+                let exists = false
+                for q in positions { if std.f32.abs(q - p) <= 2.0 { exists = true; break } }
+                if !exists { positions.push(p) }
+            }
+            positions.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        } else {
+            for r in family {
+                let p = if vertical { r.0 } else { r.1 }
+                let lo: u64 = 0
+                let hi: u64 = positions.len()
+                while lo < hi {
+                    let mid = (lo + hi) / 2
+                    if positions[mid] < p { lo = mid + 1 } else { hi = mid }
+                }
+                let exists = false
+                if lo > 0 && std.f32.abs(positions[lo - 1] - p) <= 2.0 { exists = true }
+                if !exists && lo < positions.len() && std.f32.abs(positions[lo] - p) <= 2.0 { exists = true }
+                if !exists {
+                    positions.push(p)
+                    let k = positions.len() - 1
+                    while k > 0 && positions[k - 1] > positions[k] {
+                        let tmp = positions[k - 1]
+                        positions[k - 1] = positions[k]
+                        positions[k] = tmp
+                        k -= 1
+                    }
+                }
+            }
         }
         if positions.len() < 2 { continue }
-        positions.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
         let min_gap: f32 = std.f32.INFINITY
         for i in 0..(positions.len() - 1) {
             let gap = positions[i + 1] - positions[i] - bw
@@ -1599,32 +1676,79 @@ priv fn tables_bar_family(items: [TextItem], group_rects: [(f32, f32, f32, f32)]
         }
         if len_max < len_min * 1.3 { continue }
         let matched: u64 = 0
+        let need_matched = family.len() * 3
+        let has_nan_along = false
         for r in family {
-            let rp = if vertical { r.0 } else { r.1 }
-            let ra = if vertical { r.1 } else { r.0 }
-            let rl = if vertical { r.3 } else { r.2 }
-            let has_match = false
-            for s in family {
-                let sp = if vertical { s.0 } else { s.1 }
-                let sa = if vertical { s.1 } else { s.0 }
-                let sl = if vertical { s.3 } else { s.2 }
-                if std.f32.abs(sp - rp) > 2.0 && std.f32.abs(sa - ra) <= 3.0 && std.f32.abs(sl - rl) <= 3.0 {
-                    has_match = true
-                    break
-                }
-            }
-            if has_match { matched += 1 }
+            let a = if vertical { r.1 } else { r.0 }
+            if std.f32.is_nan(a) { has_nan_along = true; break }
         }
-        if matched * 5 >= family.len() * 3 { continue }
+        if has_nan_along {
+            for r in family {
+                let rp = if vertical { r.0 } else { r.1 }
+                let ra = if vertical { r.1 } else { r.0 }
+                let rl = if vertical { r.3 } else { r.2 }
+                let has_match = false
+                for s in family {
+                    let sp = if vertical { s.0 } else { s.1 }
+                    let sa = if vertical { s.1 } else { s.0 }
+                    let sl = if vertical { s.3 } else { s.2 }
+                    if std.f32.abs(sp - rp) > 2.0 && std.f32.abs(sa - ra) <= 3.0 && std.f32.abs(sl - rl) <= 3.0 {
+                        has_match = true
+                        break
+                    }
+                }
+                if has_match { matched += 1 }
+            }
+        } else {
+            let order: Vec<u64> = []
+            for i in 0..family.len() { order.push(i) }
+            order.sort_by { a, b =>
+                let aa = if vertical { family[a].1 } else { family[a].0 }
+                let ab = if vertical { family[b].1 } else { family[b].0 }
+                if aa < ab { .Less } else if aa > ab { .Greater } else { .Equal }
+            }
+            for ri in 0..family.len() {
+                let r = family[ri]
+                let rp = if vertical { r.0 } else { r.1 }
+                let ra = if vertical { r.1 } else { r.0 }
+                let rl = if vertical { r.3 } else { r.2 }
+                let lo: u64 = 0
+                let hi: u64 = order.len()
+                while lo < hi {
+                    let mid = (lo + hi) / 2
+                    let a = if vertical { family[order[mid]].1 } else { family[order[mid]].0 }
+                    if a < ra - 3.0 { lo = mid + 1 } else { hi = mid }
+                }
+                let has_match = false
+                let k = lo
+                while k < order.len() {
+                    let s = family[order[k]]
+                    let sa = if vertical { s.1 } else { s.0 }
+                    if sa > ra + 3.0 { break }
+                    let sp = if vertical { s.0 } else { s.1 }
+                    let sl = if vertical { s.3 } else { s.2 }
+                    if std.f32.abs(sp - rp) > 2.0 && std.f32.abs(sa - ra) <= 3.0 && std.f32.abs(sl - rl) <= 3.0 {
+                        has_match = true
+                        break
+                    }
+                    k += 1
+                }
+                if has_match { matched += 1 }
+                if matched * 5 >= need_matched { break }
+            }
+        }
+        if matched * 5 >= need_matched { continue }
         let numeric_count: u64 = 0
-        for r in family { if tables_numeric_or_empty(items, page, r) { numeric_count += 1 } }
+        for r in family { if tables_numeric_or_empty(items, r) { numeric_count += 1 } }
         if numeric_count * 3 >= family.len() * 2 { return true }
     }
     false
 }
 
 pub fn has_chart_bar_signature(items: [TextItem], group_rects: [(f32, f32, f32, f32)], page: u32) -> bool {
-    tables_bar_family(items, group_rects, page, true) || tables_bar_family(items, group_rects, page, false)
+    let page_items: Vec<TextItem> = []
+    for it in items { if it.page == page { page_items.push(it.clone()) } }
+    tables_bar_family(page_items, group_rects, true) || tables_bar_family(page_items, group_rects, false)
 }
 
 pub fn is_chart_bar_cluster(items: [TextItem], group_rects: [(f32, f32, f32, f32)], page: u32) -> bool {

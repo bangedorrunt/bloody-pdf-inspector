@@ -33,7 +33,7 @@ pub fn font_size_rarity(font_size: f32, stats: FontStats) -> f32 {
     1.0 - (count.to_f32() / stats.total_lines.to_f32())
 }
 
-pub fn calculate_font_stats_from_items(items: Vec<TextItem>) -> FontStats {
+pub fn calculate_font_stats_from_items(items: [TextItem]) -> FontStats {
     let counts: Vec<(i32, u64)> = []
     for i in 0..items.len() {
         let it = items[i]

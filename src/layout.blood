@@ -678,7 +678,7 @@ pub fn layout_page_number_context_masks(
     (contextual, explicit_folio)
 }
 
-pub fn layout_page_number_removal_mask(items: Vec<TextItem>, document_page_count: u64) -> Vec<bool> {
+pub fn layout_page_number_removal_mask(items: [TextItem], document_page_count: u64) -> Vec<bool> {
     let candidate_values: Vec<Option<u32>> = []
     for i in 0..items.len() { candidate_values.push(layout_page_number_value(items[i])) }
     let (contextual, explicit_folio) = layout_page_number_context_masks(items, candidate_values.clone(), document_page_count)
@@ -694,7 +694,7 @@ pub fn filter_markdown_page_numbers_with_removed_pages(
     items: Vec<TextItem>,
     document_page_count: u32,
 ) -> (Vec<TextItem>, Vec<u32>, Vec<bool>) {
-    let remove = layout_page_number_removal_mask(items.clone(), document_page_count.to_u64())
+    let remove = layout_page_number_removal_mask(items, document_page_count.to_u64())
     let removed_pages: Vec<u32> = []
     let kept: Vec<TextItem> = []
     for i in 0..items.len() {
@@ -1210,7 +1210,7 @@ pub fn group_into_lines_with_thresholds_and_regions_impl(
         for item in items {
             if item.page.to_u64() > observed_page_count { observed_page_count = item.page.to_u64() }
         }
-        let remove = layout_page_number_removal_mask(items.clone(), observed_page_count)
+        let remove = layout_page_number_removal_mask(items, observed_page_count)
         for i in 0..items.len() {
             if !remove[i] { filtered_items.push(items[i].clone()) }
         }

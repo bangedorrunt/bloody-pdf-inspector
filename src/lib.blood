@@ -59,16 +59,16 @@ priv fn has_data_table(tables: Vec<Table>) -> bool {
 
 priv fn compute_layout_complexity(items: Vec<TextItem>, rects: Vec<PdfRect>, lines: Vec<PdfLine>) -> LayoutComplexity {
     let page_chart_regions: Map<u32, Vec<(f32, f32, f32, f32)>> = Map.new()
-    let pairs = chart_regions_by_page(items.clone(), rects.clone(), lines.clone())
+    let pairs = chart_regions_by_page(items, rects, lines)
     for pair in pairs { page_chart_regions.insert(pair.0, pair.1.clone()) }
-    compute_layout_complexity_with_chart_regions(items.clone(), items, rects, lines, page_chart_regions)
+    compute_layout_complexity_with_chart_regions(items, items, rects, lines, page_chart_regions)
 }
 
 priv fn compute_layout_complexity_with_chart_regions(
-    items: Vec<TextItem>,
-    column_items: Vec<TextItem>,
-    rects: Vec<PdfRect>,
-    lines: Vec<PdfLine>,
+    items: [TextItem],
+    column_items: [TextItem],
+    rects: [PdfRect],
+    lines: [PdfLine],
     page_chart_regions: Map<u32, Vec<(f32, f32, f32, f32)>>,
 ) -> LayoutComplexity {
     let seen_pages: Vec<u32> = []
@@ -77,7 +77,7 @@ priv fn compute_layout_complexity_with_chart_regions(
         if !contains_page(seen_pages, p) { seen_pages.push(p) }
     }
     seen_pages.sort()
-    let font_stats = calculate_font_stats_from_items(items.clone())
+    let font_stats = calculate_font_stats_from_items(items)
     let base_size = font_stats.most_common_size
 
     let pages_with_tables: Vec<u32> = []
@@ -388,7 +388,7 @@ priv fn process_document(mut d: PdfDoc, options: PdfOptions) -> Result<PdfProces
         }
     }
 
-    let quality = analyze_text_quality_full(selected_items.clone())
+    let quality = analyze_text_quality_full(selected_items)
     merge_reasons(mut reasons, quality.reasons_by_page.clone())
     merge_reasons(mut encoding_reasons, quality.reasons_by_page)
 
@@ -402,10 +402,10 @@ priv fn process_document(mut d: PdfDoc, options: PdfOptions) -> Result<PdfProces
         if st.unmapped > 0 { cmap_unmapped = true }
     }
 
-    let chart_pairs = chart_regions_by_page(selected_items.clone(), selected_rects.clone(), selected_lines.clone())
+    let chart_pairs = chart_regions_by_page(selected_items, selected_rects, selected_lines)
     let chart_regions: Map<u32, Vec<(f32, f32, f32, f32)>> = Map.new()
     for pair in chart_pairs { chart_regions.insert(pair.0, pair.1.clone()) }
-    let layout = compute_layout_complexity_with_chart_regions(selected_items.clone(), layout_items, selected_rects.clone(), selected_lines.clone(), chart_regions.clone())
+    let layout = compute_layout_complexity_with_chart_regions(selected_items, layout_items, selected_rects, selected_lines, chart_regions.clone())
     let (struct_roles, struct_tables) = structure_context(mut d)
     let markdown: Option<str> = .None
     if !(options.mode is .Analyze) {
@@ -642,9 +642,9 @@ pub fn extract_pages_markdown_mem(buffer: [u8], pages: Option<Vec<u32>>) -> Resu
         .Ok(doc) => {
             let page_count = doc.pages.len().to_u32()
             let all = extract_document(mut doc, .None)
-            let quality = analyze_text_quality_full(all.items.clone())
+            let quality = analyze_text_quality_full(all.items)
             let (filtered_items, removed_pages, removal_mask) = filter_markdown_page_numbers_with_removed_pages(all.items.clone(), page_count)
-            let chart_pairs = chart_regions_by_page(all.items.clone(), all.rects.clone(), all.lines.clone())
+            let chart_pairs = chart_regions_by_page(all.items, all.rects, all.lines)
             let chart_regions: Map<u32, Vec<(f32, f32, f32, f32)>> = Map.new()
             for pair in chart_pairs { chart_regions.insert(pair.0, pair.1.clone()) }
             let font_stats = calculate_font_stats_from_items(filtered_items)
@@ -660,7 +660,7 @@ pub fn extract_pages_markdown_mem(buffer: [u8], pages: Option<Vec<u32>>) -> Resu
                 for p in 0..page_count { requested.push(p) }
             }
 
-            let all_layout = compute_layout_complexity_with_chart_regions(all.items.clone(), filtered_items, all.rects.clone(), all.lines.clone(), chart_regions.clone())
+            let all_layout = compute_layout_complexity_with_chart_regions(all.items, filtered_items, all.rects, all.lines, chart_regions.clone())
             let layout_tables = all_layout.pages_with_tables.clone()
             let layout_columns = all_layout.pages_with_columns.clone()
             let layout_complex = all_layout.is_complex
