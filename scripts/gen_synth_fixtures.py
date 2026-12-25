@@ -166,4 +166,85 @@ write('link.pdf', build_pdf([
     (6, stream_obj(b'BT /F1 12 Tf 72 700 Td (Link text) Tj ET')),
     (7, b'<< /Type /Annot /Subtype /Link /Rect [72 700 200 720] /A << /S /URI /URI (https://example.com) >> >>'),
 ]))
+
+# Type0 font with a CIDToGIDMap stream: the TrueType program's cmap maps
+# Unicode->GID, so the program fallback must be repaired through the
+# CIDToGIDMap (CID->GID->Unicode) rather than read as GID->Unicode.
+def minimal_ttf(pairs, num_glyphs):
+    import struct, math
+    segs = []
+    for cp, gid in sorted(pairs):
+        if segs and cp == segs[-1][1] + 1 and gid == segs[-1][2] + (cp - segs[-1][0]):
+            segs[-1] = (segs[-1][0], cp, segs[-1][2])
+        else:
+            segs.append((cp, cp, gid))
+    segs.append((0xFFFF, 0xFFFF, 0))
+    n = len(segs)
+    end_codes = b''.join(struct.pack('>H', e) for _, e, _ in segs)
+    start_codes = b''.join(struct.pack('>H', s) for s, _, _ in segs)
+    deltas = b''.join(struct.pack('>H', (g - s) & 0xFFFF) for s, _, g in segs)
+    range_offsets = b'\x00\x00' * n
+    entry_selector = int(math.floor(math.log2(n)))
+    search_range = 2 * (1 << entry_selector)
+    range_shift = 2 * n - search_range
+    sub = struct.pack('>HHHHHHH', 4, 16 + 8 * n, 0, 2 * n, search_range, entry_selector, range_shift)
+    sub += end_codes + b'\x00\x00' + start_codes + deltas + range_offsets
+    cmap = struct.pack('>HHHHI', 0, 1, 3, 1, 12) + sub
+    maxp = struct.pack('>IH', 0x00010000, num_glyphs) + b'\x00' * 26
+    tables = [(b'cmap', cmap), (b'maxp', maxp)]
+    header = struct.pack('>IHHHH', 0x00010000, len(tables), 0, 0, 0)
+    offset = 12 + 16 * len(tables)
+    records = b''
+    body = b''
+    for tag, data in tables:
+        records += tag + struct.pack('>III', 0, offset, len(data))
+        body += data
+        offset += len(data)
+        while offset % 4:
+            body += b'\x00'
+            offset += 1
+    return header + records + body
+
+import struct as _struct
+_ttf_pairs = [(0x2d, 9), (0x34, 16), (0x2e, 10), (0x31, 13), (0x67, 45), (0x6f, 52), (0x68, 46), (0x6c, 49)]
+_ttf = minimal_ttf(_ttf_pairs, 64)
+_cid_map = [0] * 64
+_cid_map[0x2d] = 9
+_cid_map[0x34] = 16
+_cid_map[0x2e] = 10
+_cid_map[0x31] = 13
+_cid_stream = b''.join(_struct.pack('>H', g) for g in _cid_map)
+_tounicode = b"""/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<0000> <ffff>
+endcodespacerange
+4 beginbfrange
+<002d> <002d> [<002d>]
+<002e> <002e> [<002e>]
+<0031> <0031> [<0031>]
+<0034> <0034> [<0034>]
+endbfrange
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end
+"""
+write('cid_to_gid_map.pdf', build_pdf([
+    (1, b'<< /Type /Catalog /Pages 2 0 R >>'),
+    (2, b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>'),
+    (3, b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 10 0 R >>'),
+    (4, b'<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+Test /Encoding /Identity-H /DescendantFonts [5 0 R] /ToUnicode 9 0 R >>'),
+    (5, b'<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEF+Test /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 6 0 R /CIDToGIDMap 8 0 R /DW 500 /W [0 [500 500]] >>'),
+    (6, b'<< /Type /FontDescriptor /FontName /ABCDEF+Test /Flags 4 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 7 0 R >>'),
+    (7, stream_obj(_ttf, b'/Length1 ' + str(len(_ttf)).encode())),
+    (8, stream_obj(_cid_stream)),
+    (9, stream_obj(_tounicode)),
+    (10, stream_obj(b'BT /F1 12 Tf 72 700 Td <002D0034002E0031> Tj ET')),
+]))
+
 print('wrote synthetic fixtures to', out_dir)

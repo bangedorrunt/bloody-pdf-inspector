@@ -557,7 +557,7 @@ priv fn gap_fill_class(c: u32) -> Option<GapFillClass> {
     .None
 }
 
-priv fn mapped_runs(c: ToUnicodeCMap) -> Vec<(u16, u16)> {
+pub fn ToUnicodeCMap.mapped_runs(c: ToUnicodeCMap) -> Vec<(u16, u16)> {
     let intervals: Vec<(u16, u16)> = []
     for i in 0..c.ranges.len() {
         let r = c.ranges[i]
@@ -625,7 +625,7 @@ priv fn runs_rise_across(c: ToUnicodeCMap, earlier: (u16, u16), later: (u16, u16
 
 priv fn compute_gap_fills(c: ToUnicodeCMap) -> Map<u16, u32> {
     let fills: Map<u16, u32> = Map.new()
-    let runs = mapped_runs(c)
+    let runs = c.mapped_runs()
     let rises: Vec<bool> = []
     for i in 0..runs.len() { rises.push(run_rises(c, runs[i])) }
     let index: u64 = 0

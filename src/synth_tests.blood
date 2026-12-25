@@ -94,3 +94,35 @@ test "synth: inline image classifies scanned with scanned reason" {
         assert det.ocr_reasons_by_page[0].reasons[0] == "scanned"
     }
 }
+
+test "synth: CIDToGIDMap repairs the TrueType program fallback" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("fixtures/synth/cid_to_gid_map.pdf")?
+        let r = process_pdf_mem(data)?
+        let .Some(m) = r.markdown else { assert false; return }
+        assert m.trim() == "-4.1"
+        assert !m.contains("gohl")
+        assert !r.has_encoding_issues
+        assert r.cmap_gaps.len() == 0
+    }
+}
+
+test "synth: CIDToGIDMap repair helpers map CID through GID" {
+    let cmap = ToUnicodeCMap.new()
+    cmap.char_map.insert(9u16, "-")
+    cmap.char_map.insert(16u16, "4")
+    cmap.char_map.insert(45u16, "g")
+    let cid_to_gid: Vec<u16> = []
+    for i in 0..64u64 { cid_to_gid.push(0u16) }
+    cid_to_gid[0x2d] = 9u16
+    cid_to_gid[0x34] = 16u16
+    let .Some(repaired) = build_cmap_with_cid_to_gid_map(cmap, cid_to_gid) else { assert false; return }
+    assert repaired.lookup(0x2du16) is .Some("-")
+    assert repaired.lookup(0x34u16) is .Some("4")
+    assert repaired.lookup(9u16) is .None
+    assert cmap_keyed_by_glyph_index(cmap, cid_to_gid) is .Some(true)
+    let cid_keyed = ToUnicodeCMap.new()
+    cid_keyed.char_map.insert(0x2du16, "-")
+    cid_keyed.char_map.insert(0x34u16, "4")
+    assert cmap_keyed_by_glyph_index(cid_keyed, cid_to_gid) is .Some(false)
+}
