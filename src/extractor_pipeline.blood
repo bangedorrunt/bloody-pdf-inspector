@@ -54,9 +54,14 @@ pub fn apply_bold_from_weight(mut items: Vec<TextItem>, threshold: u16) {
 /// codes the font's own Differences, embedded program or ToUnicode CMap
 /// cannot decode.
 pub fn page_has_gid_fonts(mut d: PdfDoc, page: pdf.PageInfo) -> bool {
+    let cache: Vec<(pdf.ObjId, str, FontInfo)> = []
+    page_has_gid_fonts_cached(mut d, page, mut cache)
+}
+
+pub fn page_has_gid_fonts_cached(mut d: PdfDoc, page: pdf.PageInfo, mut font_cache: Vec<(pdf.ObjId, str, FontInfo)>) -> bool {
     let entries = page_font_entries(mut d, page)
     if entries.len() == 0 { return false }
-    let fonts = build_page_fonts(mut d, page)
+    let fonts = build_page_fonts_cached(mut d, page, mut font_cache)
     let fffd = std.text.from_scalar(0xFFFDu32)
     for i in 0..entries.len() {
         let name = entries[i].0.clone()
@@ -303,6 +308,7 @@ pub fn extract_positioned_text_impl(
     let page_rotations: Map<u32, PageRotation> = Map.new()
     let page_boxes: Map<u32, pdf_inspector.math.PageBox> = Map.new()
     let page_count = d.pages.len()
+    let font_cache: Vec<(pdf.ObjId, str, FontInfo)> = []
     for pi in 0..page_count {
         let page_num = (pi + 1u64).to_u32()
         if page_filter is .Some(f) {
@@ -316,7 +322,7 @@ pub fn extract_positioned_text_impl(
             if !wanted { continue }
         }
         let page = d.pages[pi]
-        let ex = extract_page(mut d, page, page_num, include_invisible)
+        let ex = extract_page_cached(mut d, page, page_num, include_invisible, mut font_cache)
         let coords_rotated = ex.rotation
         let visual_rtl = ex.visual_rtl
         let raw_items = ex.items
@@ -405,7 +411,7 @@ pub fn extract_positioned_text_impl(
                 }
             }
         }
-        if page_has_gid_fonts(mut d, page) { gid_encoded_pages.push(page_num) }
+        if page_has_gid_fonts_cached(mut d, page, mut font_cache) { gid_encoded_pages.push(page_num) }
         if cmap_coverage_enabled {
             for k in 0..page_cmap_stats.len() {
                 let font = page_cmap_stats[k].0.clone()
