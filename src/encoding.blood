@@ -411,6 +411,20 @@ pub fn is_garbage_text(markdown: str) -> bool {
         while run_end < chars.len() && chars[run_end] == ch { run_end += 1 }
         let is_leader = (ch == 46u32 || ch == 95u32 || ch == 0x00B7u32) && run_end - i >= 3
         if !is_leader {
+            // Spaced dot leaders (". . . .") are decorative too: a TOC line
+            // painted as single dots set a space apart is not symbol soup.
+            if (ch == 46u32 || ch == 95u32 || ch == 0x00B7u32) && run_end - i == 1 {
+                let dots: u64 = 1
+                let p: u64 = run_end
+                while p + 1 < chars.len() && chars[p] == 32u32 && chars[p + 1] == ch {
+                    dots += 1
+                    p += 2
+                }
+                if dots >= 3 {
+                    i = p
+                    continue
+                }
+            }
             for j in i..run_end {
                 let rc = chars[j]
                 if rc == 32u32 || rc == 9u32 || rc == 10u32 || rc == 13u32 { continue }
@@ -463,26 +477,7 @@ pub fn is_cid_garbage(text: str) -> bool {
 }
 
 pub fn detect_encoding_issues(markdown: str) -> bool {
-    for c in markdown.chars() {
-        if c == 0xFFFDu32 { return true }
-    }
-    let total_dollars = std.text.count(markdown, "$")
-    if total_dollars > 10 {
-        let letter_dollar_letter: u64 = 0
-        let bytes = markdown
-        let i: u64 = 1
-        while i + 1 < bytes.len() {
-            let b = bytes.byte(i)
-            if b == '$' {
-                let p = bytes.byte(i - 1)
-                let n = bytes.byte(i + 1)
-                if is_ascii_alpha(p) && is_ascii_alpha(n) { letter_dollar_letter += 1 }
-            }
-            i += 1
-        }
-        if letter_dollar_letter > 20 || letter_dollar_letter * 2 > total_dollars { return true }
-    }
-    false
+    detect_encoding_issues_full(markdown)
 }
 
 pub fn is_ascii_alpha(b: u8) -> bool {

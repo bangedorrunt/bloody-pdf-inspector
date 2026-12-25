@@ -564,3 +564,11 @@ test "property: analyze_text_quality_full pages are sorted and reasons non-empty
         ok
     }
 }
+
+test "text_quality: spaced dot leaders are not garbage" {
+    let toc = "Benchmarks . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . ."
+    assert !is_garbage_text(toc)
+    assert !is_cid_garbage(toc)
+    assert !is_garbage_text("Section . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 18")
+    assert is_garbage_text(",&<X ~%5&8-!A ~*(!,-!U (/#!U X ~#/=U 9/%*(!U !(  X (%U-(-/ V %&((8-#&&< *,(6--< %5&8-!( (,(/! #/<5U X º&( >/5 /5&(#(8-!5 *,(6--( *,%@/-A W")
+}

@@ -358,7 +358,7 @@ priv fn process_document(mut d: PdfDoc, options: PdfOptions) -> Result<PdfProces
         }
     }
 
-    let quality = analyze_text_quality(ex.items)
+    let quality = analyze_text_quality_full(ex.items)
     merge_reasons(mut reasons, quality.reasons_by_page)
 
     let cmap_gaps: Vec<FontCMapGaps> = []
@@ -612,7 +612,7 @@ pub fn extract_pages_markdown_mem(buffer: [u8], pages: Option<Vec<u32>>) -> Resu
         .Ok(doc) => {
             let page_count = doc.pages.len().to_u32()
             let all = extract_document(mut doc, .None)
-            let quality = analyze_text_quality(all.items.clone())
+            let quality = analyze_text_quality_full(all.items.clone())
             let (filtered_items, removed_pages, removal_mask) = filter_markdown_page_numbers_with_removed_pages(all.items.clone(), page_count)
             let chart_pairs = chart_regions_by_page(all.items.clone(), all.rects.clone(), all.lines.clone())
             let chart_regions: Map<u32, Vec<(f32, f32, f32, f32)>> = Map.new()

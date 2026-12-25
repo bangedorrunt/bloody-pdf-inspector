@@ -88,12 +88,6 @@ pub struct DocExtraction {
     pub cmap_stats: Vec<(str, CidDecodeStats)>
 }
 
-pub struct TextQualityReport {
-    pub pages_needing_ocr: Vec<u32>
-    pub has_encoding_issues: bool
-    pub reasons_by_page: Vec<PageOcrReasons>
-}
-
 pub fn is_upright(t: TextItem) -> bool {
     let r = std.f32.rem_euclid(t.rotation, 360.0)
     r <= 45.0 || r >= 315.0
@@ -520,35 +514,6 @@ pub fn extract_document_with_invisible(mut d: PdfDoc, page_filter: Option<Vec<u3
     DocExtraction { items: ex.items, rects: ex.rects, lines: ex.lines, cmap_stats: ex.cmap_coverage }
 }
 
-/// Analyze item-level text quality for OCR routing.
-pub fn analyze_text_quality(items: Vec<TextItem>) -> TextQualityReport {
-    let reasons: Vec<PageOcrReasons> = []
-    let pages: Vec<u32> = []
-    for i in 0..items.len() {
-        let it = items[i]
-        if !(it.item_type is .Text) { continue }
-        let text = it.text.trim()
-        if text.len() == 0 { continue }
-        let strong = false
-        if detect_encoding_issues(text) || is_cid_garbage(text) || has_c1_token(text) || has_private_use_run(text) {
-            strong = true
-        }
-        let replacement = false
-        let run: u64 = 0
-        let longest: u64 = 0
-        let repl: u64 = 0
-        for c in text.chars() {
-            if c == 0xFFFDu32 { repl += 1; run += 1; if run > longest { longest = run } } else { run = 0 }
-        }
-        if longest >= 2 || repl >= 3 { replacement = true }
-        if strong || replacement {
-            add_reason(mut reasons, it.page, OCR_REASON_SUSPECTED_GARBLED_TEXT)
-        }
-    }
-    for i in 0..reasons.len() { pages.push(reasons[i].page) }
-    TextQualityReport { pages_needing_ocr: pages, has_encoding_issues: reasons.len() > 0, reasons_by_page: reasons }
-}
-
 pub fn add_reason(mut reasons: Vec<PageOcrReasons>, page: u32, reason: str) {
     for i in 0..reasons.len() {
         if reasons[i].page == page {
@@ -562,27 +527,3 @@ pub fn add_reason(mut reasons: Vec<PageOcrReasons>, page: u32, reason: str) {
     reasons.push(PageOcrReasons { page, reasons: [reason.clone()] })
 }
 
-priv fn has_c1_token(text: str) -> bool {
-    let total: u64 = 0
-    let c1: u64 = 0
-    for c in text.chars() {
-        if c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 { continue }
-        total += 1
-        if is_c1_control(c) { c1 += 1 }
-    }
-    total >= 5 && c1 >= 2 && c1 * 20 >= total
-}
-
-priv fn has_private_use_run(text: str) -> bool {
-    let total: u64 = 0
-    let pu: u64 = 0
-    let run: u64 = 0
-    let longest: u64 = 0
-    for c in text.chars() {
-        if c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 { run = 0; continue }
-        total += 1
-        if is_private_use_char(c) { pu += 1; run += 1; if run > longest { longest = run } } else { run = 0 }
-    }
-    if pu == 0 { return false }
-    longest >= 3 || (total >= 5 && pu >= 2 && pu * 2 >= total)
-}

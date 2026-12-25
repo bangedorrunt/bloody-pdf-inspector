@@ -432,7 +432,8 @@ error because OCR/vision is out of scope.
   tests, 39 pipeline/folio/display-frame tests, plus links, encryption, xref
   repair, form bbox repair, overlong numerals, text quality, bcmaps, ToUnicode,
   fonts, TTF, Type1, math, regions, structure tree, tables, and CLI contract
-  tests.
+  tests. Regression tests cover bfrange array-form sections continuing past
+  `]`, surrogate-pair bfrange bases, and spaced dot leaders in `is_garbage_text`.
 - **Differential harness** (`scripts/diff.sh`): detector, Markdown, JSON schema,
   and exit codes on all 46 fixtures; `--items-json` compared on all 46 fixtures.
 - **Synthetic fixtures** (`fixtures/synth/`): 16 fixtures for LZW, Form text
@@ -455,6 +456,12 @@ error because OCR/vision is out of scope.
   `actualtext_nested.pdf` tests.
 - **`dump_ops` on encrypted PDFs (intentional, better):** the reference binary
   panics (exit 101); Blood returns a graceful error (exit 1).
+- **Spaced dot leaders are decorative (intentional, matches pdf-inspector 1.14.2):**
+  `is_garbage_text` skips runs of three or more `.`/`_`/`·` set a space apart
+  (`. . . .`), so a TOC line such as `Benchmarks . . . . 18` is not symbol soup
+  and does not route the page to OCR. The reference at `fb599f2` counts spaced
+  dots as non-alphanumeric and flags such pages; pdf-inspector 1.14.2 (used by
+  the Rust anydoc reference) does not flag them, and Blood matches 1.14.2.
 - **CLI shape:** Blood ships one binary `pdf_inspector` with `pdf2md`, `detect`,
   and `dump_ops` subcommands; the reference ships three binaries. Flags, JSON
   schemas, exit codes, and error text match the reference. Usage prints
