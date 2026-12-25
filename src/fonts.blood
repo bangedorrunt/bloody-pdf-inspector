@@ -538,7 +538,128 @@ pub fn cid_values_look_like_unicode(mut d: PdfDoc, cid_id: pdf.ObjId) -> bool {
     median >= 0x41u16
 }
 
-priv fn try_remap_subset_cmap(cmap: ToUnicodeCMap, mut d: PdfDoc, font_id: pdf.ObjId) -> Option<ToUnicodeCMap> {
+priv fn cid_to_gid_map(mut d: PdfDoc, cid_id: pdf.ObjId) -> Option<Vec<u16>> {
+    let .Some(obj) = dict_get(mut d, cid_id, "CIDToGIDMap") else { return .None }
+    let rid = pdf.resolve_obj(d.data, mut d.doc, obj) ?? obj
+    match pdf.arena_get(d.doc.arena, rid) {
+        .Stream { .. } => {
+            let .Ok(bytes) = stream_bytes(mut d, rid) else { return .None }
+            if bytes.len() < 2u64 { return .None }
+            let map: Vec<u16> = []
+            let i: u64 = 0
+            while i + 1 < bytes.len() {
+                map.push(bytes[i].to_u16() * 256u16 + bytes[i + 1].to_u16())
+                i += 2
+            }
+            .Some(map)
+        },
+        _ => .None,
+    }
+}
+
+priv fn build_cmap_with_cid_to_gid_map(cmap: ToUnicodeCMap, cid_to_gid: [u16]) -> Option<ToUnicodeCMap> {
+    let new_cmap = ToUnicodeCMap.new()
+    for cid in 0..cid_to_gid.len() {
+        if cid > 0xFFFFu64 { break }
+        let gid = cid_to_gid[cid]
+        if cmap.destination(gid) is .Some(s) {
+            new_cmap.char_map.insert(cid.to_u16(), s.clone())
+        }
+    }
+    if new_cmap.char_map.len() == 0u64 { return .None }
+    new_cmap.code_byte_length = 2u8
+    refresh_gap_fills(mut new_cmap)
+    .Some(new_cmap)
+}
+
+priv fn cmap_keyed_by_glyph_index(cmap: ToUnicodeCMap, cid_to_gid: [u16]) -> Option<bool> {
+    let at_cid: u64 = 0
+    let at_glyph: u64 = 0
+    let checked: u64 = 0
+    for cid in 0..cid_to_gid.len() {
+        if cid > 0xFFFFu64 || checked >= 1024u64 { break }
+        let gid = cid_to_gid[cid]
+        if gid == 0u16 || gid == cid.to_u16() { continue }
+        checked += 1
+        if cmap.lookup(cid.to_u16()) is .Some(t) {
+            if t.len() > 0 && !t.contains("\u{FFFD}") { at_cid += 1 }
+        }
+        if cmap.lookup(gid) is .Some(t) {
+            if t.len() > 0 && !t.contains("\u{FFFD}") { at_glyph += 1 }
+        }
+    }
+    if at_glyph > at_cid { return .Some(true) }
+    if at_cid > at_glyph { return .Some(false) }
+    .None
+}
+
+priv fn cmap_chars_reading_as(text: str) -> Vec<u32> {
+    let chars: Vec<u32> = []
+    for c in text.chars() { chars.push(char_u32(c)) }
+    if chars.len() == 1u64 { return chars }
+    let spelled = expand_ligatures(text)
+    let out: Vec<u32> = []
+    for lig in 0xFB00u32..=0xFB06u32 {
+        let s = std.text.from_scalar(lig)
+        if expand_ligatures(s) == spelled { out.push(lig) }
+    }
+    out
+}
+
+priv fn glyph_name_reads_as(name: str, text: str) -> bool {
+    let .Some(named) = glyph_name_to_string(name) else { return false }
+    expand_ligatures(named) == expand_ligatures(text)
+}
+
+priv fn glyph_reads_as(program: [u8], gid: u16, text: str) -> bool {
+    let chars = cmap_chars_reading_as(text)
+    for i in 0..chars.len() {
+        if ttf_cmap_lookup(program, chars[i]) is .Some(g) {
+            if g == gid { return true }
+        }
+    }
+    if ttf_glyph_name(program, gid) is .Some(name) {
+        if glyph_name_reads_as(name, text) { return true }
+    }
+    false
+}
+
+priv fn count_cmap_agreeing(cmap: ToUnicodeCMap, program: [u8], max_gid: u16) -> u64 {
+    let count: u64 = 0
+    let seen: u64 = 0
+    let runs = cmap.mapped_runs()
+    for ri in 0..runs.len() {
+        if seen >= 1024u64 { break }
+        let run = runs[ri]
+        let lo = if run.0 < 1u16 { 1u16 } else { run.0 }
+        let hi = if run.1 > max_gid { max_gid } else { run.1 }
+        if lo > hi { continue }
+        let code: u32 = lo.to_u32()
+        while code <= hi.to_u32() && seen < 1024u64 {
+            seen += 1
+            if cmap.lookup(code.to_u16()) is .Some(text) {
+                if text.len() > 0 && !text.contains("\u{FFFD}") {
+                    if glyph_reads_as(program, code.to_u16(), text) { count += 1 }
+                }
+            }
+            code += 1u32
+        }
+    }
+    count
+}
+
+priv fn program_reads_cmap_as_written(cmap: ToUnicodeCMap, renumbered: ToUnicodeCMap, program: [u8]) -> Option<bool> {
+    let glyphs = ttf_num_glyphs(program)
+    if glyphs == 0u16 { return .None }
+    let max_gid = glyphs - 1u16
+    let at_written = count_cmap_agreeing(cmap, program, max_gid)
+    let at_renumbered = count_cmap_agreeing(renumbered, program, max_gid)
+    if at_written > at_renumbered { return .Some(true) }
+    if at_renumbered > at_written { return .Some(false) }
+    .None
+}
+
+priv fn try_remap_subset_cmap(cmap: ToUnicodeCMap, mut d: PdfDoc, font_id: pdf.ObjId, program: Option<Vec<u8>>) -> Option<ToUnicodeCMap> {
     let encoding = dict_get_name(mut d, font_id, "Encoding") ?? ""
     if encoding != "Identity-H" && encoding != "Identity-V" { return .None }
     let .Some(min_cid) = cmap.min_source_cid() else { return .None }
@@ -546,6 +667,14 @@ priv fn try_remap_subset_cmap(cmap: ToUnicodeCMap, mut d: PdfDoc, font_id: pdf.O
     let .Some(cid_id) = descendant_cid_font_id(mut d, font_id) else { return .None }
     let subtype = dict_get_name(mut d, cid_id, "Subtype") ?? ""
     if subtype.len() > 0 && subtype != "CIDFontType2" { return .None }
+    let cid_to_gid_opt = cid_to_gid_map(mut d, cid_id)
+    if cid_to_gid_opt is .Some(cid_to_gid) {
+        match cmap_keyed_by_glyph_index(cmap, cid_to_gid) {
+            .Some(false) => return .None,
+            _ => {},
+        }
+        if build_cmap_with_cid_to_gid_map(cmap, cid_to_gid) is .Some(repaired) { return .Some(repaired) }
+    }
     let .Some(w) = dict_get_array(mut d, cid_id, "W") else { return .None }
     if w.len() == 0 { return .None }
     let .Some(w_start) = obj_int(mut d, w[0]) else { return .None }
@@ -553,7 +682,13 @@ priv fn try_remap_subset_cmap(cmap: ToUnicodeCMap, mut d: PdfDoc, font_id: pdf.O
     if cmap.max_source_cid() is .Some(max_cid) {
         if w_array_covers_cid(mut d, cid_id, max_cid) { return .None }
     }
-    .Some(cmap.remap_to_sequential())
+    let remapped = cmap.remap_to_sequential()
+    if cid_to_gid_opt is .None {
+        if program is .Some(prog) {
+            if program_reads_cmap_as_written(cmap, remapped, prog) is .Some(true) { return .None }
+        }
+    }
+    .Some(remapped)
 }
 
 priv fn repair_control_destinations(move target: ToUnicodeCMap, fallback: Option<ToUnicodeCMap>, program_reading: Option<ToUnicodeCMap>, f: FontInfo) -> ToUnicodeCMap {
@@ -780,9 +915,28 @@ pub fn parse_font(mut d: PdfDoc, resource_name: str, font_id: pdf.ObjId) -> Font
         }
         if move primary_opt is .Some(primary) {
             let primary_entries = primary.char_map.len() + primary.ranges.len() + primary.wide_char_map.len() + primary.wide_ranges.len()
-            let remapped_opt = try_remap_subset_cmap(primary, mut d, font_id)
+            let remapped_opt = try_remap_subset_cmap(primary, mut d, font_id, program)
             let fallback_opt = build_fallback_tounicode_from_encoding(mut d, font_id)
-            let program_reading: Option<ToUnicodeCMap> = if identity && program is .Some(prog) { build_cmap_from_truetype(prog) } else { .None }
+            let program_reading: Option<ToUnicodeCMap> = if identity && program is .Some(prog) {
+                let built = build_cmap_from_truetype(prog)
+                if built is .Some(cmap) {
+                    if descendant_cid_font_id(mut d, font_id) is .Some(cid_id) {
+                        if cid_to_gid_map(mut d, cid_id) is .Some(cid_to_gid) {
+                            if build_cmap_with_cid_to_gid_map(cmap, cid_to_gid) is .Some(repaired) {
+                                .Some(repaired)
+                            } else {
+                                .Some(cmap)
+                            }
+                        } else {
+                            .Some(cmap)
+                        }
+                    } else {
+                        .Some(cmap)
+                    }
+                } else {
+                    .None
+                }
+            } else { .None }
             let fallback_opt: Option<ToUnicodeCMap> = if fallback_opt is .None { program_reading } else { fallback_opt }
             let repaired_primary = repair_control_destinations(move primary, fallback_opt, program_reading, f)
             let repaired_remapped: Option<ToUnicodeCMap> = if move remapped_opt is .Some(rm) {
