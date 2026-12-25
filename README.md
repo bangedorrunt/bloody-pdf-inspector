@@ -42,7 +42,7 @@ port. Reference fixtures live in `fixtures/`, reference Markdown snapshots in
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check                         # type/ownership/effect check
-blood test                          # 1092 tests: unit, fixture, snapshot, property, verify models
+blood test                          # 1125 tests: unit, fixture, snapshot, property, verify models
 blood lint src cli/src              # exit 0; advice-only diagnostics (see Lint below)
 blood build pdf_inspector.main -o pdf_inspector
 ./pdf_inspector --version           # pdf_inspector 0.1.0
@@ -90,12 +90,13 @@ Current result:
 
 `--items-json` was also compared against the reference binary on all 46
 fixtures: **45/46 are byte-identical**; only `shinagawa_identity_h` differs
-(documented below). The 16 synthetic fixtures under `fixtures/synth/` cover
-LZW KwKwK/clear/table-full, Form-only/nested/own-resource text, inline images,
-rotated pages, ActualText (inline/FFFD/named/nested), links, and zero-page
-PDFs; all match the reference except the two documented ActualText
-spec-correctness divergences below. TIFF predictor cases are covered by unit
-tests in `src/regression_predictor_tests.blood`.
+(documented below). The 23 synthetic fixtures under `fixtures/synth/` cover
+LZW KwKwK/clear/table-full, Form-only/nested/own-resource/white-filled/
+unbalanced-Q/budget-DAG text, inline images, rotated pages, ActualText
+(inline/FFFD/named/nested), links, mixed scanned pages, and zero-page PDFs;
+all match the reference except the documented ActualText spec-correctness
+divergences below. TIFF predictor cases are covered by unit tests in
+`src/regression_predictor_tests.blood`.
 
 ## Benchmarks
 
@@ -115,70 +116,70 @@ samples, median wall time:
 
 | Fixture | detect Blood ms | detect Rust ms | detect speedup | pdf2md Blood ms | pdf2md Rust ms | pdf2md speedup |
 |---|---:|---:|---:|---:|---:|---:|
-| `2013-app2` | 5.6 | 11.6 | 2.06x | 27.9 | 41.0 | 1.47x |
-| `accessory_building_permit_prose_frame` | 4.4 | 5.1 | 1.15x | 10.1 | 17.3 | 1.71x |
-| `author_block_superscripts` | 2.3 | 3.8 | 1.63x | 3.4 | 7.0 | 2.02x |
-| `bare_name_struct` | 2.4 | 3.6 | 1.50x | 2.7 | 6.8 | 2.50x |
-| `base_encoding_without_differences` | 2.3 | 3.6 | 1.58x | 2.9 | 6.7 | 2.27x |
-| `bits_pilani_feedback` | 151.3 | 266.4 | 1.76x | 13543.1 | 32547.7 | 2.40x |
-| `broken_startxref_pointer` | 2.9 | 4.2 | 1.43x | 4.4 | 10.1 | 2.32x |
-| `cropbox_offset_origin` | 2.9 | 4.1 | 1.44x | 3.2 | 7.7 | 2.40x |
-| `encrypted-secret123` | 6.0 | 7.8 | 1.30x | 5.8 | 7.5 | 1.30x |
-| `firecrawl_docs_tagged` | 3.9 | 6.2 | 1.58x | 10.7 | 17.5 | 1.64x |
-| `font_metadata_faces` | 3.3 | 4.7 | 1.41x | 4.5 | 9.4 | 2.10x |
-| `forecast_table_chart` | 3.1 | 4.8 | 1.58x | 4.4 | 10.0 | 2.28x |
-| `glyph_names_in_embedded_fonts` | 2.8 | 4.5 | 1.60x | 3.2 | 8.4 | 2.59x |
-| `government_positions_women` | 3.2 | 5.1 | 1.57x | 4.9 | 11.9 | 2.43x |
-| `greencomp_competence` | 4.5 | 4.8 | 1.07x | 26.9 | 44.8 | 1.67x |
-| `handmade-mixed` | 2.8 | 4.1 | 1.45x | 6.1 | 14.5 | 2.37x |
-| `hebrew_visual_order` | 2.7 | 4.2 | 1.54x | 5.5 | 14.0 | 2.54x |
-| `ligature_glyph_names` | 3.0 | 4.2 | 1.39x | 6.7 | 15.7 | 2.35x |
-| `math_scripts` | 2.6 | 4.6 | 1.75x | 7.0 | 24.0 | 3.42x |
-| `multiline_indent_cell_rect_grid` | 35.1 | 78.8 | 2.25x | 1092.3 | 1832.0 | 1.68x |
-| `nexo-price-en` | 4.8 | 5.0 | 1.04x | 9.6 | 14.6 | 1.52x |
-| `p1244-1996` | 3.6 | 5.7 | 1.60x | 8.1 | 14.3 | 1.78x |
-| `real-estate-pricing` | 4.6 | 6.2 | 1.36x | 10.1 | 17.8 | 1.76x |
-| `rotated_margin_stamp` | 2.8 | 4.1 | 1.45x | 2.9 | 7.4 | 2.51x |
-| `rtl_arabic_presentation_forms` | 3.0 | 4.4 | 1.47x | 3.2 | 8.1 | 2.48x |
-| `rtl_hebrew_glyph_by_glyph` | 2.7 | 4.4 | 1.64x | 3.6 | 8.4 | 2.34x |
-| `rtl_hebrew_invisible_logical_words` | 3.1 | 4.2 | 1.34x | 3.0 | 4.9 | 1.60x |
-| `rtl_hebrew_visual_words` | 2.8 | 4.7 | 1.68x | 3.8 | 9.0 | 2.36x |
-| `rtl_hebrew_visual_words_in_reading_order` | 3.0 | 4.3 | 1.46x | 3.7 | 9.6 | 2.61x |
-| `rtl_mixed_direction` | 2.7 | 4.8 | 1.78x | 4.3 | 9.8 | 2.31x |
-| `scan_with_native_header_text` | 2.9 | 4.2 | 1.47x | 3.3 | 5.6 | 1.67x |
-| `shannon-entropy-p1-2` | 3.4 | 4.9 | 1.46x | 8.4 | 14.8 | 1.75x |
-| `shifted_cipher_tounicode` | 3.9 | 5.6 | 1.43x | 8.4 | 15.8 | 1.88x |
-| `shinagawa_identity_h` (documented divergence) | 4.6 | 4.7 | 1.02x | 10.2 | 7.3 | 0.72x |
-| `stacked_header_glyph_runs` | 3.0 | 4.0 | 1.35x | 3.3 | 7.6 | 2.28x |
-| `stacked_header_string_runs` | 2.7 | 4.5 | 1.64x | 3.5 | 8.1 | 2.30x |
-| `symbol_builtin_encoding` | 2.8 | 4.0 | 1.42x | 5.3 | 9.3 | 1.76x |
-| `td9264` | 3.5 | 5.9 | 1.69x | 11.4 | 19.0 | 1.67x |
-| `text_page_with_watermark_image` | 2.7 | 3.9 | 1.42x | 3.9 | 8.7 | 2.23x |
-| `thermo-freon12` | 3.1 | 5.1 | 1.64x | 7.2 | 13.3 | 1.84x |
-| `tnagriculture_06_12` | 4.1 | 5.9 | 1.42x | 15.7 | 25.1 | 1.60x |
-| `upstage_key_functions` | 3.8 | 5.0 | 1.33x | 10.1 | 40.1 | 3.98x |
-| `vector_outlined_text_with_caption` | 3.1 | 4.7 | 1.53x | 7.6 | 17.7 | 2.34x |
-| `wired_header_data_misalign` | 3.3 | 5.2 | 1.57x | 11.2 | 32.4 | 2.88x |
-| `wireless_dense_no_rects` | 3.1 | 4.5 | 1.45x | 8.6 | 21.3 | 2.47x |
-| `wireless_two_col_no_rects` | 3.0 | 5.0 | 1.67x | 11.1 | 24.9 | 2.24x |
-| **Total** | **333.3** | **561.1** | **1.68x** | **14957.4** | **35028.7** | **2.34x** |
+| `2013-app2` | 5.7 | 12.4 | 2.20x | 25.9 | 43.1 | 1.66x |
+| `accessory_building_permit_prose_frame` | 5.1 | 5.9 | 1.15x | 9.8 | 18.5 | 1.88x |
+| `author_block_superscripts` | 2.7 | 4.1 | 1.52x | 3.7 | 8.5 | 2.32x |
+| `bare_name_struct` | 2.6 | 4.1 | 1.58x | 3.1 | 8.1 | 2.57x |
+| `base_encoding_without_differences` | 2.4 | 4.0 | 1.65x | 3.0 | 8.1 | 2.70x |
+| `bits_pilani_feedback` | 147.6 | 292.5 | 1.98x | 2966.9 | 27435.2 | 9.25x |
+| `broken_startxref_pointer` | 3.2 | 5.5 | 1.74x | 3.0 | 7.7 | 2.57x |
+| `cropbox_offset_origin` | 2.9 | 4.4 | 1.53x | 3.1 | 7.0 | 2.27x |
+| `encrypted-secret123` | 6.0 | 9.6 | 1.59x | 5.6 | 7.6 | 1.36x |
+| `firecrawl_docs_tagged` | 4.0 | 7.1 | 1.77x | 8.2 | 15.1 | 1.85x |
+| `font_metadata_faces` | 3.3 | 4.7 | 1.42x | 3.7 | 8.4 | 2.25x |
+| `forecast_table_chart` | 5.3 | 10.5 | 1.99x | 3.9 | 9.4 | 2.40x |
+| `glyph_names_in_embedded_fonts` | 6.0 | 11.9 | 1.99x | 3.3 | 8.0 | 2.39x |
+| `government_positions_women` | 5.7 | 8.9 | 1.57x | 5.2 | 10.7 | 2.08x |
+| `greencomp_competence` | 7.2 | 14.4 | 2.01x | 12.4 | 34.3 | 2.76x |
+| `handmade-mixed` | 5.7 | 8.5 | 1.47x | 2.8 | 4.3 | 1.53x |
+| `hebrew_visual_order` | 5.8 | 10.6 | 1.83x | 3.0 | 7.9 | 2.63x |
+| `ligature_glyph_names` | 5.1 | 7.9 | 1.56x | 2.9 | 7.5 | 2.59x |
+| `math_scripts` | 5.4 | 7.0 | 1.29x | 3.1 | 7.5 | 2.39x |
+| `multiline_indent_cell_rect_grid` | 39.6 | 97.3 | 2.46x | 599.3 | 1768.5 | 2.95x |
+| `nexo-price-en` | 4.5 | 5.0 | 1.11x | 8.4 | 14.4 | 1.72x |
+| `p1244-1996` | 3.6 | 5.5 | 1.54x | 7.7 | 13.7 | 1.78x |
+| `real-estate-pricing` | 4.2 | 6.1 | 1.43x | 9.4 | 17.2 | 1.84x |
+| `rotated_margin_stamp` | 2.6 | 4.3 | 1.65x | 3.1 | 7.4 | 2.40x |
+| `rtl_arabic_presentation_forms` | 2.7 | 4.0 | 1.45x | 3.4 | 7.9 | 2.32x |
+| `rtl_hebrew_glyph_by_glyph` | 2.7 | 4.0 | 1.47x | 3.0 | 7.7 | 2.57x |
+| `rtl_hebrew_invisible_logical_words` | 2.8 | 4.1 | 1.48x | 2.7 | 4.5 | 1.66x |
+| `rtl_hebrew_visual_words` | 2.6 | 4.1 | 1.60x | 3.2 | 7.9 | 2.45x |
+| `rtl_hebrew_visual_words_in_reading_order` | 2.7 | 4.2 | 1.54x | 3.1 | 8.1 | 2.59x |
+| `rtl_mixed_direction` | 2.9 | 4.4 | 1.52x | 3.2 | 8.1 | 2.50x |
+| `scan_with_native_header_text` | 2.7 | 4.0 | 1.52x | 2.4 | 4.0 | 1.63x |
+| `shannon-entropy-p1-2` | 3.4 | 4.9 | 1.44x | 6.4 | 12.3 | 1.92x |
+| `shifted_cipher_tounicode` | 3.5 | 5.2 | 1.48x | 7.1 | 12.3 | 1.73x |
+| `shinagawa_identity_h` (documented divergence) | 4.0 | 4.7 | 1.17x | 8.2 | 6.6 | 0.80x |
+| `stacked_header_glyph_runs` | 2.4 | 3.8 | 1.58x | 3.3 | 7.5 | 2.30x |
+| `stacked_header_string_runs` | 2.8 | 3.9 | 1.41x | 3.0 | 7.3 | 2.43x |
+| `symbol_builtin_encoding` | 3.0 | 4.3 | 1.41x | 3.0 | 7.3 | 2.48x |
+| `td9264` | 3.3 | 6.2 | 1.91x | 10.5 | 18.1 | 1.72x |
+| `text_page_with_watermark_image` | 2.6 | 4.0 | 1.55x | 3.6 | 8.4 | 2.37x |
+| `thermo-freon12` | 3.2 | 4.5 | 1.43x | 6.7 | 12.4 | 1.87x |
+| `tnagriculture_06_12` | 4.3 | 5.7 | 1.33x | 9.2 | 14.6 | 1.58x |
+| `upstage_key_functions` | 3.7 | 5.2 | 1.42x | 5.2 | 11.3 | 2.15x |
+| `vector_outlined_text_with_caption` | 2.8 | 4.6 | 1.62x | 3.1 | 4.6 | 1.49x |
+| `wired_header_data_misalign` | 3.2 | 5.0 | 1.55x | 4.5 | 10.6 | 2.35x |
+| `wireless_dense_no_rects` | 2.8 | 4.4 | 1.57x | 4.1 | 9.2 | 2.24x |
+| `wireless_two_col_no_rects` | 3.3 | 4.8 | 1.45x | 4.9 | 10.6 | 2.15x |
+| **Total** | **353.6** | **652.4** | **1.84x** | **3804.4** | **29679.3** | **7.80x** |
 
 CLI startup and repeated runs:
 
 | Benchmark | Blood ms | Rust ms | speedup |
 |---|---:|---:|---:|
-| startup: help | 7.7 | 16.4 | 2.11x |
-| startup: no args | 6.9 | 7.9 | 1.15x |
-| repeated: detect small x20 | 95.7 | 167.3 | 1.75x |
-| repeated: detect medium x10 | 61.6 | 102.1 | 1.66x |
-| repeated: pdf2md medium x10 | 94.2 | 192.2 | 2.04x |
+| startup: help | 2.7 | 4.0 | 1.50x |
+| startup: no args | 2.5 | 3.9 | 1.57x |
+| repeated: detect small x20 | 55.0 | 94.6 | 1.72x |
+| repeated: detect medium x10 | 31.2 | 52.0 | 1.67x |
+| repeated: pdf2md medium x10 | 74.1 | 139.3 | 1.88x |
 
 `shinagawa_identity_h` is the documented intentional divergence: Blood decodes
 the embedded Adobe-Japan1-UCS2 CMap and emits the real text, while the Rust
 reference reports garbled text and routes the page to OCR (so its `pdf2md`
 output is empty and its `pdf2md` time is lower). Every other fixture is faster
-in Blood on both `detect` and `pdf2md`; aggregate speedups are 1.68x for
-`detect` and 2.34x for `pdf2md`.
+in Blood on both `detect` and `pdf2md`; aggregate speedups are 1.84x for
+`detect` and 7.80x for `pdf2md`.
 
 
 ## Library API
@@ -473,6 +474,9 @@ error because OCR/vision is out of scope.
   Corpus examples: `2108.09750` page 2, `2610.14224` page 17 (TOC pages the
   reference flags as `suspected_garbled_text`), and `2603.20105` page 2 (Blood
   decodes the chart labels; the reference emits U+FFFD and flags the page).
+  Because the reference flags those pages, its `pages_needing_ocr`,
+  `ocr_reasons_by_page`, and `has_encoding_issues` differ on those three
+  files (Blood reports no OCR need and no encoding issue).
 - **TOC dot-leader trimming (intentional, better):** `format_toc_as_list` trims
   trailing leader dots from TOC titles, so `4.2 From counting to polynomials . . . . 70`
   becomes `4.2 From counting to polynomials\t70`; the reference keeps a stray
