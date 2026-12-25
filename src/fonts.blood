@@ -110,6 +110,8 @@ pub struct FontInfo {
     pub cff_name: Option<str>
     pub type3_scale: f32
     pub type3_y_flip: bool
+    pub use_cp1252_fallback: bool
+    pub texcm_math: bool
 }
 
 pub fn FontInfo.default() -> FontInfo {
@@ -156,6 +158,8 @@ pub fn FontInfo.default() -> FontInfo {
         cff_name: .None,
         type3_scale: 1.0,
         type3_y_flip: false,
+        use_cp1252_fallback: true,
+        texcm_math: false,
     }
 }
 
@@ -858,6 +862,71 @@ priv fn apply_measured_pitch(mut f: FontInfo) {
     if count >= 12u64 { f.fixed_pitch = .Some(true) }
 }
 
+priv fn strip_font_subset_prefix(name: str) -> str {
+    if name.contains("+") {
+        let idx = name.find("+") ?? 0
+        return name[idx + 1u64..].clone()
+    }
+    name.clone()
+}
+
+priv fn should_use_cp1252_fallback(font_name_lower: str) -> bool {
+    if font_name_lower.len() == 0 { return true }
+    let prefixes = ["cmr", "cmb", "cmmi", "cmsy", "cmex", "cmtt", "cmss", "cmti", "ecrm", "ecbx", "ecti", "tcrm", "tctt", "msam", "msbm", "ttdc"]
+    for i in 0..prefixes.len() {
+        if font_name_lower.starts_with(prefixes[i]) { return false }
+    }
+    let names = ["math", "symbol", "dingbat", "emoji"]
+    for i in 0..names.len() {
+        if font_name_lower.contains(names[i]) { return false }
+    }
+    true
+}
+
+priv fn normalize_cp1252_controls(text: str) -> str {
+    let has = false
+    for c in text.chars() {
+        let cp = char_u32(c)
+        if cp >= 0x80u32 && cp <= 0x9Fu32 { has = true; break }
+    }
+    if !has { return text.clone() }
+    let out = ""
+    for c in text.chars() {
+        let cp = char_u32(c)
+        if cp >= 0x80u32 && cp <= 0x9Fu32 {
+            if encoding_char(ENC_WINANSI, cp.to_u8()) is .Some(mapped) {
+                std.text.push_scalar(mut out, mapped)
+            } else {
+                std.text.push_scalar(mut out, cp)
+            }
+        } else {
+            std.text.push_scalar(mut out, cp)
+        }
+    }
+    out
+}
+
+priv fn remap_texcm_math_symbols(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let cp = char_u32(c)
+        if cp == 0xBCu32 { std.text.push_scalar(mut out, 0x3Du32) }
+        else if cp == 0xBDu32 { std.text.push_scalar(mut out, 0x2Du32) }
+        else if cp == 0xFEu32 { std.text.push_scalar(mut out, 0x2Bu32) }
+        else if cp == 0xF0u32 { std.text.push_scalar(mut out, 0x28u32) }
+        else if cp == 0xDEu32 { std.text.push_scalar(mut out, 0x29u32) }
+        else { std.text.push_scalar(mut out, cp) }
+    }
+    out
+}
+
+priv fn finish_simple_text(f: FontInfo, text: str) -> str {
+    let t = clean_symbol_pua(text)
+    if f.texcm_math { t = remap_texcm_math_symbols(t) }
+    if f.use_cp1252_fallback { t = normalize_cp1252_controls(t) }
+    t
+}
+
 pub fn parse_font(mut d: PdfDoc, resource_name: str, font_id: pdf.ObjId) -> FontInfo {
     let f = FontInfo.default()
     f.resource_name = resource_name.clone()
@@ -865,6 +934,10 @@ pub fn parse_font(mut d: PdfDoc, resource_name: str, font_id: pdf.ObjId) -> Font
     f.base_font = dict_get_name(mut d, font_id, "BaseFont") ?? ""
     f.is_cid = f.subtype == "Type0"
     f.is_simple = !f.is_cid
+    let stripped_base = strip_font_subset_prefix(f.base_font)
+    let lower_base = stripped_base.lower()
+    f.use_cp1252_fallback = !f.is_cid && should_use_cp1252_fallback(lower_base)
+    f.texcm_math = lower_base == "texcmmathssymbols"
     let display = f.display_name()
     let (style, meta) = font_style_with_metadata(mut d, font_id)
     let named_style = style.with_name(display)
@@ -1550,7 +1623,7 @@ pub fn decode_operand_bytes(f: FontInfo, bytes: [u8]) -> (str, CidDecodeStats) {
         }
         if cmap_out.len() > 0 {
             stats.codes = cmap_codes
-            return (clean_symbol_pua(cmap_out), stats)
+            return (finish_simple_text(f, cmap_out), stats)
         }
     }
     let has_diff = simple_has_diff_match(f, bytes)
@@ -1565,7 +1638,7 @@ pub fn decode_operand_bytes(f: FontInfo, bytes: [u8]) -> (str, CidDecodeStats) {
             push_glyph_characters(mut out, label)
         }
     }
-    (clean_symbol_pua(out), stats)
+    (finish_simple_text(f, out), stats)
 }
 
 priv fn is_invisible_format_cp(c: u32) -> bool {
@@ -1637,7 +1710,7 @@ priv fn decode_simple_cmap_byte(f: FontInfo, b: u8) -> Option<str> {
         }
     }
     if b >= 0x20u8 && !control_destination {
-        if b >= 0x80u8 && b <= 0x9Fu8 {
+        if f.use_cp1252_fallback && b >= 0x80u8 && b <= 0x9Fu8 {
             if encoding_char(ENC_WINANSI, b) is .Some(cp) { return .Some(std.text.from_scalar(cp)) }
         }
         return .Some(std.text.from_scalar(b.to_u32()))
@@ -1652,7 +1725,7 @@ priv fn decode_simple_byte(f: FontInfo, b: u8, has_diff: bool) -> str {
         if encoding_char(base, b) is .Some(cp) { return std.text.from_scalar(cp) }
         return ""
     }
-    if b >= 0x80u8 && b <= 0x9Fu8 {
+    if f.use_cp1252_fallback && b >= 0x80u8 && b <= 0x9Fu8 {
         if encoding_char(ENC_WINANSI, b) is .Some(cp) { return std.text.from_scalar(cp) }
     }
     if b >= 0x20u8 { return std.text.from_scalar(b.to_u32()) }
@@ -1667,7 +1740,7 @@ priv fn decode_simple_custom_label(f: FontInfo, b: u8) -> str {
     if f.base_encoding is .Some(base) {
         if encoding_char(base, b) is .Some(cp) { return std.text.from_scalar(cp) }
     }
-    if b >= 0x80u8 && b <= 0x9Fu8 {
+    if f.use_cp1252_fallback && b >= 0x80u8 && b <= 0x9Fu8 {
         if encoding_char(ENC_WINANSI, b) is .Some(cp) { return std.text.from_scalar(cp) }
     }
     std.text.from_scalar(b.to_u32())

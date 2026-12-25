@@ -391,3 +391,38 @@ test "word gaps: word spacing after a painted space code becomes a space" {
     assert cand.spaced_text == "c? A"
     let .None = word_gap_candidate(raw, "c?A", f, true, 1.0, 0.0044, 0.0, threshold) else { assert false; return }
 }
+
+test "fonts: cp1252 single-byte fallback is skipped for TeX and symbol fonts" {
+    let objs: Vec<str> = []
+    objs.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objs.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    objs.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R /F3 6 0 R >> >> >>")
+    objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /UnknownEncoding >>")
+    objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /CMR10 /Encoding /UnknownEncoding >>")
+    objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+MathSymbols /Encoding /UnknownEncoding >>")
+    let fonts = load_test_fonts(objs)?
+    let raw: Vec<u8> = [0x80u8]
+    let (t1, _) = decode_operand_bytes(fonts[0], raw.clone())
+    assert t1 == "\u{20AC}"
+    let (t2, _) = decode_operand_bytes(fonts[1], raw.clone())
+    assert t2 == "\u{0080}"
+    let (t3, _) = decode_operand_bytes(fonts[2], raw)
+    assert t3 == "\u{0080}"
+}
+
+test "fonts: TeXCMMathsSymbols misnamed math glyphs are remapped" {
+    let cmap = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n5 beginbfchar\n<41> <00BC>\n<42> <00BD>\n<43> <00FE>\n<44> <00F0>\n<45> <00DE>\nendbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n"
+    let objs: Vec<str> = []
+    objs.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objs.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    objs.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 6 0 R >> >> >>")
+    objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+TeXCMMathsSymbols /ToUnicode 5 0 R >>")
+    objs.push("<< /Length ${cmap.len()} >>\nstream\n${cmap}\nendstream")
+    objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 5 0 R >>")
+    let fonts = load_test_fonts(objs)?
+    let raw: Vec<u8> = [65u8, 66u8, 67u8, 68u8, 69u8]
+    let (t1, _) = decode_operand_bytes(fonts[0], raw.clone())
+    assert t1 == "=-+()"
+    let (t2, _) = decode_operand_bytes(fonts[1], raw)
+    assert t2 == "\u{00BC}\u{00BD}\u{00FE}\u{00F0}\u{00DE}"
+}
