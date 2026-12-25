@@ -388,13 +388,13 @@ error because OCR/vision is out of scope.
   paired brackets, presentation-form normalization, UBA levels, visual/logical
   conversion, and `logical_line_order`.
 - `src/text_utils.blood` — shared text and item helpers.
-- `src/verify/*_model.blood` — 13 `pkg/verify` models with conformance SUTs over
+- `src/verify/*_model.blood` — 14 `pkg/verify` models with conformance SUTs over
   real code, planted-bug mutants, and broken SUTs: detector, union-find, table
   pipeline, reading order, bidi pipeline, structure tree, structure table,
-  encryption, page number, xref repair, form recursion, chart region, and
-  content stream.
+  encryption, page number, xref repair, form recursion, form walk budget,
+  chart region, and content stream.
 - `src/verify/*_model_tests.blood` — exhaustive exploration, conformance,
-  mutation checks, honest-survives, and broken-SUT checks (114 `verify.breaks`
+  mutation checks, honest-survives, and broken-SUT checks (125 `verify.breaks`
   calls).
 - `src/*_tests.blood` — unit, fixture, snapshot, property, regression, and API
   tests.
@@ -407,20 +407,23 @@ error because OCR/vision is out of scope.
 
 ## Verification
 
-- **13 `pkg/verify` models** (`src/verify/`): detector classification/OCR
+- **14 `pkg/verify` models** (`src/verify/`): detector classification/OCR
   routing, union-find, table validate/format pipeline, reading-order pipeline,
   bidi round-trip pipeline, structure tree, structure table, encryption,
-  page-number filtering, xref repair, form recursion, chart regions, and
-  content-stream interpretation. Each has a conformance SUT over real code,
-  planted-bug mutants caught by `verify.breaks`, honest-survives checks, and
-  broken-SUT checks.
+  page-number filtering, xref repair, form recursion, form walk budget, chart
+  regions, and content-stream interpretation. Each has a conformance SUT over
+  real code, planted-bug mutants caught by `verify.breaks`, honest-survives
+  checks, and broken-SUT checks.
 - **Property tests** (`src/property_tests.blood`): tokenizer never traps on
   arbitrary bytes; `expand_ligatures` is idempotent and strips controls;
   `decode_pdf_text_string` never traps; detector classification invariants
   hold over random page profiles/configs; bidi reordering preserves length and
   characters; underline detection only marks candidate text items;
   `table_to_markdown` emits a header separator and every row; reading order
-  preserves every item exactly once.
+  preserves every item exactly once; arbitrary bytes, truncated and mutated
+  PDFs, malformed ToUnicode CMaps, and hostile PDF structures (negative sizes,
+  huge lengths, deep nesting, broken fonts) return typed results without
+  trapping.
 - **Fixture tests** (`src/detector_fixture_tests.blood`): all 46 fixtures match
   the reference detector's type, confidence, OCR pages/reasons, page count,
   title, and author (including the encrypted error).
@@ -436,10 +439,11 @@ error because OCR/vision is out of scope.
   `]`, surrogate-pair bfrange bases, and spaced dot leaders in `is_garbage_text`.
 - **Differential harness** (`scripts/diff.sh`): detector, Markdown, JSON schema,
   and exit codes on all 46 fixtures; `--items-json` compared on all 46 fixtures.
-- **Synthetic fixtures** (`fixtures/synth/`): 16 fixtures for LZW, Form text
-  (including nested and own-resource forms), inline images, rotation,
-  ActualText (inline/FFFD/named/nested), links, and zero-page PDFs; TIFF
-  predictor unit tests live in `src/regression_predictor_tests.blood`.
+- **Synthetic fixtures** (`fixtures/synth/`): 23 fixtures for LZW, Form text
+  (including nested, own-resource, white-filled, unbalanced-Q and budget-DAG
+  forms), inline images, rotation, ActualText (inline/FFFD/named/nested),
+  links, mixed scanned pages, and zero-page PDFs; TIFF predictor unit tests
+  live in `src/regression_predictor_tests.blood`.
 
 ## Intentional divergences and documented gaps
 
@@ -454,6 +458,10 @@ error because OCR/vision is out of scope.
   span. The reference ignores named property lists and emits the inner span.
   Both behaviors are asserted by `fixtures/synth/actualtext_named.pdf` and
   `actualtext_nested.pdf` tests.
+- **Whitespace-only ActualText (intentional, spec-correct):** Blood honors an
+  `/ActualText` whose text is only a no-break space (e.g. `20261126112616`
+  `certain\u00a0stylistic`); the reference drops whitespace-only ActualText
+  and emits the glyph's own character.
 - **`dump_ops` on encrypted PDFs (intentional, better):** the reference binary
   panics (exit 101); Blood returns a graceful error (exit 1).
 - **Spaced dot leaders are decorative (intentional, matches pdf-inspector 1.14.2):**
@@ -462,6 +470,31 @@ error because OCR/vision is out of scope.
   and does not route the page to OCR. The reference at `fb599f2` counts spaced
   dots as non-alphanumeric and flags such pages; pdf-inspector 1.14.2 (used by
   the Rust anydoc reference) does not flag them, and Blood matches 1.14.2.
+  Corpus examples: `2108.09750` page 2, `2610.14224` page 17 (TOC pages the
+  reference flags as `suspected_garbled_text`), and `2603.20105` page 2 (Blood
+  decodes the chart labels; the reference emits U+FFFD and flags the page).
+- **TOC dot-leader trimming (intentional, better):** `format_toc_as_list` trims
+  trailing leader dots from TOC titles, so `4.2 From counting to polynomials . . . . 70`
+  becomes `4.2 From counting to polynomials\t70`; the reference keeps a stray
+  dot (`polynomials.`) or collapses the leaders into `....`. Corpus examples:
+  `2112.13213`, `2503.04628`, `2609.17645`, `compiler-book`, `2610.02202`.
+- **Footnote order and table headers (intentional, better):** on `2601.13014`
+  Blood keeps footnote lines in reading order and includes the table header
+  row; the reference splits footnotes into out-of-order paragraphs and treats
+  the first data row as the header.
+- **Reference URLs (intentional, better):** on `2610.02202` Blood keeps the
+  reference URLs as Markdown links; the reference drops them and splits the
+  entries.
+- **Spurious math-prime table (intentional, better):** on `2503.04628` page 46
+  the reference emits a 3x3 table of bare primes (`|′|<sup>2</sup> ...|`);
+  Blood emits the page text without that table.
+- **Line grouping and math spacing (intentional, layout):** Blood joins
+  hyphenated line breaks (`claim-to-evidence` vs `claim-to- evidence` on
+  `2605.19337`), merges Unicode superscript/subscript runs (`v₀²` vs
+  `v₀<sup>2</sup>` on `1505.01665`), keeps combining marks in order (`σˆ`),
+  and groups figure/math lines differently on `2206.10419`, `2611.23476`,
+  `2603.16886`, `2610.34073`, `2407.16376`, `2209.10334`, `2602.11708`,
+  `2107.05535`, and others. These are formatting differences, not text loss.
 - **CLI shape:** Blood ships one binary `pdf_inspector` with `pdf2md`, `detect`,
   and `dump_ops` subcommands; the reference ships three binaries. Flags, JSON
   schemas, exit codes, and error text match the reference. Usage prints
@@ -474,16 +507,17 @@ error because OCR/vision is out of scope.
 - **Code-level approximations (honest):**
   - Form XObject extraction is implemented inline in `content_stream.blood`
     (recursive interpreter with depth cap 5, form resources, matrix, fonts,
-    images, clip reset) rather than as a separate `xobjects.blood`; it does not
-    carry the reference's separate `FormWalkBudget` invocation/operation
-    counters, though the depth cap bounds nested DAG expansion.
+    images, clip reset, isolated graphics/text/marked-content state, and a
+    per-page `FormWalkBudget` of 10,000 invocations / 1,000,000 operations)
+    rather than as a separate `xobjects.blood`. The budget matches the
+    reference limits and is modeled by `src/verify/form_budget_model.blood`.
   - `extract_text_from_doc` uses lopdf-compatible content-stream text
     extraction (`Tf` flush, `Tj`/`TJ` collection, `'`/`"`/`T*`/`ET` newlines)
     rather than the reference's `Document::extract_text` call; behavior matches
     the reference on the corpus and tests.
-  - `page_has_gid_fonts` recomputes fonts per page and approximates the
-    reference's `glyph_index_chars` through Blood's `parse_font` differences/
-    sequences.
+  - `page_has_gid_fonts` recomputes fonts per page (cached across the pipeline)
+    and approximates the reference's `glyph_index_chars` through Blood's
+    `parse_font` differences/sequences.
   - The detector's `identity_h_font_has_fallback` omits the reference's
     Mac-glyph-order fallback because Blood does not expose
     `cid_to_gid_is_identity` / `font_file_follows_mac_order`.
@@ -495,6 +529,16 @@ error because OCR/vision is out of scope.
   - `layout.blood`'s `group_into_lines_with_thresholds_and_charts` passes
     `filter_page_numbers=false` for the non-prefiltered variant; no current
     caller uses that variant.
+  - The reference's `stale_identity_cmap_overrides` repair for Type1 fonts
+    whose ToUnicode CMap describes the original glyph slots (and needs CFF
+    glyph-name lookup) is not ported; Blood uses the CMap, Differences and
+    program fallbacks without that repair.
+  - `decode_symbol_fallback` for Wingdings is not ported; Symbol and
+    ZapfDingbats are covered by their built-in base encodings.
+  - CMap role selection always promotes a TrueType fallback over a sequential
+    remap when the fallback has more entries; the reference's page-font path
+    passes `promote=false` (equivalent when the fallback is sparse-only, may
+    differ when a CIDSystemInfo fallback exists alongside a remap).
 
 ## Reference pin
 
@@ -502,7 +546,7 @@ error because OCR/vision is out of scope.
   `fb599f2ff4637d96c09aa5cbdeaff6893e40bcbc`, MIT license.
 - Vendored source: `reference/pdf-inspector/` (see `PINNED_COMMIT`).
 - License: `LICENSE` (MIT copy of the reference).
-- Fixtures: `fixtures/` (46 PDFs plus `fixtures/synth/` 16 synthetic PDFs),
+- Fixtures: `fixtures/` (46 PDFs plus `fixtures/synth/` 23 synthetic PDFs),
   snapshots: `snapshots/` (18 reference Markdown files).
 - Table generators: `scripts/gen_tables.py`, `scripts/gen_bidi_tables.py`,
   `scripts/gen_korea1_table.py`, `scripts/gen_bcmaps.py`, and

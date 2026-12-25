@@ -370,7 +370,7 @@ pub struct TextQualityAnalysis {
 
 /// Analyze item-level text quality for OCR routing, accumulating per-page
 /// replacement and cipher evidence. Pages are reported in ascending order.
-pub fn analyze_text_quality_full(items: Vec<TextItem>) -> TextQualityAnalysis {
+pub fn analyze_text_quality_full(items: [TextItem]) -> TextQualityAnalysis {
     let reasons: Vec<PageOcrReasons> = []
     let evidence_map: Map<u32, PageTextQualityEvidence> = Map.new()
 

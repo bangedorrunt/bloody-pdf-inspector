@@ -236,7 +236,7 @@ pub fn to_markdown_from_items_with_rects_and_lines_full(
         }
     }
 
-    let font_stats = calculate_font_stats_from_items(text_items.clone())
+    let font_stats = calculate_font_stats_from_items(text_items)
     let base_size = match options.base_font_size {
         .Some(b) => b,
         .None => font_stats.most_common_size,
