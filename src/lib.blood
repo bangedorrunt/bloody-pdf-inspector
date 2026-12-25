@@ -315,6 +315,7 @@ priv fn process_document(mut d: PdfDoc, options: PdfOptions) -> Result<PdfProces
     }
 
     let reasons = detection_reasons
+    let encoding_reasons: Vec<PageOcrReasons> = []
     if pdf_type is .TextBased && pages_needing_ocr.len() > 0u64 {
         let garbage_pages: Vec<u32> = []
         for pi in 0..pages_needing_ocr.len() {
@@ -330,6 +331,7 @@ priv fn process_document(mut d: PdfDoc, options: PdfOptions) -> Result<PdfProces
                 if !seen {
                     garbage_pages.push(pg)
                     add_reason(mut reasons, pg, OCR_REASON_SUSPECTED_GARBLED_TEXT)
+                    add_reason(mut encoding_reasons, pg, OCR_REASON_SUSPECTED_GARBLED_TEXT)
                 }
             }
         }
@@ -387,7 +389,8 @@ priv fn process_document(mut d: PdfDoc, options: PdfOptions) -> Result<PdfProces
     }
 
     let quality = analyze_text_quality_full(selected_items.clone())
-    merge_reasons(mut reasons, quality.reasons_by_page)
+    merge_reasons(mut reasons, quality.reasons_by_page.clone())
+    merge_reasons(mut encoding_reasons, quality.reasons_by_page)
 
     let cmap_gaps: Vec<FontCMapGaps> = []
     let cmap_unmapped = false
@@ -413,7 +416,7 @@ priv fn process_document(mut d: PdfDoc, options: PdfOptions) -> Result<PdfProces
         markdown = .Some(md)
     }
 
-    let has_encoding_issues = reasons.len() > 0 || quality.has_encoding_issues || cmap_unmapped
+    let has_encoding_issues = encoding_reasons.len() > 0 || quality.has_encoding_issues || cmap_unmapped
     if markdown is .Some(m) {
         if detect_encoding_issues(m) { has_encoding_issues = true }
     }
