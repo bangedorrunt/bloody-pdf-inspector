@@ -1343,6 +1343,34 @@ pub fn ActualTextState.default() -> ActualTextState {
     }
 }
 
+pub struct FormWalkBudget {
+    pub invocations: u64
+    pub operations: u64
+    pub truncated: bool
+}
+
+pub fn FormWalkBudget.new() -> FormWalkBudget {
+    FormWalkBudget { invocations: 0u64, operations: 0u64, truncated: false }
+}
+
+pub fn FormWalkBudget.charge_invocation(mut b: FormWalkBudget) -> bool {
+    if b.invocations >= 10000u64 || b.operations >= 1000000u64 {
+        b.truncated = true
+        return false
+    }
+    b.invocations += 1u64
+    true
+}
+
+pub fn FormWalkBudget.charge_operation(mut b: FormWalkBudget) -> bool {
+    if b.operations >= 1000000u64 {
+        b.truncated = true
+        return false
+    }
+    b.operations += 1u64
+    true
+}
+
 pub struct InterpState {
     pub ctm: [f32; 6]
     pub text_rendering_mode: i32
@@ -1519,7 +1547,8 @@ pub fn extract_page_cached(
     let fill_rects: Vec<PdfRect> = []
     let clip_rects: Vec<PdfRect> = []
     let painted_rects: Vec<PdfRect> = []
-    interpret_ops(mut d, ops, fonts, xobjects, page.inh_resources, page_num, include_invisible, 0, mut st, mut items, mut rects, mut lines, mut cmap_stats, mut votes, mut fill_rects, mut clip_rects, mut painted_rects)
+    let budget = FormWalkBudget.new()
+    interpret_ops(mut d, ops, fonts, xobjects, page.inh_resources, page_num, include_invisible, 0, mut budget, mut st, mut items, mut rects, mut lines, mut cmap_stats, mut votes, mut fill_rects, mut clip_rects, mut painted_rects)
     let underline_rects: Vec<PdfRect> = painted_rects.clone()
     for r in fill_rects { underline_rects.push(r) }
     if rects.len() == 0 {
@@ -1648,6 +1677,7 @@ priv fn interpret_ops(
     page_num: u32,
     include_invisible: bool,
     depth: u64,
+    mut budget: FormWalkBudget,
     mut st: InterpState,
     mut items: Vec<TextItem>,
     mut rects: Vec<PdfRect>,
@@ -1660,6 +1690,7 @@ priv fn interpret_ops(
 ) {
     if depth > 5 { return }
     for oi in 0..ops.len() {
+        if !budget.charge_operation() { break }
         let op = ops[oi]
         let name = op.operator
         let operands = op.operands
@@ -1903,6 +1934,7 @@ priv fn interpret_ops(
                                 if pdf.arena_get(d.doc.arena, xid) is .Stream { .. } {
                                     let subtype = dict_get_name(mut d, xid, "Subtype") ?? ""
                                     if subtype == "Form" {
+                                        if !budget.charge_invocation() { break }
                                         if stream_bytes(mut d, xid) is .Ok(bytes) {
                                             let form_ops = tokenize(bytes)
                                             let form_fonts = if dict_get_dict(mut d, xid, "Resources") is .Some(fr) {
@@ -1918,6 +1950,19 @@ priv fn interpret_ops(
                                             let saved_tm = st.text_matrix
                                             let saved_lm = st.line_matrix
                                             let saved_in_text = st.in_text_block
+                                            let saved_stack = st.stack.clone()
+                                            let saved_mcid_stack = st.mcid_stack.clone()
+                                            let saved_actual_stack = st.actual_stack.clone()
+                                            let saved_char_spacing = st.char_spacing
+                                            let saved_word_spacing = st.word_spacing
+                                            let saved_horizontal_scale = st.horizontal_scale
+                                            let saved_text_rise = st.text_rise
+                                            let saved_text_leading = st.text_leading
+                                            let saved_line_width = st.line_width
+                                            let saved_paint = st.paint.clone()
+                                            let saved_pending_space = st.pending_space.clone()
+                                            let saved_pending_word_gaps = st.pending_word_gaps.clone()
+                                            let saved_shown_clip = st.shown_clip.clone()
                                             let form_res = dict_get_dict(mut d, xid, "Resources")
                                             if dict_get_array(mut d, xid, "Matrix") is .Some(mx) && mx.len() >= 6 {
                                                 let m: [f32; 6] = [
@@ -1927,6 +1972,19 @@ priv fn interpret_ops(
                                                 ]
                                                 st.ctm = multiply_matrices(m, st.ctm)
                                             }
+                                            st.text_matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+                                            st.line_matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+                                            st.current_font = ""
+                                            st.current_font_size = 12.0
+                                            st.text_leading = 0.0
+                                            st.char_spacing = 0.0
+                                            st.word_spacing = 0.0
+                                            st.in_text_block = false
+                                            st.stack = []
+                                            st.mcid_stack = []
+                                            st.actual_stack = []
+                                            st.pending_space = .None
+                                            st.pending_word_gaps = .None
                                             let form_resources: Option<pdf.ObjId> = if form_res is .Some(fr) { .Some(fr) } else { resources }
                                             let form_xobjects: Vec<(str, pdf.ObjId)> = if form_res is .Some(fr) { xobjects_from_resources(mut d, fr) } else { xobjects.clone() }
                                             let saved_clip_active = st.clip_active
@@ -1954,7 +2012,7 @@ priv fn interpret_ops(
                                             let form_fill_rects: Vec<PdfRect> = []
                                             let form_clip_rects: Vec<PdfRect> = []
                                             let form_painted_rects: Vec<PdfRect> = []
-                                            interpret_ops(mut d, form_ops, form_fonts, form_xobjects, form_resources, page_num, include_invisible, depth + 1, mut st, mut items, mut form_rects, mut form_lines, mut cmap_stats, mut votes, mut form_fill_rects, mut form_clip_rects, mut form_painted_rects)
+                                            interpret_ops(mut d, form_ops, form_fonts, form_xobjects, form_resources, page_num, include_invisible, depth + 1, mut budget, mut st, mut items, mut form_rects, mut form_lines, mut cmap_stats, mut votes, mut form_fill_rects, mut form_clip_rects, mut form_painted_rects)
                                             st.clip_active = saved_clip_active
                                             st.clip_saved = saved_clip_saved
                                             st.clip_path = saved_clip_path
@@ -1973,6 +2031,19 @@ priv fn interpret_ops(
                                             st.text_matrix = saved_tm
                                             st.line_matrix = saved_lm
                                             st.in_text_block = saved_in_text
+                                            st.stack = saved_stack
+                                            st.mcid_stack = saved_mcid_stack
+                                            st.actual_stack = saved_actual_stack
+                                            st.char_spacing = saved_char_spacing
+                                            st.word_spacing = saved_word_spacing
+                                            st.horizontal_scale = saved_horizontal_scale
+                                            st.text_rise = saved_text_rise
+                                            st.text_leading = saved_text_leading
+                                            st.line_width = saved_line_width
+                                            st.paint = saved_paint
+                                            st.pending_space = saved_pending_space
+                                            st.pending_word_gaps = saved_pending_word_gaps
+                                            st.shown_clip = saved_shown_clip
                                         }
                                     } else if subtype == "Image" {
                                         // Image placeholder bbox from CTM unit square.

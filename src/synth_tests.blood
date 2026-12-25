@@ -83,6 +83,55 @@ test "synth: nested Form XObjects and form-owned resources extract" {
     }
 }
 
+test "synth: FormWalkBudget caps nested Form XObject expansion" {
+    let b = FormWalkBudget.new()
+    let ok = b.charge_invocation()
+    assert ok
+    assert b.invocations == 1u64
+    let n: u64 = 0
+    while n < 10005u64 {
+        let _ = b.charge_invocation()
+        n += 1u64
+    }
+    assert b.invocations == 10000u64
+    assert b.truncated
+    let b2 = FormWalkBudget.new()
+    let m: u64 = 0
+    while m < 1000005u64 {
+        let _ = b2.charge_operation()
+        m += 1u64
+    }
+    assert b2.operations == 1000000u64
+    assert b2.truncated
+}
+
+test "synth: form DAG expansion is bounded by the walk budget" {
+    provide { std.sys.SystemFs } {
+        let d = load_pdf_mem(std.sys.Fs.read("fixtures/synth/form_budget.pdf")?)?
+        let ex = extract_page(mut d, d.pages[0], 1, false)
+        assert ex.items.len() > 0u64
+        assert ex.items.len() <= 10000u64
+        assert ex.items[0].text == "Leaf"
+    }
+}
+
+test "synth: unbalanced Q in a Form XObject does not pop the page graphics stack" {
+    provide { std.sys.SystemFs } {
+        let d = load_pdf_mem(std.sys.Fs.read("fixtures/synth/form_unbalanced_q.pdf")?)?
+        let ex = extract_page(mut d, d.pages[0], 1, false)
+        assert ex.items.len() == 2
+        let after_ok = false
+        let inside_ok = false
+        for i in 0..ex.items.len() {
+            let it = ex.items[i]
+            if it.text == "After form" && std.f32.abs(it.x - 72.0) < 0.01 && std.f32.abs(it.y - 700.0) < 0.01 { after_ok = true }
+            if it.text == "Inside form" && std.f32.abs(it.x - 110.0) < 0.01 && std.f32.abs(it.y - 110.0) < 0.01 { inside_ok = true }
+        }
+        assert after_ok
+        assert inside_ok
+    }
+}
+
 test "synth: white-filled text in a Form XObject is skipped, page white text kept" {
     provide { std.sys.SystemFs } {
         let r = process_pdf_mem(std.sys.Fs.read("fixtures/synth/form_white_text.pdf")?)?
@@ -102,6 +151,18 @@ test "synth: inline image classifies scanned with scanned reason" {
         assert det.confidence == 0.95
         assert det.ocr_reasons_by_page.len() == 1
         assert det.ocr_reasons_by_page[0].reasons[0] == "scanned"
+    }
+}
+
+test "synth: detector scanned reason does not set has_encoding_issues" {
+    provide { std.sys.SystemFs } {
+        let r = process_pdf_mem(std.sys.Fs.read("fixtures/synth/mixed_scanned_page.pdf")?)?
+        assert r.pdf_type is .Mixed
+        assert !r.has_encoding_issues
+        assert r.pages_needing_ocr.len() == 1
+        assert r.pages_needing_ocr[0] == 2u32
+        assert r.ocr_reasons_by_page.len() == 1
+        assert r.ocr_reasons_by_page[0].reasons[0] == "scanned"
     }
 }
 
