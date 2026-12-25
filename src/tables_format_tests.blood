@@ -284,3 +284,16 @@ test "format: scripted labels are not page numbers" {
     assert is_page_number_cell("xi<sup>1)</sup>")
     assert is_page_number_cell("xi")
 }
+
+test "format: toc list trims trailing leader dots from the title cell" {
+    let cells = fmt_cells([
+        ["10.4", "Refined estimate . . . .", ".............", "152"],
+        ["1.2", "Outline.......................................", "5"],
+        ["2.1", "Plain title", "7"],
+    ])
+    let md = format_toc_as_list(cells, [])
+    assert md.contains("10.4 Refined estimate\t152")
+    assert md.contains("1.2 Outline\t5")
+    assert md.contains("2.1 Plain title\t7")
+    assert !md.contains("....")
+}

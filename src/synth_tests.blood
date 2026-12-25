@@ -83,6 +83,16 @@ test "synth: nested Form XObjects and form-owned resources extract" {
     }
 }
 
+test "synth: white-filled text in a Form XObject is skipped, page white text kept" {
+    provide { std.sys.SystemFs } {
+        let r = process_pdf_mem(std.sys.Fs.read("fixtures/synth/form_white_text.pdf")?)?
+        let .Some(m) = r.markdown else { assert false; return }
+        assert m.contains("Visible black form")
+        assert m.contains("Page white")
+        assert !m.contains("Hidden white form")
+    }
+}
+
 test "synth: inline image classifies scanned with scanned reason" {
     provide { std.sys.SystemFs } {
         let data: Vec<u8> = std.sys.Fs.read("fixtures/synth/inline_image.pdf")?

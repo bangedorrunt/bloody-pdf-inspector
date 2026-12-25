@@ -122,6 +122,14 @@ write('form_own_resources.pdf', build_pdf([
     (5, stream_obj(b'BT /F9 12 Tf 72 700 Td (Form own font) Tj ET', b'/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F9 4 0 R >> >>')),
     (6, stream_obj(b'/Fm0 Do')),
 ]))
+write('form_white_text.pdf', build_pdf([
+    (1, b'<< /Type /Catalog /Pages 2 0 R >>'),
+    (2, b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>'),
+    (3, b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> /XObject << /Fm0 5 0 R >> >> /Contents 6 0 R >>'),
+    (4, b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'),
+    (5, stream_obj(b'1 g BT /F1 12 Tf 72 700 Td (Hidden white form) Tj ET 0 g BT /F1 12 Tf 72 680 Td (Visible black form) Tj ET', b'/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >>')),
+    (6, stream_obj(b'1 g BT /F1 12 Tf 72 740 Td (Page white) Tj ET 0 g /Fm0 Do')),
+]))
 
 # Inline image: full page, and inline image with text.
 write('inline_image.pdf', simple_pdf(b'q 612 0 0 792 0 0 cm BI /W 1 /H 1 /CS /G /BPC 8 ID \x00 EI Q', resources=b'<< >>'))

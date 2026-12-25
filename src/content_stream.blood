@@ -1841,7 +1841,7 @@ priv fn interpret_ops(
                             let old = std.mem.replace(mut st.pending_word_gaps, .None)
                             if old is .Some(pending) { pending.resolve(mut items, st.text_matrix, st.ctm) }
                         }
-                        show_string(mut st, fonts, raw, page_num, include_invisible, mut items, mut cmap_stats, mut votes)
+                        show_string(mut st, fonts, raw, page_num, include_invisible, depth > 0, mut items, mut cmap_stats, mut votes)
                     }
                 }
             },
@@ -1849,7 +1849,7 @@ priv fn interpret_ops(
                 if st.in_text_block && operands.len() >= 1 {
                     match operands[0] {
                         .Array(arr) => {
-                            show_array(mut st, fonts, arr, page_num, include_invisible, mut items, mut cmap_stats, mut votes)
+                            show_array(mut st, fonts, arr, page_num, include_invisible, depth > 0, mut items, mut cmap_stats, mut votes)
                         },
                         _ => {},
                     }
@@ -1867,7 +1867,7 @@ priv fn interpret_ops(
                                 let old = std.mem.replace(mut st.pending_word_gaps, .None)
                                 if old is .Some(pending) { pending.resolve(mut items, st.text_matrix, st.ctm) }
                             }
-                            show_string(mut st, fonts, raw, page_num, include_invisible, mut items, mut cmap_stats, mut votes)
+                            show_string(mut st, fonts, raw, page_num, include_invisible, depth > 0, mut items, mut cmap_stats, mut votes)
                         }
                     }
                 }
@@ -1888,7 +1888,7 @@ priv fn interpret_ops(
                                 let old = std.mem.replace(mut st.pending_word_gaps, .None)
                                 if old is .Some(pending) { pending.resolve(mut items, st.text_matrix, st.ctm) }
                             }
-                            show_string(mut st, fonts, raw, page_num, include_invisible, mut items, mut cmap_stats, mut votes)
+                            show_string(mut st, fonts, raw, page_num, include_invisible, depth > 0, mut items, mut cmap_stats, mut votes)
                         }
                     }
                 }
@@ -2345,6 +2345,7 @@ priv fn show_string(
     raw: Vec<u8>,
     page_num: u32,
     include_invisible: bool,
+    hide_white: bool,
     mut items: Vec<TextItem>,
     mut cmap_stats: Vec<(str, CidDecodeStats)>,
     mut votes: RtlVotes,
@@ -2381,6 +2382,7 @@ priv fn show_string(
         return
     }
     if st.text_rendering_mode == 3 && !include_invisible { return }
+    if hide_white && white_fill_hides(st.text_rendering_mode, st.fill_is_white) { return }
     if text_is_blank(text) {
         st.pending_space = PendingSpace.note(st.pending_space, items, geom, page_num)
         return
@@ -2413,6 +2415,7 @@ priv fn show_array(
     arr: Vec<Operand>,
     page_num: u32,
     include_invisible: bool,
+    hide_white: bool,
     mut items: Vec<TextItem>,
     mut cmap_stats: Vec<(str, CidDecodeStats)>,
     mut votes: RtlVotes,
@@ -2463,7 +2466,7 @@ priv fn show_array(
         }
         return
     }
-    let is_invisible = st.text_rendering_mode == 3 && !include_invisible
+    let is_invisible = (st.text_rendering_mode == 3 && !include_invisible) || (hide_white && white_fill_hides(st.text_rendering_mode, st.fill_is_white))
     let space_threshold = word_gap_threshold(font, has_font)
     let tracking: Option<f32> = if is_invisible { .None } else { tj_tracking(arr, font, has_font, space_threshold) }
     let combined_tm = multiply_matrices(st.text_matrix, st.ctm)
