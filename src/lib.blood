@@ -358,7 +358,35 @@ priv fn process_document(mut d: PdfDoc, options: PdfOptions) -> Result<PdfProces
         }
     }
 
-    let quality = analyze_text_quality_full(ex.items)
+    let selected_items: Vec<TextItem> = []
+    let selected_rects: Vec<PdfRect> = []
+    let selected_lines: Vec<PdfLine> = []
+    for i in 0..ex.items.len() {
+        if page_selected(options.page_filter, ex.items[i].page) { selected_items.push(ex.items[i].clone()) }
+    }
+    for i in 0..ex.rects.len() {
+        if page_selected(options.page_filter, ex.rects[i].page) { selected_rects.push(ex.rects[i]) }
+    }
+    for i in 0..ex.lines.len() {
+        if page_selected(options.page_filter, ex.lines[i].page) { selected_lines.push(ex.lines[i]) }
+    }
+    let (all_layout_items, all_removed_pages, all_removal_mask) = filter_markdown_page_numbers_with_removed_pages(ex.items.clone(), page_count)
+    let layout_items: Vec<TextItem> = []
+    for i in 0..all_layout_items.len() {
+        if page_selected(options.page_filter, all_layout_items[i].page) { layout_items.push(all_layout_items[i].clone()) }
+    }
+    let removed_pages: Vec<u32> = []
+    for i in 0..all_removed_pages.len() {
+        if page_selected(options.page_filter, all_removed_pages[i]) { removed_pages.push(all_removed_pages[i]) }
+    }
+    let removal_mask: Vec<bool> = []
+    for i in 0..ex.items.len() {
+        if page_selected(options.page_filter, ex.items[i].page) {
+            if i < all_removal_mask.len() { removal_mask.push(all_removal_mask[i]) } else { removal_mask.push(false) }
+        }
+    }
+
+    let quality = analyze_text_quality_full(selected_items.clone())
     merge_reasons(mut reasons, quality.reasons_by_page)
 
     let cmap_gaps: Vec<FontCMapGaps> = []
@@ -371,16 +399,15 @@ priv fn process_document(mut d: PdfDoc, options: PdfOptions) -> Result<PdfProces
         if st.unmapped > 0 { cmap_unmapped = true }
     }
 
-    let (layout_items, removed_pages, removal_mask) = filter_markdown_page_numbers_with_removed_pages(ex.items.clone(), page_count)
-    let chart_pairs = chart_regions_by_page(ex.items.clone(), ex.rects.clone(), ex.lines.clone())
+    let chart_pairs = chart_regions_by_page(selected_items.clone(), selected_rects.clone(), selected_lines.clone())
     let chart_regions: Map<u32, Vec<(f32, f32, f32, f32)>> = Map.new()
     for pair in chart_pairs { chart_regions.insert(pair.0, pair.1.clone()) }
-    let layout = compute_layout_complexity_with_chart_regions(ex.items.clone(), layout_items, ex.rects.clone(), ex.lines.clone(), chart_regions.clone())
+    let layout = compute_layout_complexity_with_chart_regions(selected_items.clone(), layout_items, selected_rects.clone(), selected_lines.clone(), chart_regions.clone())
     let (struct_roles, struct_tables) = structure_context(mut d)
     let markdown: Option<str> = .None
     if !(options.mode is .Analyze) {
         let md = to_markdown_from_items_with_rects_and_lines_full(
-            ex.items, options.markdown, ex.rects, ex.lines, page_count, struct_roles, struct_tables,
+            selected_items, options.markdown, selected_rects, selected_lines, page_count, struct_roles, struct_tables,
             ex.page_thresholds, removed_pages, removal_mask, true, chart_regions, true,
         )
         markdown = .Some(md)
