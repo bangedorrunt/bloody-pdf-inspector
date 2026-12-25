@@ -214,7 +214,7 @@ priv fn ov_loaded_is_form(mut d: PdfDoc, dict: pdf.ObjId, loaded: [u32], form_na
     let .Some(sid) = dict_get(mut d, dict, "Subtype") else { return false }
     match pdf.arena_get(d.doc.arena, sid) {
         .Name(sp) => {
-            pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp) == "Form"
+            pdf.span_to_str_lossy(d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), sp) == "Form"
         },
         .Ref { num, .. } => {
             if ov_contains_u32(form_names, num) {
@@ -244,7 +244,7 @@ pub fn document_view_from_pdf(mut d: PdfDoc) -> DocumentView {
         loaded.push(num)
         match pdf.arena_get(d.doc.arena, id) {
             .Name(sp) => {
-                if pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp) == "Form" {
+                if pdf.span_to_str_lossy(d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), sp) == "Form" {
                     form_names.push(num)
                 }
             },
@@ -595,7 +595,7 @@ priv fn ov_dict_has_type(mut d: PdfDoc, dict_id: pdf.ObjId, type_name: str) -> b
     let .Some(tid) = dict_get(mut d, dict_id, "Type") else { return false }
     match pdf.arena_get(d.doc.arena, tid) {
         .Name(sp) => {
-            pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp) == type_name
+            pdf.span_to_str_lossy(d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), sp) == type_name
         },
         _ => false,
     }

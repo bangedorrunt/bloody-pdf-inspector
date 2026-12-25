@@ -11,7 +11,7 @@ namespace pdf_inspector
 
 pub fn det_span_bytes(mut d: PdfDoc, sp: pdf.ByteSpan) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(sp.len)
-    pdf.push_span(mut out, d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+    pdf.push_span(mut out, d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), sp)
     out.into_vec()
 }
 
@@ -46,7 +46,7 @@ pub fn det_coordinate(mut d: PdfDoc, id: pdf.ObjId) -> Option<f64> {
     match pdf.arena_get(d.doc.arena, rid) {
         .Int(v) => .Some(v.to_f64()),
         .Real(sp) => {
-            let s = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+            let s = pdf.span_to_str_lossy(d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), sp)
             let f = std.num.parse_f64(s) catch { std.Malformed { .. } => return .None }
             .Some(f)
         },
@@ -75,13 +75,13 @@ pub fn components_of_colour_space(mut d: PdfDoc, space: pdf.ObjId, depth: u8) ->
         },
         .Array { start, len } => {
             if len == 0 { return .None }
-            let first = d.doc.arena.items[start.to_u64()]
+            let first = d.doc.arena.items()[start.to_u64()]
             let frid = pdf.resolve_obj(d.data, mut d.doc, first) ?? first
             let .Name(fsp) = pdf.arena_get(d.doc.arena, frid) else { return .None }
             let family = det_span_bytes(mut d, fsp)
             if det_bytes_eq(family, b"ICCBased") {
                 if len < 2 { return .None }
-                let second = d.doc.arena.items[start.to_u64() + 1]
+                let second = d.doc.arena.items()[start.to_u64() + 1]
                 let srid = pdf.resolve_obj(d.data, mut d.doc, second) ?? second
                 let .Stream { dict, .. } = pdf.arena_get(d.doc.arena, srid) else { return .None }
                 let .Some(nid) = det_dict_get_bytes(mut d, dict, b"N") else { return .None }
@@ -94,7 +94,7 @@ pub fn components_of_colour_space(mut d: PdfDoc, space: pdf.ObjId, depth: u8) ->
             }
             if det_bytes_eq(family, b"DeviceN") {
                 if len < 2 { return .None }
-                let second = d.doc.arena.items[start.to_u64() + 1]
+                let second = d.doc.arena.items()[start.to_u64() + 1]
                 let srid = pdf.resolve_obj(d.data, mut d.doc, second) ?? second
                 match pdf.arena_get(d.doc.arena, srid) {
                     .Array { len: nlen, .. } => return .Some(nlen),
@@ -227,7 +227,7 @@ pub fn numbers_of(mut d: PdfDoc, dict_id: pdf.ObjId, key: [u8], n: u64) -> Optio
     if len.to_u64() < n { return .None }
     let out: Vec<f64> = Vec.with_capacity(n)
     for i in 0..n {
-        let item = d.doc.arena.items[start.to_u64() + i]
+        let item = d.doc.arena.items()[start.to_u64() + i]
         let .Some(v) = det_coordinate(mut d, item) else { return .None }
         out.push(v)
     }
@@ -332,7 +332,7 @@ pub fn collect_fonts_from_resource_dict(
     let .Dict { start, len } = pdf.arena_get(d.doc.arena, frid) else { return }
     let entries: Vec<pdf.DictEntry> = Vec.with_capacity(len.to_u64())
     {
-        let view = d.doc.arena.entries.view_of()
+        let view = d.doc.arena.entries()
         for i in 0..len.to_u64() { entries.push(view[start.to_u64() + i]) }
     }
     for i in 0..entries.len() {

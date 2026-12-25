@@ -78,7 +78,7 @@ pub fn page_has_gid_fonts_cached(mut d: PdfDoc, page: pdf.PageInfo, mut font_cac
             match pdf.arena_get(d.doc.arena, rid) {
                 .Int(n) => { code = n },
                 .Name(sp) => {
-                    let gname = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+                    let gname = pdf.span_to_str_lossy(d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), sp)
                     if code >= 0 && code <= 255 && numbered_glyph_name(gname) is .Some(_) {
                         gid_codes.push(code.to_u8())
                     }
