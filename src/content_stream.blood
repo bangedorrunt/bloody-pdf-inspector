@@ -1493,7 +1493,18 @@ pub fn extract_page(
     page_num: u32,
     include_invisible: bool,
 ) -> PageExtraction {
-    let fonts = build_page_fonts(mut d, page)
+    let cache: Vec<(pdf.ObjId, str, FontInfo)> = []
+    extract_page_cached(mut d, page, page_num, include_invisible, mut cache)
+}
+
+pub fn extract_page_cached(
+    mut d: PdfDoc,
+    page: pdf.PageInfo,
+    page_num: u32,
+    include_invisible: bool,
+    mut font_cache: Vec<(pdf.ObjId, str, FontInfo)>,
+) -> PageExtraction {
+    let fonts = build_page_fonts_cached(mut d, page, mut font_cache)
     let content = page_content_bytes(mut d, page)
     let ops = tokenize(content)
     let st = InterpState.default()

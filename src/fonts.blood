@@ -198,15 +198,15 @@ pub fn page_font_entries(mut d: PdfDoc, page: pdf.PageInfo) -> Vec<(str, pdf.Obj
 
 /// Build the font table for a page from its /Resources /Font dictionary.
 pub fn build_page_fonts(mut d: PdfDoc, page: pdf.PageInfo) -> Vec<FontInfo> {
-    let cache: Vec<(pdf.ObjId, FontInfo)> = []
+    let cache: Vec<(pdf.ObjId, str, FontInfo)> = []
     build_page_fonts_cached(mut d, page, mut cache)
 }
 
 /// Build the font table for a page, reusing parsed fonts from `cache` and
-/// recording newly parsed ones. The cache is keyed by font object id; a
-/// cached FontInfo carries the resource name it was first parsed under, so
-/// the returned entry is renamed to this page's resource name.
-pub fn build_page_fonts_cached(mut d: PdfDoc, page: pdf.PageInfo, mut cache: Vec<(pdf.ObjId, FontInfo)>) -> Vec<FontInfo> {
+/// recording newly parsed ones. The cache is keyed by font object id and
+/// resource name: a font without a BaseFont takes its display name from the
+/// resource name, so the same object under another name parses separately.
+pub fn build_page_fonts_cached(mut d: PdfDoc, page: pdf.PageInfo, mut cache: Vec<(pdf.ObjId, str, FontInfo)>) -> Vec<FontInfo> {
     let out: Vec<FontInfo> = []
     let entries = page_font_entries(mut d, page)
     for i in 0..entries.len() {
@@ -216,15 +216,13 @@ pub fn build_page_fonts_cached(mut d: PdfDoc, page: pdf.PageInfo, mut cache: Vec
         if pdf.arena_get(d.doc.arena, fid) is .Dict { .. } {
             let hit: Option<u64> = .None
             for k in 0..cache.len() {
-                if cache[k].0 == fid { hit = .Some(k); break }
+                if cache[k].0 == fid && cache[k].1 == name { hit = .Some(k); break }
             }
             if hit is .Some(k) {
-                let fi = cache[k].1.clone()
-                fi.resource_name = name
-                out.push(fi)
+                out.push(cache[k].2.clone())
             } else {
-                let fi = parse_font(mut d, name, fid)
-                cache.push((fid, fi.clone()))
+                let fi = parse_font(mut d, name.clone(), fid)
+                cache.push((fid, name, fi.clone()))
                 out.push(fi)
             }
         }
