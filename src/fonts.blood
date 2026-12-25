@@ -74,10 +74,12 @@ pub struct FontInfo {
     pub is_cid: bool
     pub is_simple: bool
     pub base_encoding: Option<u8>
+    pub named_encoding: Option<u8>
     pub lopdf_base: Option<u8>
     pub differences: Map<u8, str>
     pub sequences: Map<u8, str>
     pub named_codes: Map<u8, bool>
+    pub blank_codes: Set<u8>
     pub to_unicode: Option<ToUnicodeCMap>
     pub to_unicode_remapped: Option<ToUnicodeCMap>
     pub to_unicode_fallback: Option<ToUnicodeCMap>
@@ -118,10 +120,12 @@ pub fn FontInfo.default() -> FontInfo {
         is_cid: false,
         is_simple: true,
         base_encoding: .None,
+        named_encoding: .None,
         lopdf_base: .Some(ENC_STANDARD),
         differences: Map.new(),
         sequences: Map.new(),
         named_codes: Map.new(),
+        blank_codes: Set.new(),
         to_unicode: .None,
         to_unicode_remapped: .None,
         to_unicode_fallback: .None,
@@ -979,6 +983,7 @@ pub fn parse_font(mut d: PdfDoc, resource_name: str, font_id: pdf.ObjId) -> Font
         base = .Some(ENC_ZAPFDINGBATS)
     }
     let lopdf_base: Option<u8> = .Some(ENC_STANDARD)
+    let named_encoding: Option<u8> = .None
     if dict_get(mut d, font_id, "Encoding") is .Some(enc_id) {
         let rid = pdf.resolve_obj(d.data, mut d.doc, enc_id) ?? enc_id
         match pdf.arena_get(d.doc.arena, rid) {
@@ -986,6 +991,7 @@ pub fn parse_font(mut d: PdfDoc, resource_name: str, font_id: pdf.ObjId) -> Font
                 let name = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
                 if base_encoding_from_name(name) is .Some(b) {
                     base = .Some(b)
+                    named_encoding = .Some(b)
                     lopdf_base = .Some(b)
                 } else {
                     lopdf_base = .None
@@ -1007,8 +1013,22 @@ pub fn parse_font(mut d: PdfDoc, resource_name: str, font_id: pdf.ObjId) -> Font
         }
     }
     f.base_encoding = base
+    f.named_encoding = named_encoding
     f.lopdf_base = lopdf_base
     apply_type1_program_encoding(mut d, font_id, mut f)
+    if f.subtype == "TrueType" && dict_get(mut d, font_id, "Encoding") is .None && (f.flags & 4u32) != 0 {
+        if font_descriptor_id(mut d, font_id) is .Some(desc_id) {
+            if dict_get(mut d, desc_id, "FontFile2") is .Some(ff_id) {
+                let rid = pdf.resolve_obj(d.data, mut d.doc, ff_id) ?? ff_id
+                if stream_bytes(mut d, rid) is .Ok(bytes) {
+                    f.blank_codes = ttf_blank_glyph_codes(bytes)
+                }
+            }
+        }
+    }
+    if f.differences.len() == 0 && f.sequences.len() == 0 && f.blank_codes.len() == 0 && f.base_encoding is .None {
+        f.named_codes = Map.new()
+    }
 
     // Widths.
     if dict_get_int(mut d, font_id, "FirstChar") is .Some(first) && dict_get_array(mut d, font_id, "Widths") is .Some(ws) {
@@ -1496,92 +1516,147 @@ pub fn decode_operand_bytes(f: FontInfo, bytes: [u8]) -> (str, CidDecodeStats) {
         }
         return (clean_symbol_pua(out), stats)
     }
-    // Simple font: one byte per code.
-    let has_diff = simple_has_diff_match(f, bytes)
-    for i in 0..bytes.len() {
-        let b = bytes[i]
-        let code = b.to_u16()
-        stats.codes += 1
-        // 1. ToUnicode CMap.
-        let mapped: Option<str> = .None
-        if f.to_unicode is .Some(cmap) {
-            if cmap.lookup(code) is .Some(s) {
-                if s.len() == 1 && s.byte(0) == b && f.sequences.lookup(b) is .Some(seq) {
-                    mapped = .Some(seq)
+    // Simple font: one byte per code. A ToUnicode CMap reads each byte
+    // through the CMap, then the font's own reading, then the single-byte
+    // fallback; a string it reads as nothing falls through to the encoding.
+    if f.to_unicode is .Some(_) || f.to_unicode_fallback is .Some(_) {
+        let cmap_out: str = ""
+        let cmap_codes: u32 = 0u32
+        for i in 0..bytes.len() {
+            let b = bytes[i]
+            cmap_codes += 1u32
+            if decode_simple_cmap_byte(f, b) is .Some(label) {
+                if label.len() == 0 { continue }
+                if f.blank_codes.contains(b) && label_has_visible_char(label) {
+                    cmap_out.push(" ")
                 } else {
-                    mapped = .Some(s)
+                    push_glyph_characters(mut cmap_out, label)
                 }
             }
         }
-        if mapped is .None && f.to_unicode_fallback is .Some(fb) {
-            if fb.lookup(code) is .Some(s) { mapped = .Some(s) }
+        if cmap_out.len() > 0 {
+            stats.codes = cmap_codes
+            return (clean_symbol_pua(cmap_out), stats)
         }
-        if mapped is .Some(s) {
-            push_glyph_characters(mut out, s)
-            continue
-        }
-        // 2. Differences/base path (cp1252 fallback for other printable bytes).
-        if has_diff {
-            decode_simple_custom(f, b, mut out)
-            continue
-        }
-        // 3. lopdf encoding cache: StandardEncoding unless the font names one.
-        if f.lopdf_base is .Some(base) {
-            if encoding_char(base, b) is .Some(cp) {
-                std.text.push_scalar(mut out, cp)
-            }
-            continue
-        }
-        // 4. Fallback: WinAnsi for 0x80..0x9F, Latin-1 otherwise.
-        if b >= 0x80u8 && b <= 0x9Fu8 {
-            if encoding_char(ENC_WINANSI, b) is .Some(cp) {
-                std.text.push_scalar(mut out, cp)
-                continue
-            }
-        }
-        if b >= 0x20u8 {
-            std.text.push_scalar(mut out, b.to_u32())
+    }
+    let has_diff = simple_has_diff_match(f, bytes)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        stats.codes += 1
+        let label = decode_simple_byte(f, b, has_diff)
+        if label.len() == 0 { continue }
+        if f.blank_codes.contains(b) && label_has_visible_char(label) {
+            out.push(" ")
+        } else {
+            push_glyph_characters(mut out, label)
         }
     }
     (clean_symbol_pua(out), stats)
 }
 
+priv fn is_invisible_format_cp(c: u32) -> bool {
+    c == 0x00ADu32 || (c >= 0x200Bu32 && c <= 0x200Fu32) || (c >= 0x202Au32 && c <= 0x202Eu32)
+        || (c >= 0x2060u32 && c <= 0x2064u32) || (c >= 0x2066u32 && c <= 0x2069u32) || c == 0xFEFFu32
+}
+
+priv fn label_has_visible_char(label: str) -> bool {
+    for c in label.chars() {
+        if !is_invisible_format_cp(char_u32(c)) { return true }
+    }
+    false
+}
+
 priv fn simple_has_diff_match(f: FontInfo, bytes: [u8]) -> bool {
     if f.base_encoding is .Some(_) { return true }
-    if f.differences.len() == 0 && f.sequences.len() == 0 { return false }
+    if f.differences.len() == 0 && f.sequences.len() == 0 && f.named_codes.len() == 0 && f.blank_codes.len() == 0 { return false }
     for i in 0..bytes.len() {
         let b = bytes[i]
         if f.differences.lookup(b) is .Some(_) { return true }
         if f.sequences.lookup(b) is .Some(_) { return true }
         if f.named_codes.lookup(b) is .Some(_) { return true }
+        if f.blank_codes.contains(b) { return true }
     }
     false
 }
 
-priv fn decode_simple_custom(f: FontInfo, b: u8, mut out: str) {
-    if f.sequences.lookup(b) is .Some(seq) {
-        push_glyph_characters(mut out, seq)
-        return
-    }
-    if f.differences.lookup(b) is .Some(s) {
-        push_glyph_characters(mut out, s)
-        return
-    }
-    if f.named_codes.lookup(b) is .Some(_) { return }
-    if b < 0x20u8 { return }
-    if f.base_encoding is .Some(base) {
-        if encoding_char(base, b) is .Some(cp) {
-            std.text.push_scalar(mut out, cp)
-            return
+priv fn decode_simple_cmap_byte(f: FontInfo, b: u8) -> Option<str> {
+    let code = b.to_u16()
+    let control_destination = false
+    if f.to_unicode is .Some(cmap) {
+        match cmap.lookup_code(code) {
+            .Text(s) => {
+                if !s.contains("\u{FFFD}") {
+                    if s.len() == 1 && s.byte(0) == b && f.sequences.lookup(b) is .Some(seq) {
+                        return .Some(seq)
+                    }
+                    return .Some(s)
+                }
+            },
+            .ControlDestination => { control_destination = true },
+            .Unmapped => {},
         }
+    }
+    let by_name: Option<str> = .None
+    let by_name_unread = false
+    if f.differences.lookup(b) is .Some(s) { by_name = .Some(s) }
+    else if f.sequences.lookup(b) is .Some(seq) { by_name = .Some(seq) }
+    else if f.named_codes.lookup(b) is .Some(_) { by_name_unread = true }
+    if control_destination {
+        if by_name is .Some(t) { return .Some(t.clone()) }
+        if by_name_unread { return .Some("\u{FFFD}") }
+    }
+    if f.to_unicode_fallback is .Some(fb) {
+        if fb.lookup(code) is .Some(s) {
+            if !s.contains("\u{FFFD}") { return .Some(s) }
+        }
+    }
+    if by_name is .Some(t) { return .Some(t.clone()) }
+    if by_name_unread { return .None }
+    if b >= 0x20u8 {
+        if f.base_encoding is .Some(base) {
+            if encoding_char(base, b) is .Some(cp) { return .Some(std.text.from_scalar(cp)) }
+        }
+        if control_destination {
+            if f.named_encoding is .Some(named) {
+                if encoding_char(named, b) is .Some(cp) { return .Some(std.text.from_scalar(cp)) }
+            }
+        }
+    }
+    if b >= 0x20u8 && !control_destination {
+        if b >= 0x80u8 && b <= 0x9Fu8 {
+            if encoding_char(ENC_WINANSI, b) is .Some(cp) { return .Some(std.text.from_scalar(cp)) }
+        }
+        return .Some(std.text.from_scalar(b.to_u32()))
+    }
+    if control_destination { return .Some("\u{FFFD}") }
+    .None
+}
+
+priv fn decode_simple_byte(f: FontInfo, b: u8, has_diff: bool) -> str {
+    if has_diff { return decode_simple_custom_label(f, b) }
+    if f.lopdf_base is .Some(base) {
+        if encoding_char(base, b) is .Some(cp) { return std.text.from_scalar(cp) }
+        return ""
     }
     if b >= 0x80u8 && b <= 0x9Fu8 {
-        if encoding_char(ENC_WINANSI, b) is .Some(cp) {
-            std.text.push_scalar(mut out, cp)
-            return
-        }
+        if encoding_char(ENC_WINANSI, b) is .Some(cp) { return std.text.from_scalar(cp) }
     }
-    std.text.push_scalar(mut out, b.to_u32())
+    if b >= 0x20u8 { return std.text.from_scalar(b.to_u32()) }
+    ""
+}
+
+priv fn decode_simple_custom_label(f: FontInfo, b: u8) -> str {
+    if f.differences.lookup(b) is .Some(s) { return s }
+    if f.sequences.lookup(b) is .Some(seq) { return seq }
+    if f.named_codes.lookup(b) is .Some(_) { return "" }
+    if b < 0x20u8 { return "" }
+    if f.base_encoding is .Some(base) {
+        if encoding_char(base, b) is .Some(cp) { return std.text.from_scalar(cp) }
+    }
+    if b >= 0x80u8 && b <= 0x9Fu8 {
+        if encoding_char(ENC_WINANSI, b) is .Some(cp) { return std.text.from_scalar(cp) }
+    }
+    std.text.from_scalar(b.to_u32())
 }
 
 /// Advance width in unscaled text space units (before font size).

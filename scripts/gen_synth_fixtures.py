@@ -248,3 +248,47 @@ write('cid_to_gid_map.pdf', build_pdf([
 ]))
 
 print('wrote synthetic fixtures to', out_dir)
+
+# Form XObject graphics: rects/lines drawn inside a form stay out of page
+# rect/line collections (only text crosses the form boundary).
+write('form_graphics.pdf', build_pdf([
+    (1, b'<< /Type /Catalog /Pages 2 0 R >>'),
+    (2, b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>'),
+    (3, b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> /XObject << /Fm0 5 0 R >> >> /Contents 6 0 R >>'),
+    (4, b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'),
+    (5, stream_obj(b'0 0 1 RG 1 w 100 100 200 100 re S 50 50 m 300 300 l S BT /F1 12 Tf 72 700 Td (Form text) Tj ET',
+                   b'/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >>')),
+    (6, stream_obj(b'/Fm0 Do')),
+]))
+
+# Simple fonts with a sparse ToUnicode CMap: bytes the CMap leaves out read
+# through the font's Differences, then the single-byte fallback.
+_cmap_one = b"""/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+1 beginbfchar
+<41> <0041>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end
+"""
+write('simple_cmap_fallback.pdf', build_pdf([
+    (1, b'<< /Type /Catalog /Pages 2 0 R >>'),
+    (2, b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>'),
+    (3, b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 7 0 R /F3 10 0 R >> >> /Contents 13 0 R >>'),
+    (4, b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 5 0 R >>'),
+    (5, stream_obj(_cmap_one)),
+    (7, b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Differences [128 /Euro] >> /ToUnicode 8 0 R >>'),
+    (8, stream_obj(_cmap_one)),
+    (10, b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Differences [65 /A 128 /globe] >> /ToUnicode 11 0 R >>'),
+    (11, stream_obj(_cmap_one)),
+    (13, stream_obj(b'BT /F1 12 Tf 72 700 Td (A\\200\\222) Tj ET BT /F2 12 Tf 72 680 Td (A\\200) Tj ET BT /F3 12 Tf 72 660 Td (A\\200) Tj ET')),
+]))

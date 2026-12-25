@@ -126,3 +126,28 @@ test "synth: CIDToGIDMap repair helpers map CID through GID" {
     cid_keyed.char_map.insert(0x34u16, "4")
     assert cmap_keyed_by_glyph_index(cid_keyed, cid_to_gid) is .Some(false)
 }
+
+test "synth: Form XObject graphics do not leak into page rects or lines" {
+    provide { std.sys.SystemFs } {
+        let d = load_pdf_mem(std.sys.Fs.read("fixtures/synth/form_graphics.pdf")?)?
+        let ex = extract_page(mut d, d.pages[0], 1, false)
+        assert ex.rects.len() == 0
+        assert ex.lines.len() == 0
+        let all: str = ""
+        for it in ex.items { all.push(it.text) }
+        assert all.contains("Form text")
+    }
+}
+
+test "synth: simple font ToUnicode CMap falls back per byte" {
+    provide { std.sys.SystemFs } {
+        let d = load_pdf_mem(std.sys.Fs.read("fixtures/synth/simple_cmap_fallback.pdf")?)?
+        let ex = extract_page(mut d, d.pages[0], 1, false)
+        let texts: Vec<str> = []
+        for it in ex.items { texts.push(it.text.clone()) }
+        assert texts.len() == 3
+        assert texts[0] == "A€’"
+        assert texts[1] == "A€"
+        assert texts[2] == "A"
+    }
+}
