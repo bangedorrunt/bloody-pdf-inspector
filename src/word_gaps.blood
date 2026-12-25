@@ -94,7 +94,7 @@ pub fn word_gap_candidate(
     let any_gap = false
     for ci in 0..(codes.len() - 1) {
         let code = codes[ci]
-        let spacing = if is_space_code(code) { char_spacing } else { spacing_after(code, char_spacing, word_spacing) }
+        let spacing = spacing_after(code, char_spacing, word_spacing)
         if spacing_is_word_gap(spacing, font_size, threshold) { any_gap = true; break }
     }
     if !any_gap { return .None }

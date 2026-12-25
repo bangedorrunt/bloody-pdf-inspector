@@ -362,3 +362,32 @@ test "fonts: embedded Type1 program built-in encoding applies under no named bas
     let (text2, _stats2) = decode_operand_bytes(fonts2[0], bytes_of("A'"))
     assert text2 == "A\u{2019}"
 }
+
+test "fonts: zero space width falls back to average for non-standard units and 250 otherwise" {
+    let objs: Vec<str> = []
+    objs.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objs.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    objs.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> >>")
+    objs.push("<< /Type /Font /Subtype /Type3 /BaseFont /T3 /FontMatrix [0.01 0 0 0.01 0 0] /FirstChar 65 /LastChar 66 /Widths [50 70] /Encoding << /Type /Encoding /Differences [65 /A /B] >> >>")
+    objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 65 /LastChar 66 /Widths [600 700] >>")
+    let fonts = load_test_fonts(objs)?
+    assert fonts.len() == 2u64
+    assert fonts[0].space_width == 27u16
+    assert fonts[1].space_width == 250u16
+}
+
+test "word gaps: word spacing after a painted space code becomes a space" {
+    let objs: Vec<str> = []
+    objs.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objs.push("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    objs.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> >>")
+    objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /Subset /FirstChar 1 /LastChar 32 /Widths [750 444 500 556 556 392 444 389 500 278 500 278 556 833 394 528 556 556 556 722 278 722 306 1028 556 278 528 736 528 750 528 472] /Encoding << /Type /Encoding /Differences [1 /A /c /o /n /u /r /e /t /a /l /g /i /h /m /s /y /p /fi /d /w /period /C /f /W /b /comma /v /R /k /H /x /question] >> >>")
+    let fonts = load_test_fonts(objs)?
+    assert fonts.len() == 1u64
+    let f = fonts[0]
+    let raw: Vec<u8> = [2u8, 32u8, 1u8]
+    let threshold = word_gap_threshold(f, true)
+    let .Some(cand) = word_gap_candidate(raw, "c?A", f, true, 1.0, 0.0044, 0.6801, threshold) else { assert false; return }
+    assert cand.spaced_text == "c? A"
+    let .None = word_gap_candidate(raw, "c?A", f, true, 1.0, 0.0044, 0.0, threshold) else { assert false; return }
+}
