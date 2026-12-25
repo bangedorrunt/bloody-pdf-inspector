@@ -794,13 +794,13 @@ priv fn paint_dict_entries(mut d: PdfDoc, dict_id: pdf.ObjId) -> Vec<(str, pdf.O
     let out: Vec<(str, pdf.ObjId)> = []
     match pdf.arena_get(d.doc.arena, dict_id) {
         .Dict { start, len } => {
-            let view = d.doc.arena.entries.view_of()
+            let view = d.doc.arena.entries()
             let s = start.to_u64()
             let n = len.to_u64()
             if s <= view.len() && n <= view.len() - s {
                 for i in 0..n {
                     let e = view[s + i]
-                    let key = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), e.key)
+                    let key = pdf.span_to_str_lossy(d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), e.key)
                     out.push((key, e.val))
                 }
             }
@@ -2284,13 +2284,13 @@ pub fn xobjects_from_resources(mut d: PdfDoc, res_id: pdf.ObjId) -> Vec<(str, pd
     let rid = pdf.resolve_obj(d.data, mut d.doc, xd) ?? xd
     match pdf.arena_get(d.doc.arena, rid) {
         .Dict { start, len } => {
-            let view = d.doc.arena.entries.view_of()
+            let view = d.doc.arena.entries()
             let s = start.to_u64()
             let n = len.to_u64()
             if s <= view.len() && n <= view.len() - s {
                 for i in 0..n {
                     let e = view[s + i]
-                    let key = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), e.key)
+                    let key = pdf.span_to_str_lossy(d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), e.key)
                     out.push((key, e.val))
                 }
             }
@@ -2308,13 +2308,13 @@ priv fn build_fonts_from_resources(mut d: PdfDoc, res_id: pdf.ObjId) -> Vec<Font
         let rid = pdf.resolve_obj(d.data, mut d.doc, font_dict) ?? font_dict
         match pdf.arena_get(d.doc.arena, rid) {
             .Dict { start, len } => {
-                let ents = d.doc.arena.entries.view_of()
+                let ents = d.doc.arena.entries()
                 let s = start.to_u64()
                 let n = len.to_u64()
                 if s <= ents.len() && n <= ents.len() - s {
                     for i in 0..n {
                         let e = ents[s + i]
-                        let key = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), e.key)
+                        let key = pdf.span_to_str_lossy(d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), e.key)
                         entries.push((key, e.val))
                     }
                 }
@@ -2339,23 +2339,23 @@ priv fn lookup_named_properties(mut d: PdfDoc, resources: Option<pdf.ObjId>, nam
     let rid = pdf.resolve_obj(d.data, mut d.doc, pid) ?? pid
     let .Dict { start, len } = pdf.arena_get(d.doc.arena, rid) else { return .None }
     let entries: Vec<(str, Operand)> = []
-    let ents = d.doc.arena.entries.view_of()
+    let ents = d.doc.arena.entries()
     let s = start.to_u64()
     let n = len.to_u64()
     if s > ents.len() || n > ents.len() - s { return .None }
     for i in 0..n {
         let e = ents[s + i]
-        let key = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), e.key)
+        let key = pdf.span_to_str_lossy(d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), e.key)
         let val = pdf.arena_get(d.doc.arena, e.val)
         match val {
             .Str(sp) => {
                 let out = std.bytes.Bytes.with_capacity(sp.len)
-                pdf.push_span(mut out, d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+                pdf.push_span(mut out, d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), sp)
                 entries.push((key, .Str(out.into_vec())))
             },
             .Int(v) => entries.push((key, .Num(v.to_f64()))),
             .Name(sp) => {
-                let nm = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+                let nm = pdf.span_to_str_lossy(d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), sp)
                 entries.push((key, .Name(nm)))
             },
             _ => {},

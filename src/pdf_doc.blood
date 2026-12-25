@@ -421,7 +421,7 @@ priv fn obj_int_value(d: PdfDoc, id: pdf.ObjId) -> Option<i64> {
 
 priv fn obj_name_value(d: PdfDoc, id: pdf.ObjId) -> Option<str> {
     match pdf.arena_get(d.doc.arena, id) {
-        .Name(sp) => .Some(pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)),
+        .Name(sp) => .Some(pdf.span_to_str_lossy(d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), sp)),
         _ => .None,
     }
 }
@@ -639,7 +639,7 @@ pub fn obj_int(mut d: PdfDoc, id: pdf.ObjId) -> Option<i64> {
     match pdf.arena_get(d.doc.arena, rid) {
         .Int(v) => .Some(v),
         .Real(sp) => {
-            let s = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+            let s = pdf.span_to_str_lossy(d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), sp)
             let f = std.num.parse_f64(s) catch { std.Malformed { .. } => return .None }
             return .Some(f.to_i64())
         },
@@ -652,7 +652,7 @@ pub fn obj_f32(mut d: PdfDoc, id: pdf.ObjId) -> Option<f32> {
     match pdf.arena_get(d.doc.arena, rid) {
         .Int(v) => .Some(v.to_f32()),
         .Real(sp) => {
-            let s = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+            let s = pdf.span_to_str_lossy(d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), sp)
             let f = std.num.parse_f64(s) catch { std.Malformed { .. } => return .None }
             return .Some(f.to_f32())
         },
@@ -663,7 +663,7 @@ pub fn obj_f32(mut d: PdfDoc, id: pdf.ObjId) -> Option<f32> {
 pub fn obj_name(mut d: PdfDoc, id: pdf.ObjId) -> Option<str> {
     let rid = pdf.resolve_obj(d.data, mut d.doc, id) ?? id
     match pdf.arena_get(d.doc.arena, rid) {
-        .Name(sp) => .Some(pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)),
+        .Name(sp) => .Some(pdf.span_to_str_lossy(d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), sp)),
         _ => .None,
     }
 }
@@ -673,7 +673,7 @@ pub fn obj_str_bytes(mut d: PdfDoc, id: pdf.ObjId) -> Option<Vec<u8>> {
     match pdf.arena_get(d.doc.arena, rid) {
         .Str(sp) => {
             let out = std.bytes.Bytes.with_capacity(sp.len)
-            pdf.push_span(mut out, d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+            pdf.push_span(mut out, d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), sp)
             return .Some(out.into_vec())
         },
         _ => .None,
@@ -684,7 +684,7 @@ pub fn obj_array_items(mut d: PdfDoc, id: pdf.ObjId) -> Option<Vec<pdf.ObjId>> {
     let rid = pdf.resolve_obj(d.data, mut d.doc, id) ?? id
     match pdf.arena_get(d.doc.arena, rid) {
         .Array { start, len } => {
-            let items = d.doc.arena.items.view_of()
+            let items = d.doc.arena.items()
             let s = start.to_u64()
             let n = len.to_u64()
             if s > items.len() || n > items.len() - s { return .None }
@@ -765,19 +765,19 @@ pub fn decode_stream_dict(mut d: PdfDoc, dict_id: pdf.ObjId, raw: [u8], limit: u
     let rid = pdf.resolve_obj(d.data, mut d.doc, fid) ?? fid
     match pdf.arena_get(d.doc.arena, rid) {
         .Name(sp) => {
-            filters.push(pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp))
+            filters.push(pdf.span_to_str_lossy(d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), sp))
         },
         .Array { start, len } => {
             let items: Vec<pdf.ObjId> = Vec.with_capacity(len.to_u64())
             {
-                let view = d.doc.arena.items.view_of()
+                let view = d.doc.arena.items()
                 for i in 0..len.to_u64() { items.push(view[start.to_u64() + i]) }
             }
             for i in 0..len.to_u64() {
                 let item = items[i]
                 let r2 = pdf.resolve_obj(d.data, mut d.doc, item) ?? item
                 if pdf.arena_get(d.doc.arena, r2) is .Name(sp) {
-                    filters.push(pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp))
+                    filters.push(pdf.span_to_str_lossy(d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), sp))
                 }
             }
         },
@@ -799,7 +799,7 @@ priv fn filter_parm(mut d: PdfDoc, parms_id: Option<pdf.ObjId>, idx: u64) -> Opt
     match pdf.arena_get(d.doc.arena, rid) {
         .Array { start, len } => {
             if idx < len.to_u64() {
-                let item = d.doc.arena.items[start.to_u64() + idx]
+                let item = d.doc.arena.items()[start.to_u64() + idx]
                 let r2 = pdf.resolve_obj(d.data, mut d.doc, item) ?? item
                 if pdf.arena_get(d.doc.arena, r2) is .Dict { .. } { return .Some(r2) }
             }

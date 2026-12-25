@@ -798,7 +798,7 @@ pub fn page_content_stream_ids(mut d: PdfDoc, page: pdf.PageInfo) -> Vec<pdf.Obj
         .Array { start, len } => {
             let items: Vec<pdf.ObjId> = Vec.with_capacity(len.to_u64())
             {
-                let view = d.doc.arena.items.view_of()
+                let view = d.doc.arena.items()
                 for i in 0..len.to_u64() { items.push(view[start.to_u64() + i]) }
             }
             for i in 0..items.len() {

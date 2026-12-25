@@ -188,13 +188,13 @@ pub fn page_font_entries(mut d: PdfDoc, page: pdf.PageInfo) -> Vec<(str, pdf.Obj
     let rid = pdf.resolve_obj(d.data, mut d.doc, font_dict) ?? font_dict
     match pdf.arena_get(d.doc.arena, rid) {
         .Dict { start, len } => {
-            let ents = d.doc.arena.entries.view_of()
+            let ents = d.doc.arena.entries()
             let s = start.to_u64()
             let n = len.to_u64()
             if s <= ents.len() && n <= ents.len() - s {
                 for i in 0..n {
                     let e = ents[s + i]
-                    let key = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), e.key)
+                    let key = pdf.span_to_str_lossy(d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), e.key)
                     entries.push((key, e.val))
                 }
             }
@@ -438,7 +438,7 @@ pub fn build_fallback_tounicode_from_encoding(mut d: PdfDoc, font_id: pdf.ObjId)
     let enc = EncodingCMap.new()
     match pdf.arena_get(d.doc.arena, rid) {
         .Name(sp) => {
-            let name = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+            let name = pdf.span_to_str_lossy(d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), sp)
             if name == "Identity-H" || name == "Identity-V" {
                 enc.is_identity = true
                 enc.code_byte_length = 2u8
@@ -1061,7 +1061,7 @@ pub fn parse_font(mut d: PdfDoc, resource_name: str, font_id: pdf.ObjId) -> Font
         let rid = pdf.resolve_obj(d.data, mut d.doc, enc_id) ?? enc_id
         match pdf.arena_get(d.doc.arena, rid) {
             .Name(sp) => {
-                let name = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+                let name = pdf.span_to_str_lossy(d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), sp)
                 if base_encoding_from_name(name) is .Some(b) {
                     base = .Some(b)
                     named_encoding = .Some(b)
@@ -1332,7 +1332,7 @@ priv fn parse_differences(mut d: PdfDoc, diff: Vec<pdf.ObjId>, mut f: FontInfo) 
         match pdf.arena_get(d.doc.arena, rid) {
             .Int(n) => { code = n },
             .Name(sp) => {
-                let name = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+                let name = pdf.span_to_str_lossy(d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), sp)
                 if code >= 0 && code <= 255 {
                     let c = code.to_u8()
                     f.named_codes.insert(c, true)
@@ -1360,7 +1360,7 @@ priv fn resolve_numbered_differences(mut d: PdfDoc, font_id: pdf.ObjId, diff: Ve
         match pdf.arena_get(d.doc.arena, rid) {
             .Int(n) => { code = n },
             .Name(sp) => {
-                let name = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+                let name = pdf.span_to_str_lossy(d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), sp)
                 if code >= 0 && code <= 255 && numbered_glyph_name(name) is .Some(_) {
                     gid_codes.push(code.to_u8())
                     gid_names.push(name)

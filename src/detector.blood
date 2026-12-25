@@ -153,7 +153,7 @@ priv fn collect_images_from_resources(
         let .Dict { start, len } = pdf.arena_get(d.doc.arena, xrid) else { continue }
         let entries: Vec<pdf.ObjId> = Vec.with_capacity(len.to_u64())
         {
-            let view = d.doc.arena.entries.view_of()
+            let view = d.doc.arena.entries()
             for i in 0..len.to_u64() { entries.push(view[start.to_u64() + i].val) }
         }
         for ei in 0..entries.len() {
@@ -224,7 +224,7 @@ pub fn analyze_page_images(mut d: PdfDoc, page: pdf.PageInfo) -> (bool, u64, boo
             if pdf.arena_get(d.doc.arena, prid) is .Dict { start, len } {
                 let entries: Vec<pdf.ObjId> = Vec.with_capacity(len.to_u64())
                 {
-                    let view = d.doc.arena.entries.view_of()
+                    let view = d.doc.arena.entries()
                     for i in 0..len.to_u64() { entries.push(view[start.to_u64() + i].val) }
                 }
                 for ei in 0..entries.len() {
@@ -355,7 +355,7 @@ pub fn identity_h_font_has_fallback_budget(
         return (.Undecodable, bytes_left)
     }
     if len == 0 { return (.Undecodable, bytes_left) }
-    let first = d.doc.arena.items[start.to_u64()]
+    let first = d.doc.arena.items()[start.to_u64()]
     let cid_rid = pdf.resolve_obj(d.data, mut d.doc, first) ?? first
     if !(pdf.arena_get(d.doc.arena, cid_rid) is .Dict { .. }) {
         return (.Undecodable, bytes_left)
@@ -891,7 +891,7 @@ pub fn scan_xobjects_in_resources(
         let .Dict { start, len } = pdf.arena_get(d.doc.arena, xrid) else { continue }
         let entries: Vec<pdf.ObjId> = Vec.with_capacity(len.to_u64())
         {
-            let view = d.doc.arena.entries.view_of()
+            let view = d.doc.arena.entries()
             for i in 0..len.to_u64() { entries.push(view[start.to_u64() + i].val) }
         }
         for ei in 0..entries.len() {

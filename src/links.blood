@@ -37,7 +37,7 @@ priv fn link_direct_number(mut d: PdfDoc, id: pdf.ObjId) -> Option<f32> {
     match pdf.arena_get(d.doc.arena, id) {
         .Int(v) => .Some(v.to_f32()),
         .Real(sp) => {
-            let s = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+            let s = pdf.span_to_str_lossy(d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), sp)
             let f = std.num.parse_f32(s) catch { std.Malformed { .. } => return .None }
             .Some(f)
         },
@@ -179,7 +179,7 @@ priv fn link_resolve_array(mut d: PdfDoc, id: pdf.ObjId) -> Option<Vec<pdf.ObjId
 priv fn link_dict_direct_name(mut d: PdfDoc, dict_id: pdf.ObjId, key: str) -> Option<str> {
     let .Some(id) = dict_get(mut d, dict_id, key) else { return .None }
     match pdf.arena_get(d.doc.arena, id) {
-        .Name(sp) => .Some(pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)),
+        .Name(sp) => .Some(pdf.span_to_str_lossy(d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), sp)),
         _ => .None,
     }
 }
@@ -285,7 +285,7 @@ priv fn walk_form_fields(
     } else if ftv == "Btn" {
         match pdf.arena_get(d.doc.arena, vid) {
             .Name(sp) => {
-                let name_str = pdf.span_to_str_lossy(d.data, d.doc.arena.pool.view_of(), d.doc.objstm_pool.view_of(), sp)
+                let name_str = pdf.span_to_str_lossy(d.data, d.doc.arena.pool(), d.doc.objstm_pool.view_of(), sp)
                 if name_str == "Off" { return }
                 if name_str == "Yes" || name_str == "1" { "Yes" } else { name_str }
             },
