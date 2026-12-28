@@ -265,7 +265,7 @@ priv fn dst_synthetic_page_content(
         dict.push(" /Resources ${res} /Length ${form.content.len()} >>\nstream\n${form.content}\nendstream")
         objects.push(dict)
         xobjects.push((form.name.clone(), "${id} 0 R"))
-        named.push((form.name, id))
+        named.push((form.name.clone(), id))
     }
     let pattern_dict: Vec<(str, str)> = []
     for pi in 0..patterns.len() {
@@ -281,7 +281,7 @@ priv fn dst_synthetic_page_content(
             res.push(" >>")
             objects.push("<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 612 792] /XStep 612 /YStep 792 /Resources ${res} /Length ${pat.content.len()} >>\nstream\n${pat.content}\nendstream")
         }
-        pattern_dict.push((pat.name, "${id} 0 R"))
+        pattern_dict.push((pat.name.clone(), "${id} 0 R"))
     }
     let content_id = objects.len() + 1u64
     objects.push("<< /Length ${page_content.len()} >>\nstream\n${page_content}\nendstream")

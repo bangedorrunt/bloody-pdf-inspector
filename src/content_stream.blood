@@ -1279,7 +1279,7 @@ pub fn correct_rotated_page(
             bold_source: it.bold_source, fixed_pitch: it.fixed_pitch, fill_color: it.fill_color,
             stroke_color: it.stroke_color, render_mode: it.render_mode, is_underline: it.is_underline,
             is_strikeout: it.is_strikeout, layout_strikeout: it.layout_strikeout,
-            item_type: it.item_type, mcid: it.mcid, baseline_shift: it.baseline_shift,
+            item_type: it.item_type.clone(), mcid: it.mcid, baseline_shift: it.baseline_shift,
         })
     }
     let out_rects: Vec<PdfRect> = []
